@@ -17,7 +17,7 @@ def in_window(at: datetime) -> bool:
     if at.tzinfo is None:
         raise ValueError("Timestamp must be timezone-aware")
     at = at.astimezone(ET)
-    return (10 <= at.hour < 12) or at.hour == 17
+    return (10 <= at.hour < 13) or (17 <= at.hour < 19)
 
 
 def allowed_minute(at: datetime, close_at: datetime) -> bool:

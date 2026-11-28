@@ -204,13 +204,13 @@ class KalshiPhoneTradingService : Service() {
 
     private fun allowed(now: Instant, close: Instant): Boolean {
         val local = now.atZone(ET)
-        val hourAllowed = local.hour in 10..11 || local.hour==17
+        val hourAllowed = local.hour in 10..12 || local.hour in 17..18
         val remaining = Duration.between(now,close).seconds
         return hourAllowed && remaining > 0 && (remaining/60).toInt() in LEFT
     }
     private fun insideHours(now: Instant): Boolean {
         val h=now.atZone(ET).hour
-        return h in 10..11 || h==17
+        return h in 10..12 || h in 17..18
     }
 
     private fun current(now: Instant): KalshiPhoneApi.Market? {

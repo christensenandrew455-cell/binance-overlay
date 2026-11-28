@@ -126,7 +126,7 @@ function validEntryWindow(closeTime) {
   const hour=Number(new Intl.DateTimeFormat("en-US",{
     timeZone:"America/New_York",hour:"2-digit",hourCycle:"h23"
   }).format(new Date(now)));
-  return hour===10||hour===11||hour===17;
+  return (hour>=10 && hour<13)||(hour>=17 && hour<19);
 }
 function clientOrderId(ticker) {
   const hex=crypto.createHash("sha256").update("kalshi-phone:"+ticker).digest("hex");
@@ -207,7 +207,7 @@ module.exports=async function handler(req,res){
         ticker:body.ticker,
         client_order_id:clientOrderId(body.ticker),
         side:body.outcome==="YES"?"bid":"ask",
-        count:String(body.count),
+        count:body.count.toFixed(2),
         price:body.outcome==="YES"?"0.6000":"0.4000",
         time_in_force:"immediate_or_cancel",
         post_only:false,

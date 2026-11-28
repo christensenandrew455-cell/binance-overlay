@@ -31,9 +31,9 @@ class RiskTests(unittest.TestCase):
 
     def test_eastern_hours_minutes(self):
         tz = ZoneInfo("America/New_York")
-        for hour in (10,11,17):
+        for hour in (10,11,12,17,18):
             self.assertTrue(in_window(datetime(2026,11,27,hour,30,tzinfo=tz)))
-        for hour in (9,12,16,18,23):
+        for hour in (9,13,16,19,23):
             self.assertFalse(in_window(datetime(2026,11,27,hour,30,tzinfo=tz)))
         close = datetime(2026,11,27,10,15,tzinfo=tz)
         for minutes in (12,10,9,8,7,5):

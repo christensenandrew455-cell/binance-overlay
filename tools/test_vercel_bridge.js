@@ -110,3 +110,56 @@ test("private key can be read from normal, escaped, JSON-quoted or base64 Vercel
       }
   }
 });
+
+test("V2 orders use fixed-point contract counts and preserve direction",async()=>{
+  const originals={code:process.env.KALSHI_OWNER_ACCESS_CODE,
+    id:process.env.KALSHI_API_ID,key:process.env.KALSHI_API_KEY,fetch:global.fetch};
+  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
+  const code="test-v2-fixed-point-bridge-signature-2026";
+  let recorded;
+  try{
+    process.env.KALSHI_OWNER_ACCESS_CODE=code;
+    process.env.KALSHI_API_ID="test-api-id";
+    process.env.KALSHI_API_KEY=privateKey.export({type:"pkcs8",format:"pem"});
+    global.fetch=async (url,opts)=>{
+      if(url.includes("/markets/")&&url.endsWith("/orderbook"))
+        return {ok:true,json:async()=>({orderbook_fp:{no_dollars:[["0.4000","50.00"]],
+          yes_dollars:[["0.4000","50.00"]]}})};
+      if(url.includes("/markets/"))
+        return {ok:true,json:async()=>({market:{status:"open",close_time:
+          new Date(Date.now()+9.5*60*1000).toISOString()}})};
+      if(url.endsWith("/portfolio/balance"))
+        return {ok:true,json:async()=>({balance:20000,portfolio_value:0})};
+      if(url.endsWith("/portfolio/events/orders")){
+        recorded=JSON.parse(opts.body);
+        return {ok:true,json:async()=>({order_id:"test-order-1",fill_count:"3.00",
+          remaining_count:"0.00"})};
+      }
+      throw Error("Unexpected request: "+url);
+    };
+    const nowET=Number(new Intl.DateTimeFormat("en-US",
+      {timeZone:"America/New_York",hour:"2-digit",hourCycle:"h23"}).format(new Date()));
+    const allowed=(nowET>=10&&nowET<13)||(nowET>=17&&nowET<19);
+    for(const outcome of ["YES","NO"]){
+      recorded=null;
+      const body={action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome,count:3};
+      const response=await call(body,sign(code,body));
+      if(allowed){
+        assert.equal(response.statusCode,200);
+        assert.equal(recorded.count,"3.00");
+        assert.equal(recorded.price,outcome==="YES"?"0.6000":"0.4000");
+        assert.equal(recorded.side,outcome==="YES"?"bid":"ask");
+      }else {
+        assert.equal(response.statusCode,409);
+        assert.equal(response.body.error,"OUTSIDE_TRADE_WINDOW");
+        assert.equal(recorded,null);
+      }
+    }
+  }finally{
+    global.fetch=originals.fetch;
+    for(const [name,value] of [["KALSHI_OWNER_ACCESS_CODE",originals.code],
+      ["KALSHI_API_ID",originals.id],["KALSHI_API_KEY",originals.key]]){
+      if(value===undefined)delete process.env[name];else process.env[name]=value;
+    }
+  }
+});
