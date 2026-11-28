@@ -16,8 +16,8 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * Stores the owner's PERMANENT Vercel access key, never a Kalshi API key.
- * Enter it once and store encrypted under Android Keystore; it remains valid
- * for every new request until the owner explicitly rotates it in Vercel.
+ * Only a successful Start password verification updates the Keystore copy.
+ * Every Start must request and validate a password again.
  * Never include the key itself in APK, GitHub source, logs, or network requests.
  */
 internal object KalshiPhoneAccess {
@@ -45,7 +45,7 @@ internal object KalshiPhoneAccess {
 
     fun save(context: Context, code: String) {
         // Preserve Unicode and all symbols exactly as entered.
-        require(code.length in 20..256) { "Access code must contain at least 20 characters" }
+        require(code.length in 12..256) { "Password must contain 12 to 256 characters" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val encrypted = cipher.iv + cipher.doFinal(code.toByteArray(utf8))
@@ -65,20 +65,25 @@ internal object KalshiPhoneAccess {
         return cipher.doFinal(encrypted.copyOfRange(12, encrypted.size))
     }
 
-    fun sign(context: Context, timestamp: String, method: String, path: String, body: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(body.toByteArray(utf8))
-            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-        val message = listOf(timestamp, method, path, digest).joinToString("\n")
-        val code = read(context)
+    private fun signBytes(code:ByteArray,timestamp:String,method:String,path:String,body:String):String {
         return try {
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(code, "HmacSHA256"))
-            Base64.encodeToString(mac.doFinal(message.toByteArray(utf8)), Base64.NO_WRAP)
+            val digest=MessageDigest.getInstance("SHA-256")
+                .digest(body.toByteArray(utf8))
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            val message=listOf(timestamp,method,path,digest).joinToString("\n")
+            val mac=Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(code,"HmacSHA256"))
+            Base64.encodeToString(mac.doFinal(message.toByteArray(utf8)),Base64.NO_WRAP)
         } finally {
             code.fill(0)
         }
     }
+
+    fun sign(context:Context,timestamp:String,method:String,path:String,body:String):String =
+        signBytes(read(context),timestamp,method,path,body)
+
+    fun signProvided(password:String,timestamp:String,method:String,path:String,body:String):String =
+        signBytes(password.toByteArray(utf8),timestamp,method,path,body)
 
     fun clear(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(VALUE).commit()

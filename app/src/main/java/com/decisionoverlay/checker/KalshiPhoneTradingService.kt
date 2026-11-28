@@ -17,8 +17,8 @@ import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * On-phone Kalshi foreground trader. Requires explicitly imported private
- * credentials and the user's START action. Does NOT depend on Vercel.
+ * On-phone Kalshi foreground trader. User Start follows password verification;
+ * the Kalshi private key is held by the server, never imported to the APK.
  * No orders are submitted until authentication + risk + schedule pass.
  */
 class KalshiPhoneTradingService : Service() {
@@ -95,6 +95,13 @@ class KalshiPhoneTradingService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            null -> {
+                // Never resume trading after OS/process restart without a new Start password.
+                stopped.set(true)
+                ledger.stop("RESTART_REQUIRES_PASSWORD")
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 stopped.set(true)
                 ledger.stop()
@@ -103,8 +110,8 @@ class KalshiPhoneTradingService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_CONNECT, ACTION_START, null -> {
-                if (workerAlive.getAndSet(true)) return START_STICKY
+            ACTION_CONNECT, ACTION_START -> {
+                if (workerAlive.getAndSet(true)) return START_NOT_STICKY
                 stopped.set(false)
                 foreground(preparingNotification())
                 val command = intent?.action
@@ -189,7 +196,7 @@ class KalshiPhoneTradingService : Service() {
                         stopSelf()
                     }
                 },"KalshiForegroundTrader").start()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
         }

@@ -2,6 +2,9 @@ package com.decisionoverlay.checker
 
 import android.Manifest
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -50,25 +53,11 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var lossBar:ProgressBar
     private lateinit var startButton:Button
     private lateinit var stopButton:Button
-    private lateinit var resetButton:Button
+    private var checkingPassword=false
+    private var checkingBalance=false
     private val ledger by lazy {KalshiPhoneLedger(this)}
     private val permission=registerForActivityResult(
         ActivityResultContracts.RequestPermission()) {}
-    private val exportPicker=registerForActivityResult(
-        ActivityResultContracts.CreateDocument("text/csv")
-    ) {uri ->
-        if(uri!=null) Thread {
-            val result=runCatching {
-                contentResolver.openOutputStream(uri,"wt")?.bufferedWriter()?.use {
-                    it.write(ledger.exportCsv())
-                } ?: error("Could not write CSV")
-            }
-            runOnUiThread {
-                Toast.makeText(this,if(result.isSuccess) "Full trade logs exported"
-                    else "Export failed: ${result.exceptionOrNull()?.message}",Toast.LENGTH_LONG).show()
-            }
-        }.start()
-    }
     private val refreshTimer=object:Runnable {
         override fun run() {
             if(unlocked){
@@ -108,8 +97,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         root.removeAllViews()
         root.gravity=Gravity.CENTER
         root.addView(label("KALSHI",28f))
-        root.addView(label(message,14f,muted))
-        root.addView(button("UNLOCK") {unlock()})
+        root.addView(label(message + "\nTap here to try fingerprint again",14f,muted)
+            .apply { setOnClickListener { unlock() } })
+    }
+    override fun onResume() {
+        super.onResume()
+        handler.postDelayed({if(!unlocked && !prompting && !isFinishing) unlock()},200)
     }
     private fun unlock(){
         if(unlocked||prompting||isFinishing)return
@@ -146,31 +139,91 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             Toast.makeText(this,"Service error: ${e.message}",Toast.LENGTH_LONG).show()
         }
     }
-    private fun ownerAccessKey() {
-        if(!unlocked || isFinishing) return
+    /** The only way to start is to type the current owner password each time. */
+    private fun startWithPassword() {
+        if(!unlocked || isFinishing || checkingPassword || ledger.status().active) return
         val field=EditText(this).apply {
-            hint="Permanent Vercel access key"
+            hint="Password"
             isSingleLine=true
             inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSelectAllOnFocus(true)
         }
         AlertDialog.Builder(this)
-            .setTitle("Secure connection")
-            .setMessage("Enter your permanent access key once. It will be encrypted on this phone and checked by Vercel on every request. This is NOT your Kalshi private key.")
+            .setTitle("Enter password to START")
+            .setMessage("Your password must match KALSHI_OWNER_ACCESS_CODE on the server. Starting can place real Kalshi orders.")
             .setView(field)
             .setNegativeButton("CANCEL",null)
-            .setPositiveButton("SAVE") {_,_->
-                try {
-                    KalshiPhoneAccess.save(this,field.text.toString())
-                    Toast.makeText(this,"Permanent access key saved securely",Toast.LENGTH_SHORT).show()
-                    refresh()
-                    command(KalshiPhoneTradingService.ACTION_CONNECT)
-                } catch(e:Exception) {
-                    Toast.makeText(this,"Access key not saved: ${e.message}",Toast.LENGTH_LONG).show()
-                } finally {
-                    field.text?.clear()
+            .setPositiveButton("START") { _, _ ->
+                val typed=field.text.toString()
+                field.text?.clear()
+                if(typed.length !in 12..256) {
+                    Toast.makeText(this,"Password must be 12–256 characters",Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
                 }
+                checkingPassword=true
+                refresh()
+                Thread {
+                    val result=runCatching {
+                        // Verify the typed password before storing it or starting trading.
+                        KalshiPhoneApi(this).checkAuthWithPassword(typed)
+                        KalshiPhoneAccess.save(this,typed)
+                    }
+                    runOnUiThread {
+                        checkingPassword=false
+                        if(result.isSuccess) {
+                            if(unlocked && !isFinishing) command(KalshiPhoneTradingService.ACTION_START)
+                        } else {
+                            ledger.log("START_AUTH_FAILED","Password verification failed")
+                            val reason=result.exceptionOrNull()?.message.orEmpty()
+                            val detail=if(reason.contains("HTTP_401_")) "Incorrect password" else
+                                "Password verification failed: " + reason.take(90)
+                            Toast.makeText(this,detail,Toast.LENGTH_LONG).show()
+                        }
+                        if(unlocked) refresh()
+                    }
+                }.start()
             }.show()
+    }
+
+    /** This uses the encrypted, previously verified password; no extra button or prompt. */
+    private fun refreshKalshi() {
+        if(!unlocked || checkingBalance) return
+        if(!KalshiPhoneAccess.hasCode(this)) {
+            Toast.makeText(this,"Press START and enter your password first",Toast.LENGTH_LONG).show()
+            refresh()
+            return
+        }
+        checkingBalance=true
+        refresh()
+        Thread {
+            val result=runCatching {
+                val network=KalshiPhoneApi(this)
+                network.checkAuth()
+                ledger.connectionVerified(network.balance())
+            }
+            if(result.isFailure) {
+                val detail=result.exceptionOrNull()?.message.orEmpty()
+                    .replace(Regex("[^A-Za-z0-9_]"),"_").take(100).ifBlank{"UNKNOWN_ERROR"}
+                if(ledger.status().active) ledger.log("REFRESH_FAILED",detail)
+                else ledger.connectionFailed(detail)
+            }
+            runOnUiThread {
+                checkingBalance=false
+                if(unlocked && !isFinishing) {
+                    refresh()
+                    Toast.makeText(this,if(result.isSuccess)"Kalshi balance refreshed"
+                        else "Refresh failed. Check the logs.",Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun copyLogs() {
+        val summary="Kalshi Trader\nStatus: " + ledger.status().reason +
+            "\n\nRecent logs:\n" + ledger.recentEvents()
+        val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Kalshi Trader logs",summary))
+        Toast.makeText(this,"Logs copied",Toast.LENGTH_SHORT).show()
     }
 
     private fun dashboard(){
@@ -188,39 +241,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         balance=label("—",39f).also{content.addView(it)}
         wager=label("FIXED WAGER —",14f,muted).also{content.addView(it)}
         val row=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL}
-        startButton=button("START") {
-            AlertDialog.Builder(this)
-                .setTitle("Start live trading?")
-                .setMessage("This places real Kalshi orders using your fixed 30% stake, Eastern-time limits, and 50% drawdown lock.")
-                .setNegativeButton("CANCEL",null)
-                .setPositiveButton("START") {_,_->command(KalshiPhoneTradingService.ACTION_START)}
-                .show()
-        }
+        startButton=button("START") { startWithPassword() }
         stopButton=button("STOP") {command(KalshiPhoneTradingService.ACTION_STOP)}
         row.addView(startButton,LinearLayout.LayoutParams(0,dp(54),1f))
         row.addView(stopButton,LinearLayout.LayoutParams(0,dp(54),1f))
         content.addView(row)
-        content.addView(button("CHANGE ACCESS KEY") { ownerAccessKey() })
-        content.addView(button("CHECK VERCEL CONNECTION & BALANCE") {
-            command(KalshiPhoneTradingService.ACTION_CONNECT)
-        })
-        content.addView(button("CHECK FOR APP UPDATES") {
-            // Android requires user confirmation to install an APK. Future
-            // releases use a stable certificate, so uninstall is unnecessary.
-            startActivity(Intent(Intent.ACTION_VIEW,
-                android.net.Uri.parse("https://github.com/christensenandrew455-cell/binance-overlay/releases/latest")))
-        })
-        resetButton=button("RESET LOCK AFTER REVIEW") {
-            AlertDialog.Builder(this)
-                .setTitle("Reset trading lock?")
-                .setMessage("Only after reviewing your recent Kalshi orders and exported logs.")
-                .setNegativeButton("CANCEL",null)
-                .setPositiveButton("REVIEWED") {_,_->
-                    try {ledger.resetAfterReview();refresh()}
-                    catch(e:Exception){Toast.makeText(this,e.message,Toast.LENGTH_LONG).show()}
-                }.show()
-        }
-        content.addView(resetButton)
+        content.addView(button("REFRESH") { refreshKalshi() })
         content.addView(label("TODAY · EASTERN TIME",17f))
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
         net=label("NET —",15f,muted).also{content.addView(it)}
@@ -235,18 +261,14 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         content.addView(lossBar,LinearLayout.LayoutParams(-1,dp(13)))
         content.addView(label("TRADE LOGS",17f))
-        content.addView(button("EXPORT ALL TRADES CSV") {exportPicker.launch("kalshi-trades.csv")})
+        content.addView(button("COPY LOGS") {copyLogs()})
         logs=label("—",11f,muted).apply {gravity=Gravity.START}.also{content.addView(it)}
-        content.addView(label("Kalshi private key remains in Vercel. Your permanent access key is encrypted on this phone and checked on every request.",11f,muted))
         if(Build.VERSION.SDK_INT>=33&&ContextCompat.checkSelfPermission(
             this,Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
             permission.launch(Manifest.permission.POST_NOTIFICATIONS)
         refresh()
         handler.removeCallbacks(refreshTimer)
         handler.postDelayed(refreshTimer,3000)
-        if (!KalshiPhoneAccess.hasCode(this)) {
-            handler.postDelayed({ if(unlocked) ownerAccessKey() }, 400)
-        }
     }
 
     private fun money(cents:Long):String="$"+BigDecimal(cents)
@@ -256,7 +278,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val s=ledger.status()
         val recent=s.updated>0L && System.currentTimeMillis()-s.updated<60_000L
         state.text=when {
-            !KalshiPhoneAccess.hasCode(this) -> "ACCESS KEY NEEDED · TAP CHANGE ACCESS KEY"
+            checkingPassword -> "VERIFYING START PASSWORD"
+            checkingBalance -> "REFRESHING KALSHI BALANCE"
+            !KalshiPhoneAccess.hasCode(this) -> "PRESS START TO ENTER PASSWORD"
             s.locked -> "FORCE STOP · ${s.reason}"
             s.active && !recent -> "TRADING INTERRUPTED · DATA STALE"
             s.active -> "TRADING ACTIVE"
@@ -265,19 +289,19 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.reason=="VERCEL_ACCESS_CONFIG_PENDING" ->
                 "VERCEL NEEDS UPDATED ACCESS CODE DEPLOYMENT"
             s.reason=="ACCESS_CODE_REJECTED" ->
-                "ACCESS KEY NOT ACCEPTED · CHECK SECURE CONNECTION"
+                "PASSWORD REJECTED"
             s.reason=="VERCEL_API_NOT_PUBLISHED" ->
                 "VERCEL API NOT PUBLISHED"
             s.reason=="NETWORK_TIMEOUT" ->
-                "NETWORK TIMEOUT · TRY CHECK CONNECTION"
+                "NETWORK TIMEOUT · TAP REFRESH"
             s.reason=="OWNER_ACCESS_KEY_REJECTED" ->
-                "VERCEL REJECTED OWNER ACCESS KEY"
+                "PASSWORD REJECTED"
             s.reason=="VERCEL_CHECK_ENDPOINT_NOT_DEPLOYED" ->
                 "VERCEL SERVER UPDATE REQUIRED"
             s.reason=="KALSHI_API_KEY_REJECTED" ->
                 "KALSHI API KEY ID OR SIGNATURE REJECTED"
             s.reason=="KALSHI_PRIVATE_KEY_FORMAT_ERROR" ->
-                "KALSHI PRIVATE KEY FORMAT ERROR IN VERCEL"
+                "KALSHI SERVER CREDENTIAL ERROR"
             s.reason.startsWith("KALSHI_") ->
                 "KALSHI ERROR · ${s.reason}"
             s.reason.startsWith("PHONE_") ->
@@ -287,15 +311,14 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.reason.startsWith("VERCEL_") ->
                 "VERCEL CONNECTION FAILED · ${s.reason}"
             !recent && s.reason.contains("_ERROR_") -> "CONNECTION ERROR · ${s.reason}"
-            !recent -> "NOT CONNECTED · TAP CHECK CONNECTION"
+            !recent -> "NO FRESH BALANCE · TAP REFRESH"
             else -> "STOPPED · KALSHI BALANCE VERIFIED"
         }
         state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
         balance.text=if(recent) s.equity?.let{money(it)}?:"—" else "—"
         wager.text="FIXED WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
-        startButton.isEnabled=KalshiPhoneAccess.hasCode(this)&&recent&&!s.active&&!s.locked&&(s.equity?:0L)>=10000L
-        stopButton.isEnabled=s.active
-        resetButton.isEnabled=s.locked&&!s.active
+        startButton.isEnabled=!checkingPassword&&!s.active&&!s.locked
+        stopButton.isEnabled=true
         val t=ledger.today()
         counts.text="WINS ${t.wins}        LOSSES ${t.losses}"
         net.text="NET "+(if(t.net>=0)"+" else "-")+money(kotlin.math.abs(t.net))

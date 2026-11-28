@@ -28,10 +28,11 @@ internal class KalshiPhoneApi(private val context: Context) {
         .followRedirects(false)
         .build()
 
-    private fun call(payload: JSONObject): JSONObject {
+    private fun call(payload: JSONObject, enteredPassword: String? = null): JSONObject {
         val raw=payload.toString()
         val stamp=System.currentTimeMillis().toString()
-        val signature=KalshiPhoneAccess.sign(context,stamp,"POST",API_ROUTE,raw)
+        val signature=if(enteredPassword==null) KalshiPhoneAccess.sign(context,stamp,"POST",API_ROUTE,raw)
+            else KalshiPhoneAccess.signProvided(enteredPassword,stamp,"POST",API_ROUTE,raw)
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/json")
             .header("X-Trader-Timestamp",stamp)
@@ -51,6 +52,10 @@ internal class KalshiPhoneApi(private val context: Context) {
             runCatching {JSONObject(text)}
                 .getOrElse {error("SERVER_JSON_INVALID_${res.code}")}
         }
+    }
+    fun checkAuthWithPassword(password: String) {
+        val r=call(JSONObject().put("action","check_auth"),password)
+        check(r.optBoolean("authenticated",false)) { "SERVER_AUTH_CHECK_FAILED" }
     }
     fun checkAuth() {
         val r=call(JSONObject().put("action","check_auth"))
