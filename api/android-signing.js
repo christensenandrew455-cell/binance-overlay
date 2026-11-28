@@ -27,16 +27,18 @@ async function verifyGithubOidc(authorization){
   if(header.alg!=="RS256" || typeof header.kid!=="string" ||
       header.kid.length>256 || header.typ!=="JWT")throw Error("BAD_HEADER");
   // Refuse tokens outside the intended repository and exact workflow.
-  if(claim.iss!==ISSUER || claim.aud!==AUDIENCE ||
-      claim.repository!==REPO || String(claim.repository_id)!=="1448862212" ||
-      claim.ref!=="refs/heads/main" ||
-      claim.sub!=="repo:"+REPO+":ref:refs/heads/main" ||
-      claim.workflow_ref!==WORKFLOW ||
-      !["push","workflow_dispatch"].includes(claim.event_name) ||
-      typeof claim.exp!=="number" || claim.exp<now-10 ||
-      claim.exp>now+600 || typeof claim.iat!=="number" ||
-      claim.iat>now+30 || now-claim.iat>600)
-    throw Error("WRONG_GITHUB_WORKFLOW");
+  // Classify failures without ever logging a token or signing secret.
+  if(claim.iss!==ISSUER) throw Error("CLAIM_ISSUER");
+  if(claim.aud!==AUDIENCE) throw Error("CLAIM_AUDIENCE");
+  if(claim.repository!==REPO) throw Error("CLAIM_REPOSITORY");
+  if(String(claim.repository_id)!=="1448862212") throw Error("CLAIM_REPOSITORY_ID");
+  if(claim.ref!=="refs/heads/main") throw Error("CLAIM_BRANCH");
+  if(claim.sub!=="repo:"+REPO+":ref:refs/heads/main") throw Error("CLAIM_SUBJECT");
+  if(claim.workflow_ref!==WORKFLOW) throw Error("CLAIM_WORKFLOW");
+  if(!["push","workflow_dispatch"].includes(claim.event_name)) throw Error("CLAIM_EVENT");
+  if(typeof claim.exp!=="number" || claim.exp<now-10 || claim.exp>now+600 ||
+      typeof claim.iat!=="number" || claim.iat>now+30 || now-claim.iat>600)
+    throw Error("CLAIM_TIMESTAMP");
   const jwksRes=await fetch(JWKS_URL,{
     headers:{"Accept":"application/json"},
     signal:AbortSignal.timeout(7000)
@@ -75,8 +77,8 @@ module.exports=async function handler(req,res){
     // Only emit this fixed internal classification. Never log OIDC JWTs,
     // signing keystore bytes, password, or request authorization headers.
     const reason=error instanceof Error ? error.message : "UNKNOWN";
-    if(["MISSING_ID_TOKEN","BAD_TOKEN","BAD_HEADER","WRONG_GITHUB_WORKFLOW",
-      "JWK_UNAVAILABLE","JWK_NOT_FOUND","WRONG_SIGNATURE"].includes(reason)) {
+    if(reason.startsWith("CLAIM_") || ["MISSING_ID_TOKEN","BAD_TOKEN",
+      "BAD_HEADER","JWK_UNAVAILABLE","JWK_NOT_FOUND","WRONG_SIGNATURE"].includes(reason)) {
       console.warn("ANDROID_SIGNING_ACCESS_DENIED",reason);
     } else {
       console.warn("ANDROID_SIGNING_ACCESS_DENIED","UNKNOWN");
