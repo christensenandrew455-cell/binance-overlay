@@ -51,29 +51,47 @@ class KalshiPhoneTradingService : Service() {
         var anchor: Long? = null
         var firstSeenAt: Long? = null
         var fired = false
+        var startedWatch = false
+            private set
+        private var previousAsk: BigDecimal? = null
+        private var previousAt: Long? = null
+
         fun read(ask: BigDecimal?, now: Long): String? {
+            startedWatch = false
             if (fired) return null
             if (ask == null || ask <= ZERO || ask >= BigDecimal.ONE) {
                 anchor = null
+                firstSeenAt = null
+                previousAsk = null
+                previousAt = null
                 return null
             }
             if (anchor != null && now-anchor!! > 120_000L) {
                 anchor = null
                 firstSeenAt = null
             }
-            if (ask <= FIFTY) {
-                if (anchor == null) {
-                    anchor = now
-                    firstSeenAt = System.currentTimeMillis()
-                    return "WATCH_50"
-                }
-                return null
+            val prior = previousAsk
+            val priorAt = previousAt
+            val freshPrior = prior != null && priorAt != null && now-priorAt <= 120_000L
+            val atFifty = ask.compareTo(FIFTY) == 0
+            val hitFifty = (atFifty && (prior == null || prior.compareTo(FIFTY) != 0)) ||
+                (freshPrior && prior != null &&
+                    ((prior < FIFTY && ask > FIFTY) || (prior > FIFTY && ask < FIFTY)))
+            previousAsk = ask
+            previousAt = now
+
+            // A new watch requires a distinct 50c touch or crossing, not
+            // repeated observations of a price that stays below 50c.
+            if (anchor == null && hitFifty) {
+                anchor = now
+                firstSeenAt = System.currentTimeMillis()
+                startedWatch = true
             }
             if (anchor != null && ask >= SIXTY) {
                 fired = true
-                return if(ask < SEVENTY) "BUY" else "MISSED_70"
+                return if (ask < SEVENTY) "BUY" else "MISSED_70"
             }
-            return null
+            return if (startedWatch) "WATCH_50" else null
         }
     }
 
@@ -264,7 +282,7 @@ class KalshiPhoneTradingService : Service() {
                             val tracker=trackers.getOrPut("$keys:$outcome") { QuoteTrigger() }
                             val triggerTime=SystemClock.elapsedRealtime()
                             val decision=tracker.read(quote,triggerTime)
-                            if(decision=="WATCH_50")
+                            if(tracker.startedWatch)
                                 ledger.log("WATCH_50","market=$keys outcome=$outcome ask=$quote firstSeenUtc=${Instant.ofEpochMilli(tracker.firstSeenAt!!)}")
                             val seconds=tracker.anchor?.let {(triggerTime-it)/1000}
                             if(decision=="MISSED_70")
