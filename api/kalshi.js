@@ -5,6 +5,9 @@ const crypto = require("node:crypto");
 const {startSession,authenticate} = require("./device-auth");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
+// Hard maximum below 70 cents, enforced at matching with an IOC limit order.
+const MAX_ENTRY_CENTS = 69;
+const FEE_RESERVE_CENTS = 10;
 function reject(res, status, error) {
   res.status(status).json({error});
 }
@@ -81,6 +84,8 @@ async function kalshi(method,path,body) {
   });
   if (!response.ok) {
     // Status number only. Never send Kalshi's response body or secrets to the phone.
+    if(response.status===429)
+      throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429});
     throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:502});
   }
   return response.json();
@@ -183,17 +188,18 @@ module.exports=async function handler(req,res){
         return reject(res,409,"OUTSIDE_TRADE_WINDOW");
       const f=await funds();
       if(f.equityCents<10000)return reject(res,409,"BELOW_100_MINIMUM");
-      // 60c max plus 10c/contract conservative fee allowance.
-      if(body.count*70>Math.min(60000,Math.floor(f.equityCents*.30),f.cashCents))
+      // Worst-case 69c fill plus up to 10c/contract fee reserve.
+      if(body.count*(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)>
+         Math.min(60000,Math.floor(f.equityCents*.30),f.cashCents))
         return reject(res,409,"BUDGET_EXCEEDED");
-      const book=await kalshi("GET","/markets/"+body.ticker+"/orderbook");
-      if(quote(book,body.outcome)!==.60)return reject(res,409,"PRICE_NOT_60");
+      // NO second price check. Submit an immediate-or-cancel limit order.
+      // The V2 YES-scale ask of 31c buys NO for at most 69c.
       const order={
         ticker:body.ticker,
         client_order_id:clientOrderId(body.ticker),
         side:body.outcome==="YES"?"bid":"ask",
         count:body.count.toFixed(2),
-        price:body.outcome==="YES"?"0.6000":"0.4000",
+        price:body.outcome==="YES"?"0.6900":"0.3100",
         time_in_force:"immediate_or_cancel",
         post_only:false,
         self_trade_prevention_type:"taker_at_cross",

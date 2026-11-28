@@ -137,3 +137,57 @@ test("Active BTC fifteen-minute market discovery works without owner code",()=>w
   assert.equal(r.statusCode,200);
   assert.equal(r.body.market.status,"active");
 }));
+
+
+test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  process.env.PASSWORD="x";
+  const RealDate=global.Date;
+  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  global.Date=class extends RealDate {
+    constructor(...args){if(args.length)super(...args);else super(fixed);}
+    static now(){return fixed;}
+  };
+  try {
+    const login=await call({action:"start_session",password:"x"});
+    assert.equal(login.statusCode,200);
+    const captured=[];
+    global.fetch=async(url,opts)=>{
+      if(url.endsWith("/markets/KXBTC15M-26NOV281715-15"))
+        return {ok:true,json:async()=>({market:{status:"active",close_time:new RealDate(fixed+8*60000).toISOString()}})};
+      if(url.endsWith("/portfolio/balance"))
+        return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
+      if(url.endsWith("/portfolio/events/orders") && opts.method==="POST"){
+        captured.push(JSON.parse(opts.body));
+        return {ok:true,json:async()=>({order_id:"id123456",fill_count:"0.00",remaining_count:"0.00"})};
+      }
+      throw Error("Unexpected API request: "+url);
+    };
+    const auth={authorization:"Bearer "+login.body.sessionToken};
+    for(const outcome of ["YES","NO"]){
+      const r=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome,count:10},"POST",auth);
+      assert.equal(r.statusCode,200,JSON.stringify(r.body));
+      assert.equal(r.body.fillCount,"0.00");
+    }
+    assert.deepEqual(captured.map(o=>({side:o.side,price:o.price})),[
+      {side:"bid",price:"0.6900"},{side:"ask",price:"0.3100"}
+    ]);
+    assert.ok(captured.every(o=>o.time_in_force==="immediate_or_cancel"));
+    const over=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome:"YES",count:80},"POST",auth);
+    assert.equal(over.statusCode,409);
+    assert.equal(over.body.error,"BUDGET_EXCEEDED");
+    assert.equal(captured.length,2);
+  }finally {global.Date=RealDate;}
+}));
+
+test("Kalshi 429 returns a rate-limit error",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  global.fetch=async()=>({ok:false,status:429});
+  const r=await call({action:"balance"});
+  assert.equal(r.statusCode,429);
+  assert.equal(r.body.error,"KALSHI_RATE_LIMITED");
+}));

@@ -95,7 +95,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         if(j.isNull("ask"))return null
         return BigDecimal(j.getString("ask"))
     }
-    data class Submitted(val clientId:String,val orderId:String?)
+    data class Submitted(val clientId:String,val orderId:String?,val fillCount:BigDecimal?)
     fun submit(ticker:String,outcome:String,count:Int,clientId:String):Submitted {
         require(outcome=="YES"||outcome=="NO")
         require(ticker.startsWith("KXBTC15M-")&&count in 1..1000)
@@ -103,7 +103,9 @@ internal class KalshiPhoneApi(private val context: Context) {
             .put("outcome",outcome).put("count",count))
         return Submitted(
             result.optString("clientId").ifBlank {clientId},
-            result.optString("orderId").takeIf { it.isNotBlank() && it!="null" })
+            result.optString("orderId").takeIf { it.isNotBlank() && it!="null" },
+            result.optString("fillCount").toBigDecimalOrNull()
+        )
     }
     fun fills(orderId:String):List<JSONObject> {
         val result=call(JSONObject().put("action","fills")
