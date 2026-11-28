@@ -3,25 +3,26 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const handler = require("../api/kalshi.js");
 
-async function call(body = {}, method = "POST") {
+async function call(body = {}, method = "POST", headers = {}) {
   const out = {statusCode:200,body:null,headers:{}};
   const res = {
     setHeader(key,value) {out.headers[key]=value;return this;},
     status(code) {out.statusCode=code;return this;},
     json(value) {out.body=value;return this;}
   };
-  await handler({method,body:JSON.stringify(body),headers:{}},res);
+  await handler({method,body:JSON.stringify(body),headers},res);
   return out;
 }
 
 function withCreds(fn) {
   const orig={id:process.env.KALSHI_API_ID,key:process.env.KALSHI_API_KEY,
     owner:process.env.KALSHI_OWNER_ACCESS_CODE,binance:process.env.BINANCE_API_KEY,
-    fetch:global.fetch};
+    password:process.env.password,fetch:global.fetch};
   return Promise.resolve().then(fn).finally(()=>{
     global.fetch=orig.fetch;
     for(const [k,v] of [["KALSHI_API_ID",orig.id],["KALSHI_API_KEY",orig.key],
-      ["KALSHI_OWNER_ACCESS_CODE",orig.owner],["BINANCE_API_KEY",orig.binance]]){
+      ["KALSHI_OWNER_ACCESS_CODE",orig.owner],["BINANCE_API_KEY",orig.binance],
+      ["password",orig.password]]){
       if(v===undefined)delete process.env[k];else process.env[k]=v;
     }
   });
@@ -65,20 +66,60 @@ test("Kalshi key formats and invalid key error",()=>withCreds(async()=>{
   assert.equal(failed.body.error,"KALSHI_PRIVATE_KEY_FORMAT_INVALID");
 }));
 
-test("Password-free bridge verifies balance but never sends orders",()=>withCreds(async()=>{
+test("Missing password leaves Kalshi read access working and blocks all live orders",()=>withCreds(async()=>{
+  delete process.env.password;
   let requests=0;
-  global.fetch=async()=>{requests++;throw Error("Should never submit unauthenticated orders");};
+  global.fetch=async()=>{requests++;throw Error("No unauthenticated orders");};
   const caps=await call({action:"capabilities"});
   assert.equal(caps.statusCode,200);
   assert.equal(caps.body.tradingEnabled,false);
-  assert.equal(caps.body.reason,"ORDER_AUTH_REQUIRED");
+  assert.equal(caps.body.reason,"PASSWORD_NOT_CONFIGURED");
   const order=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",count:3});
-  assert.equal(order.statusCode,403);
-  assert.equal(order.body.error,"ORDER_AUTH_REQUIRED");
+  assert.equal(order.statusCode,503);
+  assert.equal(order.body.error,"PASSWORD_NOT_CONFIGURED");
   const fills=await call({action:"fills",orderId:"some-order-id"});
-  assert.equal(fills.statusCode,403);
-  assert.equal(fills.body.error,"ORDER_AUTH_REQUIRED");
+  assert.equal(fills.statusCode,503);
   assert.equal(requests,0);
+}));
+
+test("Password verified on Start creates a token; bad passwords cannot trade",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  process.env.password="x";
+  let requests=0;
+  global.fetch=async url=>{
+    requests++;
+    assert.ok(url.endsWith("/markets/KXBTC15M-26NOV281200-00"));
+    return {ok:true,json:async()=>({market:{
+      ticker:"KXBTC15M-26NOV281200-00",status:"closed",
+      close_time:new Date(Date.now()-60000).toISOString()
+    }})};
+  };
+  const caps=await call({action:"capabilities"});
+  assert.equal(caps.body.tradingEnabled,true);
+  assert.equal(caps.body.reason,"PASSWORD_START_AVAILABLE");
+  const incorrect=await call({action:"start_session",password:"wrong"});
+  assert.equal(incorrect.statusCode,401);
+  assert.equal(incorrect.body.error,"PASSWORD_INCORRECT");
+  assert.equal(requests,0);
+  const missing=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",count:3});
+  assert.equal(missing.statusCode,403);
+  assert.equal(missing.body.error,"TRADING_PASSWORD_REQUIRED");
+  const login=await call({action:"start_session",password:"x"});
+  assert.equal(login.statusCode,200);
+  assert.ok(login.body.sessionToken.length>50);
+  assert.ok(login.body.expiresAt>Date.now());
+  const bad=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",count:3},
+    "POST",{authorization:"Bearer "+login.body.sessionToken+"a"});
+  assert.equal(bad.statusCode,403);
+  assert.equal(bad.body.error,"TRADING_SESSION_INVALID");
+  assert.equal(requests,0);
+  const authorized=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",count:3},
+    "POST",{authorization:"Bearer "+login.body.sessionToken});
+  assert.equal(authorized.statusCode,409);
+  assert.equal(authorized.body.error,"OUTSIDE_TRADE_WINDOW");
+  assert.equal(requests,1);
 }));
 
 test("Active BTC fifteen-minute market discovery works without owner code",()=>withCreds(async()=>{
