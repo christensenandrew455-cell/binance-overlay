@@ -45,7 +45,7 @@ internal object KalshiPhoneAccess {
 
     fun save(context: Context, code: String) {
         // Preserve Unicode and all symbols exactly as entered.
-        require(code.length in 12..256) { "Password must contain 12 to 256 characters" }
+        require(code.isNotEmpty()) { "Password cannot be empty" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val encrypted = cipher.iv + cipher.doFinal(code.toByteArray(utf8))

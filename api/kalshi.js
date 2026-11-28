@@ -9,7 +9,7 @@ function authenticate(req) {
   // Permanent owner access key in Vercel. Never returned or embedded in the APK.
   // Each request must prove knowledge through a fresh HMAC-SHA256 signature.
   const key = process.env.KALSHI_OWNER_ACCESS_CODE;
-  if (typeof key !== "string" || Buffer.byteLength(key, "utf8") < 12)
+  if (typeof key !== "string" || key.length === 0)
     throw Object.assign(new Error("OWNER_ACCESS_NOT_CONFIGURED"), {status:503});
 
   const ts=req.headers["x-trader-timestamp"];

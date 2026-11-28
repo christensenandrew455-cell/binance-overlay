@@ -11,7 +11,9 @@ The owner access key is **not a single-use code**. Vercel checks it on
 to prove ownership; to avoid shipping the key in a public APK, the user
 enters it once after fingerprint unlock. It is encrypted in Android Keystore
 and reused whenever the service connects, without prompting on each request.
-The key does not expire after first use. A fresh timestamp and HMAC signature
+There is no password-length requirement: any nonempty password must match the
+`KALSHI_OWNER_ACCESS_CODE` value in Vercel byte-for-byte, including capitalization,
+spaces and symbols. The key does not expire after first use. A fresh timestamp and HMAC signature
 are used for each request so the actual key is never sent in network messages.
 
 ## Setup

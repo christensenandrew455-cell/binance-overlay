@@ -34,6 +34,27 @@ test("access is denied when permanent owner code is not configured",async()=>{
     else process.env.KALSHI_OWNER_ACCESS_CODE=old;
   }
 });
+
+test("owner password has no minimum or maximum character limit",async()=>{
+  const original=process.env.KALSHI_OWNER_ACCESS_CODE;
+  try{
+    for(const password of ["x","a".repeat(5000),"  a  ","π"]){
+      process.env.KALSHI_OWNER_ACCESS_CODE=password;
+      const body={action:"check_auth"};
+      const good=await call(body,sign(password,body));
+      assert.equal(good.statusCode,200,"Accepted exact password");
+      const bad=await call(body,sign(password+"!",body));
+      assert.equal(bad.statusCode,401,"Rejected a nonmatching password");
+    }
+    process.env.KALSHI_OWNER_ACCESS_CODE="";
+    const blank=await call({action:"check_auth"},sign("",{action:"check_auth"}));
+    assert.equal(blank.statusCode,503,"Empty Vercel password must not enable trading");
+  }finally{
+    if(original===undefined)delete process.env.KALSHI_OWNER_ACCESS_CODE;
+    else process.env.KALSHI_OWNER_ACCESS_CODE=original;
+  }
+});
+
 test("permanent owner code is used for EVERY request and never exposed",async()=>{
   const oldCode=process.env.KALSHI_OWNER_ACCESS_CODE;
   const oldId=process.env.KALSHI_API_ID;

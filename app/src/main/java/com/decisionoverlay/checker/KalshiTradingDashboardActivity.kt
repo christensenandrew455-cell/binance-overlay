@@ -156,10 +156,6 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             .setPositiveButton("START") { _, _ ->
                 val typed=field.text.toString()
                 field.text?.clear()
-                if(typed.length !in 12..256) {
-                    Toast.makeText(this,"Password must be 12–256 characters",Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
-                }
                 checkingPassword=true
                 refresh()
                 Thread {
