@@ -126,7 +126,7 @@ test("V2 orders use fixed-point contract counts and preserve direction",async()=
         return {ok:true,json:async()=>({orderbook_fp:{no_dollars:[["0.4000","50.00"]],
           yes_dollars:[["0.4000","50.00"]]}})};
       if(url.includes("/markets/"))
-        return {ok:true,json:async()=>({market:{status:"open",close_time:
+        return {ok:true,json:async()=>({market:{status:"active",close_time:
           new Date(Date.now()+9.5*60*1000).toISOString()}})};
       if(url.endsWith("/portfolio/balance"))
         return {ok:true,json:async()=>({balance:20000,portfolio_value:0})};
@@ -155,6 +155,35 @@ test("V2 orders use fixed-point contract counts and preserve direction",async()=
         assert.equal(recorded,null);
       }
     }
+  }finally{
+    global.fetch=originals.fetch;
+    for(const [name,value] of [["KALSHI_OWNER_ACCESS_CODE",originals.code],
+      ["KALSHI_API_ID",originals.id],["KALSHI_API_KEY",originals.key]]){
+      if(value===undefined)delete process.env[name];else process.env[name]=value;
+    }
+  }
+});
+
+test("open-market lookup accepts active status returned by Kalshi",async()=>{
+  const originals={code:process.env.KALSHI_OWNER_ACCESS_CODE,
+    id:process.env.KALSHI_API_ID,key:process.env.KALSHI_API_KEY,fetch:global.fetch};
+  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
+  const code="test-kalshi-market-lifecycle-password-2026";
+  const ticker="KXBTC15M-26NOV281200-00";
+  try{
+    process.env.KALSHI_OWNER_ACCESS_CODE=code;
+    process.env.KALSHI_API_ID="test-key";
+    process.env.KALSHI_API_KEY=privateKey.export({type:"pkcs8",format:"pem"});
+    global.fetch=async url=>{
+      assert.ok(url.includes("/markets?series_ticker=KXBTC15M&status=open"));
+      return {ok:true,json:async()=>({markets:[{ticker,status:"active",
+        close_time:new Date(Date.now()+6*60*1000).toISOString()}]})};
+    };
+    const body={action:"current_market"};
+    const response=await call(body,sign(code,body));
+    assert.equal(response.statusCode,200);
+    assert.equal(response.body.market.ticker,ticker);
+    assert.equal(response.body.market.status,"active");
   }finally{
     global.fetch=originals.fetch;
     for(const [name,value] of [["KALSHI_OWNER_ACCESS_CODE",originals.code],

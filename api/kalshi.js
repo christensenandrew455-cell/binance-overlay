@@ -157,7 +157,7 @@ module.exports=async function handler(req,res){
       const r=await kalshi("GET","/markets?series_ticker=KXBTC15M&status=open&limit=100");
       const now=Date.now();
       const matches=(r.markets||[]).filter(m=>validateTicker(m.ticker) &&
-        m.status==="open" && Number.isFinite(Date.parse(m.close_time)) &&
+        ["active","open"].includes(m.status) && Number.isFinite(Date.parse(m.close_time)) &&
         Date.parse(m.close_time)-900000<=now && Date.parse(m.close_time)>now);
       return res.status(200).json({market:matches.length===1?parseMarket(matches[0]):null});
     }
@@ -194,7 +194,7 @@ module.exports=async function handler(req,res){
         body.count<1||body.count>1000)return reject(res,400,"INVALID_ORDER");
       const current=await kalshi("GET","/markets/"+body.ticker);
       const market=current.market;
-      if(market?.status!=="open"||!validEntryWindow(market.close_time))
+      if(!["active","open"].includes(market?.status)||!validEntryWindow(market.close_time))
         return reject(res,409,"OUTSIDE_TRADE_WINDOW");
       const f=await funds();
       if(f.equityCents<10000)return reject(res,409,"BELOW_100_MINIMUM");
