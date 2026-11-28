@@ -17,12 +17,12 @@ async function call(body = {}, method = "POST", headers = {}) {
 function withCreds(fn) {
   const orig={id:process.env.KALSHI_API_ID,key:process.env.KALSHI_API_KEY,
     owner:process.env.KALSHI_OWNER_ACCESS_CODE,binance:process.env.BINANCE_API_KEY,
-    password:process.env.password,fetch:global.fetch};
+    password:process.env.PASSWORD,fetch:global.fetch};
   return Promise.resolve().then(fn).finally(()=>{
     global.fetch=orig.fetch;
     for(const [k,v] of [["KALSHI_API_ID",orig.id],["KALSHI_API_KEY",orig.key],
       ["KALSHI_OWNER_ACCESS_CODE",orig.owner],["BINANCE_API_KEY",orig.binance],
-      ["password",orig.password]]){
+      ["PASSWORD",orig.password]]){
       if(v===undefined)delete process.env[k];else process.env[k]=v;
     }
   });
@@ -67,7 +67,7 @@ test("Kalshi key formats and invalid key error",()=>withCreds(async()=>{
 }));
 
 test("Missing password leaves Kalshi read access working and blocks all live orders",()=>withCreds(async()=>{
-  delete process.env.password;
+  delete process.env.PASSWORD;
   let requests=0;
   global.fetch=async()=>{requests++;throw Error("No unauthenticated orders");};
   const caps=await call({action:"capabilities"});
@@ -86,7 +86,7 @@ test("Password verified on Start creates a token; bad passwords cannot trade",()
   const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
   process.env.KALSHI_API_ID="test-id";
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
-  process.env.password="x";
+  process.env.PASSWORD="x";
   let requests=0;
   global.fetch=async url=>{
     requests++;

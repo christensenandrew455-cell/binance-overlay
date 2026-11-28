@@ -131,8 +131,8 @@ module.exports=async function handler(req,res){
     const action=body.action;
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
-      tradingEnabled:typeof process.env.password==="string" && process.env.password.length>0,
-      reason:process.env.password?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
+      tradingEnabled:typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
+      reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json(startSession(body));
     if(action==="balance") return res.status(200).json(await funds());

@@ -140,7 +140,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             Toast.makeText(this,"Service error: ${e.message}",Toast.LENGTH_LONG).show()
         }
     }
-    /** Ask for the Vercel `password` on every Start, never persist it on the phone. */
+    /** Ask for the Vercel `PASSWORD` on every Start, never persist it on the phone. */
     private fun startDirect() {
         if(!unlocked || isFinishing || authorizingStart ||
             ledger.status().active || ledger.status().locked) return
@@ -178,7 +178,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                             val error=attempt.exceptionOrNull()?.message.orEmpty()
                             val display=when {
                                 "PASSWORD_INCORRECT" in error -> "Incorrect password"
-                                "PASSWORD_NOT_CONFIGURED" in error -> "Set the Vercel variable: password"
+                                "PASSWORD_NOT_CONFIGURED" in error -> "Set the Vercel variable: PASSWORD"
                                 "HTTP_404" in error -> "New server code not deployed yet"
                                 else -> "Trading authorization failed. Check your connection."
                             }

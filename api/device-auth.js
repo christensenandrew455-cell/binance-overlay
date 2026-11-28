@@ -7,7 +7,7 @@ function fail(error,status=403) {
   throw Object.assign(new Error(error),{status});
 }
 function requiredPassword() {
-  const p=process.env.password;
+  const p=process.env.PASSWORD;
   if(typeof p!=="string" || p.length===0)
     fail("PASSWORD_NOT_CONFIGURED",503);
   return p;

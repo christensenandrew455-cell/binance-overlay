@@ -9,7 +9,7 @@ copy your logs first.
 
 The Kalshi connection needs `KALSHI_API_ID` and `KALSHI_API_KEY` in Vercel.
 To authorize **live trading**, set a third Production environment variable named
-exactly `password` (lowercase). Its value may be any nonempty length; choose
+exactly `PASSWORD` (UPPERCASE). Its value may be any nonempty length; choose
 a hard-to-guess value. There is no Binance key or old owner access code.
 After deployment, tapping **START** on Android prompts for this password **every
 time**, then requests a signed, expiring 8-hour trading session from the server.
