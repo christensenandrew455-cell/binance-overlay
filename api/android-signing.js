@@ -33,7 +33,8 @@ async function verifyGithubOidc(authorization){
   if(claim.repository!==REPO) throw Error("CLAIM_REPOSITORY");
   if(String(claim.repository_id)!=="1448862212") throw Error("CLAIM_REPOSITORY_ID");
   if(claim.ref!=="refs/heads/main") throw Error("CLAIM_BRANCH");
-  if(claim.sub!=="repo:"+REPO+":ref:refs/heads/main") throw Error("CLAIM_SUBJECT");
+  // GitHub organizations can customize the OIDC subject template; bind to the
+  // signed repository ID, branch and exact workflow_ref instead.
   if(claim.workflow_ref!==WORKFLOW) throw Error("CLAIM_WORKFLOW");
   if(!["push","workflow_dispatch"].includes(claim.event_name)) throw Error("CLAIM_EVENT");
   if(typeof claim.exp!=="number" || claim.exp<now-10 || claim.exp>now+600 ||
