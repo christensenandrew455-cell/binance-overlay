@@ -1,90 +1,61 @@
 "use strict";
-// Device enrollment requires the Vercel variable named exactly "password".
-// A registered Android Keystore public key is certified with an HMAC derived
-// from the server-only password. The server needs no persistent device database.
-const crypto = require("node:crypto");
-const DAY = 24 * 60 * 60 * 1000;
-function failure(code,status=403) {
-  return Object.assign(new Error(code),{status});
+// Password-based Start authorization. No phone registration or stored password.
+// Clients get a short-lived, HMAC-protected session only after password check.
+const crypto=require("node:crypto");
+const LIFETIME_MS=8*60*60*1000;
+function fail(error,status=403) {
+  throw Object.assign(new Error(error),{status});
 }
-function configuredPassword() {
-  const value = process.env.password;
-  if (typeof value !== "string" || value.length === 0)
-    throw failure("DEVICE_PASSWORD_NOT_CONFIGURED",503);
-  return value;
+function requiredPassword() {
+  const p=process.env.password;
+  if(typeof p!=="string" || p.length===0)
+    fail("PASSWORD_NOT_CONFIGURED",503);
+  return p;
 }
-function mac(message) {
-  const key = crypto.createHash("sha256")
-    .update("kalshi-device-ticket-v1\0").update(configuredPassword()).digest();
-  return crypto.createHmac("sha256",key).update(message).digest();
+function hmac(data) {
+  const key=crypto.createHash("sha256")
+    .update("kalshi-start-session-v1\0").update(requiredPassword(),"utf8").digest();
+  return crypto.createHmac("sha256",key).update(data).digest();
 }
-function decodePublicKey(b64) {
-  if (typeof b64 !== "string" || b64.length < 64 || b64.length > 1024 ||
-      !/^[a-zA-Z0-9_-]+$/.test(b64))
-    throw failure("DEVICE_PUBLIC_KEY_INVALID",400);
-  try {
-    const key = crypto.createPublicKey({
-      key:Buffer.from(b64,"base64url"),format:"der",type:"spki"
-    });
-    if (key.asymmetricKeyType !== "ec" ||
-        key.asymmetricKeyDetails?.namedCurve !== "prime256v1")
-      throw Error("not P-256");
-    return key;
-  } catch {
-    throw failure("DEVICE_PUBLIC_KEY_INVALID",400);
-  }
+function startSession(body) {
+  const expected=crypto.createHash("sha256")
+    .update(requiredPassword(),"utf8").digest();
+  const actual=crypto.createHash("sha256")
+    .update(typeof body.password==="string"?body.password:"","utf8").digest();
+  if(!crypto.timingSafeEqual(expected,actual))
+    fail("PASSWORD_INCORRECT",401);
+  const expiresAt=Date.now()+LIFETIME_MS;
+  const data=Buffer.from(JSON.stringify({
+    scope:"kalshi-orders-v1",issuedAt:Date.now(),expiresAt,
+    nonce:crypto.randomBytes(16).toString("hex")
+  })).toString("base64url");
+  return {sessionToken:data+"."+hmac(data).toString("base64url"),expiresAt};
 }
-function enroll(body) {
-  const expected = crypto.createHash("sha256")
-    .update(configuredPassword(),"utf8").digest();
-  const supplied = crypto.createHash("sha256")
-    .update(typeof body.password === "string" ? body.password : "","utf8").digest();
-  if (!crypto.timingSafeEqual(expected,supplied))
-    throw failure("DEVICE_PASSWORD_INVALID",401);
-  // Do not log, return, or persist the supplied password.
-  const publicKey = body.publicKey;
-  decodePublicKey(publicKey);
-  const expiresAt = Date.now() + 365*DAY;
-  const data = Buffer.from(JSON.stringify({v:1,publicKey,expiresAt}),"utf8")
-    .toString("base64url");
-  return {deviceTicket:data+"."+mac(data).toString("base64url"),expiresAt};
+function authenticate(req) {
+  requiredPassword();
+  const authorization=req.headers?.authorization??req.headers?.Authorization;
+  if(typeof authorization!=="string" || !authorization.startsWith("Bearer "))
+    fail("TRADING_PASSWORD_REQUIRED");
+  const token=authorization.slice(7);
+  if(token.length>2048)fail("TRADING_SESSION_INVALID");
+  const parts=token.split(".");
+  if(parts.length!==2 || parts.some(p=>!p || !/^[A-Za-z0-9_-]+$/.test(p)))
+    fail("TRADING_SESSION_INVALID");
+  const expected=hmac(parts[0]);
+  const provided=Buffer.from(parts[1],"base64url");
+  if(provided.length!==expected.length ||
+      !crypto.timingSafeEqual(provided,expected))
+    fail("TRADING_SESSION_INVALID");
+  let session;
+  try {session=JSON.parse(Buffer.from(parts[0],"base64url").toString());}
+  catch {fail("TRADING_SESSION_INVALID");}
+  const now=Date.now();
+  if(session.scope!=="kalshi-orders-v1" ||
+      !Number.isSafeInteger(session.issuedAt) ||
+      session.issuedAt>now+10000 ||
+      !Number.isSafeInteger(session.expiresAt) ||
+      session.expiresAt>session.issuedAt+LIFETIME_MS ||
+      session.expiresAt<=now)
+    fail("TRADING_SESSION_EXPIRED");
 }
-function signedContent(body) {
-  // Field order is fixed on both Android and Node; never sign a JSON map's
-  // implementation-dependent key order.
-  return ["KALSHI_DEVICE_V1",String(body.deviceTime),body.deviceNonce,
-    body.action,body.ticker??"",body.outcome??"",
-    body.count===undefined?"":String(body.count),body.orderId??""].join("\n");
-}
-function authenticate(body) {
-  configuredPassword();
-  if (!["order","fills"].includes(body.action))
-    throw failure("DEVICE_ACTION_NOT_ALLOWED",403);
-  const ticket = body.deviceTicket;
-  if (typeof ticket !== "string" || ticket.length > 4096)
-    throw failure("DEVICE_AUTH_REQUIRED",403);
-  const parts=ticket.split(".");
-  if (parts.length!==2 || parts.some(x=>!x || !/^[A-Za-z0-9_-]+$/.test(x)))
-    throw failure("DEVICE_AUTH_INVALID",403);
-  const expected=mac(parts[0]);
-  const actual=Buffer.from(parts[1],"base64url");
-  if(actual.length!==expected.length || !crypto.timingSafeEqual(expected,actual))
-    throw failure("DEVICE_AUTH_INVALID",403);
-  let data;
-  try {data=JSON.parse(Buffer.from(parts[0],"base64url").toString("utf8"));}
-  catch {throw failure("DEVICE_AUTH_INVALID",403);}
-  if(data?.v!==1 || !Number.isSafeInteger(data.expiresAt) ||
-      data.expiresAt<Date.now()) throw failure("DEVICE_AUTH_EXPIRED",403);
-  if(!Number.isSafeInteger(body.deviceTime) ||
-      Math.abs(Date.now()-body.deviceTime)>45000 ||
-      typeof body.deviceNonce!=="string" ||
-      !/^[0-9a-f-]{36}$/.test(body.deviceNonce) ||
-      typeof body.deviceSignature!=="string" ||
-      !/^[A-Za-z0-9_-]{32,256}$/.test(body.deviceSignature))
-    throw failure("DEVICE_AUTH_INVALID",403);
-  const key=decodePublicKey(data.publicKey);
-  const ok=crypto.verify("sha256",Buffer.from(signedContent(body),"utf8"),
-    key,Buffer.from(body.deviceSignature,"base64url"));
-  if(!ok) throw failure("DEVICE_AUTH_INVALID",403);
-}
-module.exports={enroll,authenticate,signedContent};
+module.exports={startSession,authenticate};
