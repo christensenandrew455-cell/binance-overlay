@@ -14,7 +14,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
-        create("persistentRelease") {
+        create("buildLocalRelease") {
             val path = System.getenv("ANDROID_SIGNING_STORE_PATH")
             if (!path.isNullOrBlank()) {
                 storeFile = file(path)
@@ -27,7 +27,7 @@ android {
     }
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("persistentRelease")
+            signingConfig = signingConfigs.getByName("buildLocalRelease")
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro")

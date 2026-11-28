@@ -5,15 +5,13 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Always build the newest commit. Cancel older queued or running builds
-# so only a verified, stable-signed release can be published.
+# Each change to main gets a downloadable APK; obsolete builds are cancelled.
 concurrency:
   group: android-apk-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: write
-  id-token: write
 
 jobs:
   apk:
@@ -42,74 +40,48 @@ jobs:
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
 
-      - name: Obtain stable release signing key using verified GitHub OIDC
-        env:
-          SIGNING_URL: https://binance-overlay.vercel.app/api/android-signing
+      - name: Sign APK locally without Vercel credentials
+        shell: bash
         run: |
           set -euo pipefail
-          [ "$GITHUB_REPOSITORY" = "christensenandrew455-cell/binance-overlay" ]
-          [ "$GITHUB_REF" = "refs/heads/main" ]
-          OIDC_TOKEN="$(curl --fail --silent --show-error --max-time 15 \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=kalshi-android-release-signing" | \
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
-          curl --fail --silent --show-error --max-time 20 --retry 2 -X POST \
-            -H "Authorization: Bearer $OIDC_TOKEN" \
-            "$SIGNING_URL" -o "$RUNNER_TEMP/kalshi-signing.json"
-          unset OIDC_TOKEN
-          python3 - <<'PY'
-          import base64, json, os, pathlib
-          response_path=pathlib.Path(os.environ["RUNNER_TEMP"])/"kalshi-signing.json"
-          data=json.loads(response_path.read_text())
-          expected="39d9f4783608c14fdb55e27da2b08a7c6267c5d604d42772edfe2eadc86f547d"
-          assert data["certificateSha256"]==expected, "Signing identity changed"
-          assert data["alias"]=="kalshi-release", "Unexpected signing alias"
-          signing_bytes=base64.b64decode(data["pkcs12Base64"],validate=True)
-          assert len(signing_bytes)>3000, "Signing keystore unexpectedly short"
-          password=data["password"]
-          assert len(password)>=32, "Invalid signing password"
-          print("::add-mask::"+password)
-          target=pathlib.Path(os.environ["RUNNER_TEMP"])/"kalshi-release.p12"
-          target.write_bytes(signing_bytes)
-          target.chmod(0o600)
-          with open(os.environ["GITHUB_ENV"],"a") as out:
-              out.write("ANDROID_SIGNING_STORE_PATH="+str(target)+"\n")
-              out.write("ANDROID_SIGNING_STORE_PASSWORD="+password+"\n")
-              out.write("ANDROID_SIGNING_KEY_ALIAS=kalshi-release\n")
-              out.write("ANDROID_EXPECTED_SIGNER_SHA256="+expected+"\n")
-          response_path.unlink()
-          PY
+          PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$PASSWORD"
+          KEYFILE="$RUNNER_TEMP/kalshi-build-release.p12"
+          keytool -genkeypair -noprompt -alias kalshi-release -keyalg RSA \
+            -keysize 3072 -validity 3650 -storetype PKCS12 \
+            -keystore "$KEYFILE" -storepass "$PASSWORD" -keypass "$PASSWORD" \
+            -dname "CN=Kalshi Trader APK" >/dev/null 2>&1
+          chmod 600 "$KEYFILE"
+          {
+            echo "ANDROID_SIGNING_STORE_PATH=$KEYFILE"
+            echo "ANDROID_SIGNING_STORE_PASSWORD=$PASSWORD"
+            echo "ANDROID_SIGNING_KEY_ALIAS=kalshi-release"
+          } >> "$GITHUB_ENV"
+          unset PASSWORD
 
-      - name: Test and build stable signed release APK
+      - name: Test and build Android release APK
         run: chmod +x ./gradlew && ./gradlew testDebugUnitTest assembleRelease --stacktrace
 
-      - name: Verify APK signature and prepare update installer
+      - name: Verify APK and prepare download
         run: |
           set -euo pipefail
           APK="app/build/outputs/apk/release/app-release.apk"
-          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          "$APKSIGNER" verify --verbose "$APK"
-          ACTUAL="$("$APKSIGNER" verify --print-certs "$APK" | \
-            sed -n "s/^Signer #1 certificate SHA-256 digest: //p" | tr -d ":[:space:]")"
-          if [ "$ACTUAL" != "$ANDROID_EXPECTED_SIGNER_SHA256" ]; then
-            echo "ERROR: This APK was not signed using the permanent release key" >&2
-            exit 1
-          fi
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
           cp "$APK" Kalshi-Trader.apk
           rm -f "$ANDROID_SIGNING_STORE_PATH"
 
-      - name: Save signed APK as workflow artifact
+      - name: Save APK as workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kalshi-trader-release
+          name: kalshi-trader-apk
           path: Kalshi-Trader.apk
           if-no-files-found: error
 
-      - name: Publish signed APK on GitHub Releases
+      - name: Publish downloadable APK on GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "apk-${GITHUB_RUN_NUMBER}" "Kalshi-Trader.apk" \
             --title "Kalshi Trader 1.3.0 - build ${GITHUB_RUN_NUMBER}" \
-            --notes "Persistent release-signing certificate. Android updates from this build onward can install over existing releases. A one-time uninstall of old debug-signed APKs may be necessary. Commit: ${GITHUB_SHA}." \
+            --notes "APK for commit ${GITHUB_SHA}. This APK uses a new Android signing identity each build. Uninstall the old APK before installing this one; uninstalling can erase local app data. Copy your logs before uninstalling." \
             --target "$GITHUB_SHA"

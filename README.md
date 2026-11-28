@@ -1,3 +1,18 @@
+## Android APK releases
+
+Every change pushed to main triggers an Android build, unit tests, and a new
+downloadable `Kalshi-Trader.apk` on GitHub Releases. GitHub generates a
+temporary signing key for the APK, so no signing credentials are required in
+Vercel. Each APK uses a different signing signature: uninstall the old APK
+before installing the new version. Uninstalling may erase local app data;
+copy your logs first.
+
+The only required Vercel app variables are `KALSHI_API_ID`,
+`KALSHI_API_KEY`, `BINANCE_API_KEY`, and `KALSHI_OWNER_ACCESS_CODE`.
+The access code has no minimum length; it must match exactly when starting.
+
+---
+
 # BTC 15-minute BINANCE pattern backtest — 27 locked paths
 
 Tap **BACKTEST** then **RUN 100 BINANCE MARKETS** on the Android app. Only
