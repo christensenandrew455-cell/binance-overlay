@@ -239,6 +239,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 "NETWORK TIMEOUT · TAP REFRESH"
             s.reason=="VERCEL_CHECK_ENDPOINT_NOT_DEPLOYED" ->
                 "VERCEL SERVER UPDATE REQUIRED"
+            s.reason=="ORDER_AUTH_REQUIRED" ->
+                "KALSHI CONNECTED · TRADING REQUIRES DEVICE AUTH"
             s.reason=="KALSHI_API_KEY_REJECTED" ->
                 "KALSHI API KEY ID OR SIGNATURE REJECTED"
             s.reason=="KALSHI_PRIVATE_KEY_FORMAT_ERROR" ->

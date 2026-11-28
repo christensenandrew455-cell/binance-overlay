@@ -9,13 +9,12 @@ copy your logs first.
 
 The Kalshi trading bridge needs only two Vercel Production variables:
 `KALSHI_API_ID` and `KALSHI_API_KEY`. No Binance API key or owner
-password is used. The Android app keeps fingerprint unlock, and the START
-button enables live Kalshi orders within existing entry and bankroll limits.
-
-**Security warning:** The temporary no-password API exposes live trading
-actions publicly. Anyone who discovers the endpoint could attempt orders.
-Do not rely on this arrangement for an unattended or publicly accessible
-production account. Use a private/authenticated bridge before funding it.
+password is used. The Android app keeps fingerprint unlock. Public read-only balance/market
+requests do not use an owner password. The API returns capabilities indicating
+that unauthenticated live orders and fill-history requests are blocked. START
+checks capabilities before activating to avoid claiming it is trading when the
+server cannot authorize orders. Real-money order placement requires a future
+device-authenticated bridge; Kalshi credentials alone do not authorize callers.
 
 ---
 

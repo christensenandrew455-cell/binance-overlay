@@ -65,46 +65,20 @@ test("Kalshi key formats and invalid key error",()=>withCreds(async()=>{
   assert.equal(failed.body.error,"KALSHI_PRIVATE_KEY_FORMAT_INVALID");
 }));
 
-test("Orders preserve original risk limits and two-decimal contract counts",()=>withCreds(async()=>{
-  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
-  process.env.KALSHI_API_ID="test-id";
-  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
-  let order=null;
-  global.fetch=async(url,opts)=>{
-    if(url.includes("/markets/")&&url.endsWith("/orderbook"))
-      return {ok:true,json:async()=>({orderbook_fp:{
-        no_dollars:[["0.4000","50.00"]],yes_dollars:[["0.4000","50.00"]]}})};
-    if(url.includes("/markets/"))
-      return {ok:true,json:async()=>({market:{status:"active",
-        close_time:new Date(Date.now()+9.5*60*1000).toISOString()}})};
-    if(url.endsWith("/portfolio/balance"))
-      return {ok:true,json:async()=>({balance:20000,portfolio_value:0})};
-    if(url.endsWith("/portfolio/events/orders")){
-      order=JSON.parse(opts.body);
-      return {ok:true,json:async()=>({order_id:"test-order",fill_count:"3.00"})};
-    }
-    throw Error("Unexpected endpoint");
-  };
-  const hour=Number(new Intl.DateTimeFormat("en-US",
-    {timeZone:"America/New_York",hour:"2-digit",hourCycle:"h23"}).format(new Date()));
-  const allowed=(hour>=10&&hour<13)||(hour>=17&&hour<19);
-  for(const outcome of ["YES","NO"]){
-    order=null;
-    const r=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome,count:3});
-    if(allowed){
-      assert.equal(r.statusCode,200);
-      assert.equal(order.count,"3.00");
-      assert.equal(order.price,outcome==="YES"?"0.6000":"0.4000");
-      assert.equal(order.side,outcome==="YES"?"bid":"ask");
-    }else{
-      assert.equal(r.statusCode,409);
-      assert.equal(r.body.error,"OUTSIDE_TRADE_WINDOW");
-      assert.equal(order,null);
-    }
-  }
-  const tooLarge=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",
-    outcome:"YES",count:1001});
-  assert.equal(tooLarge.statusCode,400);
+test("Password-free bridge verifies balance but never sends orders",()=>withCreds(async()=>{
+  let requests=0;
+  global.fetch=async()=>{requests++;throw Error("Should never submit unauthenticated orders");};
+  const caps=await call({action:"capabilities"});
+  assert.equal(caps.statusCode,200);
+  assert.equal(caps.body.tradingEnabled,false);
+  assert.equal(caps.body.reason,"ORDER_AUTH_REQUIRED");
+  const order=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",count:3});
+  assert.equal(order.statusCode,403);
+  assert.equal(order.body.error,"ORDER_AUTH_REQUIRED");
+  const fills=await call({action:"fills",orderId:"some-order-id"});
+  assert.equal(fills.statusCode,403);
+  assert.equal(fills.body.error,"ORDER_AUTH_REQUIRED");
+  assert.equal(requests,0);
 }));
 
 test("Active BTC fifteen-minute market discovery works without owner code",()=>withCreds(async()=>{

@@ -123,6 +123,11 @@ class KalshiPhoneTradingService : Service() {
                         ledger.connectionVerified(funds)
                         if(command==ACTION_CONNECT) return@Thread
                         if(command==ACTION_START) {
+                            // Never show TRADING ACTIVE if the public bridge cannot authorize orders.
+                            if(!api.tradingEnabled()) {
+                                ledger.connectionFailed("ORDER_AUTH_REQUIRED")
+                                return@Thread
+                            }
                             val started = ledger.activate(funds)
                             if(started!="ACTIVE") {
                                 ledger.log("START_REJECTED",started)

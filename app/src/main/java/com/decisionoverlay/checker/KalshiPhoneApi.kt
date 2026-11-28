@@ -46,6 +46,10 @@ internal class KalshiPhoneApi(private val context: Context) {
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()
     }
+    fun tradingEnabled():Boolean {
+        val result=call(JSONObject().put("action","capabilities"))
+        return result.optBoolean("tradingEnabled",false)
+    }
     fun balance():Funds {
         val j=call(JSONObject().put("action","balance"))
         val equity=j.getLong("equityCents")
