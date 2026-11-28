@@ -12,14 +12,10 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-/**
- * No Kalshi private key is ever imported into this app. The owner access code
- * is encrypted with Android Keystore; its per-request HMAC authenticates to Vercel.
- */
+/** The Kalshi private key remains in Vercel; the phone sends no Kalshi credentials. */
 internal class KalshiPhoneApi(private val context: Context) {
     companion object {
         private const val API_URL = "https://binance-overlay.vercel.app/api/kalshi"
-        private const val API_ROUTE = "/api/kalshi"
     }
     private val http = OkHttpClient.Builder()
         .connectTimeout(5,TimeUnit.SECONDS)
@@ -28,16 +24,10 @@ internal class KalshiPhoneApi(private val context: Context) {
         .followRedirects(false)
         .build()
 
-    private fun call(payload: JSONObject, enteredPassword: String? = null): JSONObject {
+    private fun call(payload: JSONObject): JSONObject {
         val raw=payload.toString()
-        val stamp=System.currentTimeMillis().toString()
-        val signature=if(enteredPassword==null) KalshiPhoneAccess.sign(context,stamp,"POST",API_ROUTE,raw)
-            else KalshiPhoneAccess.signProvided(enteredPassword,stamp,"POST",API_ROUTE,raw)
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/json")
-            .header("X-Trader-Timestamp",stamp)
-            .header("X-Trader-Signature",signature)
-            // text/plain preserves the exact signed bytes for verification.
             .post(raw.toRequestBody("text/plain; charset=utf-8".toMediaType()))
             .build()
         return http.newCall(request).execute().use { res ->
@@ -52,14 +42,6 @@ internal class KalshiPhoneApi(private val context: Context) {
             runCatching {JSONObject(text)}
                 .getOrElse {error("SERVER_JSON_INVALID_${res.code}")}
         }
-    }
-    fun checkAuthWithPassword(password: String) {
-        val r=call(JSONObject().put("action","check_auth"),password)
-        check(r.optBoolean("authenticated",false)) { "SERVER_AUTH_CHECK_FAILED" }
-    }
-    fun checkAuth() {
-        val r=call(JSONObject().put("action","check_auth"))
-        check(r.optBoolean("authenticated",false)) { "SERVER_AUTH_CHECK_FAILED" }
     }
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()
