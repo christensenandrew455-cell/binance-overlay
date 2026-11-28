@@ -173,6 +173,10 @@ module.exports=async function handler(req,res){
       const r=await kalshi("GET","/markets/"+body.ticker);
       return res.status(200).json({market:parseMarket(r.market)});
     }
+    if(action==="asks") {
+      const r=await kalshi("GET","/markets/"+body.ticker+"/orderbook");
+      return res.status(200).json({yes:quote(r,"YES"),no:quote(r,"NO")});
+    }
     if(action==="ask") {
       if(!["YES","NO"].includes(body.outcome))return reject(res,400,"INVALID_OUTCOME");
       const r=await kalshi("GET","/markets/"+body.ticker+"/orderbook");
