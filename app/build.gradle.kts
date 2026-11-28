@@ -9,12 +9,25 @@ android {
         applicationId = "com.decisionoverlay.checker"
         minSdk = 26
         targetSdk = 35
-        versionCode = 17
-        versionName = "1.2.4"
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 18
+        versionName = "1.3.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    signingConfigs {
+        create("persistentRelease") {
+            val path = System.getenv("ANDROID_SIGNING_STORE_PATH")
+            if (!path.isNullOrBlank()) {
+                storeFile = file(path)
+                storeType = "PKCS12"
+                storePassword = System.getenv("ANDROID_SIGNING_STORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_SIGNING_KEY_ALIAS") ?: "kalshi-release"
+                keyPassword = System.getenv("ANDROID_SIGNING_STORE_PASSWORD")
+            }
+        }
     }
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("persistentRelease")
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro")
