@@ -310,10 +310,12 @@ class KalshiPhoneTradingService : Service() {
         // The exchange enforces the 69c maximum. No second quote request.
         if(!allowed(Instant.now(),m.closeTime) || stopped.get()) return
         // 69c maximum execution plus up to 10c/contract reserved for fees.
-        val count=(minOf(wager,funds.cashCents)/79L).toInt().coerceAtMost(1000)
+        val budgetCents=minOf(wager,funds.cashCents,funds.equityCents*30L/100L,60000L)
+        val count=(budgetCents/79L).toInt().coerceAtMost(1000)
         if(count<=0) return
         val clientId=api.newClientId()
         if(!ledger.claim(m.ticker,outcome,count,clientId)) return
+        ledger.log("ORDER_BUDGET","budget=${budgetCents}c contracts=$count maxEntry=69c feeReserve=10c worstCase=${count*79L}c")
         try {
             // An order with a network timeout is never resent automatically.
             if(stopped.get() || !ledger.status().active)
@@ -329,7 +331,10 @@ class KalshiPhoneTradingService : Service() {
             ledger.acknowledge(m.ticker,receipt.orderId)
         } catch(ex: Exception) {
             ledger.forceStop("ORDER_UNCERTAIN: review before restarting")
-            ledger.log("ORDER_ERROR",ex.javaClass.simpleName)
+            val detail=if(ex is IllegalStateException) ex.message.orEmpty().takeIf {
+                Regex("^(HTTP_[0-9]{3}_[A-Z0-9_]{1,80}|SERVER_JSON_INVALID_[0-9]{3}|TRADING_PASSWORD_REQUIRED|Unknown order status from Kalshi|Stopped after durable order claim)$").matches(it)
+            } else null
+            ledger.log("ORDER_ERROR",ex.javaClass.simpleName + (detail?.let { ": $it" } ?: ""))
             TradingNotifications.showStopped(this,"Order uncertain. Check logs and Kalshi.")
         }
     }
