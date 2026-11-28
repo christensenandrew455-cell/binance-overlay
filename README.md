@@ -7,14 +7,19 @@ Vercel. Each APK uses a different signing signature: uninstall the old APK
 before installing the new version. Uninstalling may erase local app data;
 copy your logs first.
 
-The Kalshi trading bridge needs only two Vercel Production variables:
-`KALSHI_API_ID` and `KALSHI_API_KEY`. No Binance API key or owner
-password is used. The Android app keeps fingerprint unlock. Public read-only balance/market
-requests do not use an owner password. The API returns capabilities indicating
-that unauthenticated live orders and fill-history requests are blocked. START
-checks capabilities before activating to avoid claiming it is trading when the
-server cannot authorize orders. Real-money order placement requires a future
-device-authenticated bridge; Kalshi credentials alone do not authorize callers.
+The Kalshi connection needs `KALSHI_API_ID` and `KALSHI_API_KEY` in Vercel.
+To authorize **live trading**, set a third Production environment variable named
+exactly `password` (lowercase). Its value may be any nonempty length; choose
+a hard-to-guess value. There is no Binance key or old owner access code.
+After deployment, tapping **START** on Android prompts for this password **every
+time**, then requests a signed, expiring 8-hour trading session from the server.
+Wrong passwords never start trading. The Android app keeps fingerprint unlock;
+it never stores the entered password or Kalshi private key. Session tokens are
+held in memory only and discarded at STOP/service termination. Orders and
+fill history require a valid session. No device registration or additional
+Vercel authentication code is used. Deploy the updated backend in the
+Vercel project serving `binance-overlay-brown.vercel.app`, and install
+the matching updated APK; the variable by itself does not update old code.
 
 ---
 
