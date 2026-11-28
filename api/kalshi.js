@@ -1,8 +1,8 @@
 // Kalshi-only Vercel bridge. Private API credentials remain server-side.
 // Public compatibility bridge: read-only actions are available without a password.
-// Real-money orders and account fill history remain unavailable without device authentication.
+// Real-money orders and fill history require a password-authorized Start session.
 const crypto = require("node:crypto");
-const {enroll,authenticate} = require("./device-auth");
+const {startSession,authenticate} = require("./device-auth");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
 function reject(res, status, error) {
@@ -132,9 +132,9 @@ module.exports=async function handler(req,res){
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
       tradingEnabled:typeof process.env.password==="string" && process.env.password.length>0,
-      reason:process.env.password?"DEVICE_AUTH_AVAILABLE":"DEVICE_PASSWORD_NOT_CONFIGURED"
+      reason:process.env.password?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
-    if(action==="device_register") return res.status(200).json(enroll(body));
+    if(action==="start_session") return res.status(200).json(startSession(body));
     if(action==="balance") return res.status(200).json(await funds());
     if(action==="current_market") {
       const r=await kalshi("GET","/markets?series_ticker=KXBTC15M&status=open&limit=100");
@@ -145,7 +145,7 @@ module.exports=async function handler(req,res){
       return res.status(200).json({market:matches.length===1?parseMarket(matches[0]):null});
     }
     if(action==="fills"){
-      authenticate(body);
+      authenticate(req);
       if(typeof body.orderId!=="string"||!/^[-A-Za-z0-9]{8,128}$/.test(body.orderId))
         return reject(res,400,"INVALID_ORDER_ID");
       const all=[];let cursor="";
@@ -174,7 +174,7 @@ module.exports=async function handler(req,res){
       return res.status(200).json({ask:quote(r,body.outcome)});
     }
     if(action==="order"){
-      authenticate(body);
+      authenticate(req);
       if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||
         body.count<1||body.count>1000)return reject(res,400,"INVALID_ORDER");
       const current=await kalshi("GET","/markets/"+body.ticker);
