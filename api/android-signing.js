@@ -71,7 +71,16 @@ module.exports=async function handler(req,res){
       alias:"kalshi-release",
       certificateSha256:"39d9f4783608c14fdb55e27da2b08a7c6267c5d604d42772edfe2eadc86f547d"
     });
-  }catch{
+  }catch(error){
+    // Only emit this fixed internal classification. Never log OIDC JWTs,
+    // signing keystore bytes, password, or request authorization headers.
+    const reason=error instanceof Error ? error.message : "UNKNOWN";
+    if(["MISSING_ID_TOKEN","BAD_TOKEN","BAD_HEADER","WRONG_GITHUB_WORKFLOW",
+      "JWK_UNAVAILABLE","JWK_NOT_FOUND","WRONG_SIGNATURE"].includes(reason)) {
+      console.warn("ANDROID_SIGNING_ACCESS_DENIED",reason);
+    } else {
+      console.warn("ANDROID_SIGNING_ACCESS_DENIED","UNKNOWN");
+    }
     return deny(res,401,"GITHUB_IDENTITY_NOT_AUTHORIZED");
   }
 };
