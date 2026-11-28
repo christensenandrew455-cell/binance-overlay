@@ -24,6 +24,13 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify password authorization and Kalshi bridge tests
+        run: node --test tools/test_vercel_bridge.js
+
       - name: Install Android SDK packages
         run: |
           set -euo pipefail
