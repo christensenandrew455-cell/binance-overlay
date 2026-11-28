@@ -1,34 +1,11 @@
-// Vercel Kalshi bridge. Every request requires a fresh HMAC signed with the\n// permanent owner's access code. Kalshi private credentials stay server-side.
+// Kalshi-only Vercel bridge. Private API credentials remain server-side.
+// WARNING: This temporary no-password endpoint is publicly reachable.
 const crypto = require("node:crypto");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
 function reject(res, status, error) {
   res.status(status).json({error});
 }
-function authenticate(req) {
-  // Permanent owner access key in Vercel. Never returned or embedded in the APK.
-  // Each request must prove knowledge through a fresh HMAC-SHA256 signature.
-  const key = process.env.KALSHI_OWNER_ACCESS_CODE;
-  if (typeof key !== "string" || key.length === 0)
-    throw Object.assign(new Error("OWNER_ACCESS_NOT_CONFIGURED"), {status:503});
-
-  const ts=req.headers["x-trader-timestamp"];
-  const signature=req.headers["x-trader-signature"];
-  if (typeof ts!=="string" || !/^\d{13}$/.test(ts) ||
-      Math.abs(Date.now()-Number(ts))>30_000 ||
-      typeof signature!=="string" || !/^[A-Za-z0-9+/]{43}=$/.test(signature))
-    throw Object.assign(new Error("AUTH_FAILED"),{status:401});
-
-  const raw = typeof req.body==="string" ? req.body : JSON.stringify(req.body||{});
-  const digest=crypto.createHash("sha256").update(raw, "utf8").digest("hex");
-  const message=[ts,req.method.toUpperCase(),"/api/kalshi",digest].join("\n");
-  const expected=crypto.createHmac("sha256",Buffer.from(key,"utf8"))
-    .update(message,"utf8").digest();
-  const supplied=Buffer.from(signature,"base64");
-  if (supplied.length!==expected.length || !crypto.timingSafeEqual(expected,supplied))
-    throw Object.assign(new Error("AUTH_FAILED"),{status:401});
-}
-
 function readKalshiPrivateKey(input) {
   if (typeof input!=="string") throw new Error("NOT_STRING");
   let value=input.trim();
@@ -147,11 +124,9 @@ module.exports=async function handler(req,res){
   res.setHeader("Access-Control-Allow-Origin","null");
   if(req.method!=="POST")return reject(res,405,"METHOD_NOT_ALLOWED");
   try{
-    authenticate(req);
     const body = typeof req.body==="string" ? JSON.parse(req.body) : req.body;
     if(!body||typeof body!=="object")return reject(res,400,"INVALID_REQUEST");
     const action=body.action;
-    if(action==="check_auth") return res.status(200).json({authenticated:true});
     if(action==="balance") return res.status(200).json(await funds());
     if(action==="current_market") {
       const r=await kalshi("GET","/markets?series_ticker=KXBTC15M&status=open&limit=100");
