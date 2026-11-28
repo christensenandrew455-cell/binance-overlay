@@ -17,9 +17,9 @@ import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * On-phone Kalshi foreground trader. User Start follows password verification;
- * the Kalshi private key is held by the server, never imported to the APK.
- * No orders are submitted until authentication + risk + schedule pass.
+ * On-phone Kalshi foreground trader, started after phone fingerprint unlock.
+ * The Kalshi private key remains on the server, never imported to the APK.
+ * No orders are submitted until account balance, risk and schedule checks pass.
  */
 class KalshiPhoneTradingService : Service() {
     companion object {
@@ -96,9 +96,9 @@ class KalshiPhoneTradingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             null -> {
-                // Never resume trading after OS/process restart without a new Start password.
+                // Never resume trading after OS/process restart without user pressing Start.
                 stopped.set(true)
-                ledger.stop("RESTART_REQUIRES_PASSWORD")
+                ledger.stop("RESTART_REQUIRES_START")
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -116,13 +116,9 @@ class KalshiPhoneTradingService : Service() {
                 foreground(preparingNotification())
                 val command = intent?.action
                 Thread({
-                    var connectionStage = "OWNER_ACCESS"
+                    var connectionStage = "KALSHI_BALANCE"
                     try {
-                        // Authenticate the permanent owner access key with Vercel first,
-                        // separately from Kalshi's private account balance request.
-                        api.checkAuth()
-                        ledger.log("OWNER_ACCESS_VERIFIED","Vercel accepted the signed access key")
-                        connectionStage = "KALSHI_BALANCE"
+                        // Validate real Kalshi connectivity before activating trading.
                         val funds = api.balance()
                         ledger.connectionVerified(funds)
                         if(command==ACTION_CONNECT) return@Thread
@@ -150,17 +146,6 @@ class KalshiPhoneTradingService : Service() {
                             ex is javax.net.ssl.SSLException -> "PHONE_TLS_ERROR"
                             ex is java.net.SocketTimeoutException ||
                                 ex is java.io.InterruptedIOException -> "PHONE_NETWORK_TIMEOUT"
-                            "ACCESS CODE NOT SET UP" in message -> "ENTER_ACCESS_CODE"
-                            "INVALID STORED ACCESS CODE" in message ||
-                                "AEADBADTAG" in message -> "LOCAL_ACCESS_KEY_DECRYPT_FAILED"
-                            "HTTP_400_UNSUPPORTED_ACTION" in message &&
-                                connectionStage=="OWNER_ACCESS" ->
-                                    "VERCEL_CHECK_ENDPOINT_NOT_DEPLOYED"
-                            "HTTP_401_AUTH_FAILED" in message -> "OWNER_ACCESS_KEY_REJECTED"
-                            "HTTP_503_OWNER_ACCESS_NOT_CONFIGURED" in message ->
-                                "VERCEL_ACCESS_KEY_NOT_LOADED"
-                            "HTTP_403_PHONE_NOT_PAIRED" in message ->
-                                "VERCEL_OLD_AUTH_DEPLOYMENT"
                             "HTTP_503_KALSHI_PRIVATE_KEY_FORMAT_INVALID" in message ->
                                 "KALSHI_PRIVATE_KEY_FORMAT_ERROR"
                             "HTTP_503_KALSHI_NOT_CONFIGURED" in message ->
