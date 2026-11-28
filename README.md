@@ -7,9 +7,15 @@ Vercel. Each APK uses a different signing signature: uninstall the old APK
 before installing the new version. Uninstalling may erase local app data;
 copy your logs first.
 
-The only required Vercel app variables are `KALSHI_API_ID`,
-`KALSHI_API_KEY`, `BINANCE_API_KEY`, and `KALSHI_OWNER_ACCESS_CODE`.
-The access code has no minimum length; it must match exactly when starting.
+The Kalshi trading bridge needs only two Vercel Production variables:
+`KALSHI_API_ID` and `KALSHI_API_KEY`. No Binance API key or owner
+password is used. The Android app keeps fingerprint unlock, and the START
+button enables live Kalshi orders within existing entry and bankroll limits.
+
+**Security warning:** The temporary no-password API exposes live trading
+actions publicly. Anyone who discovers the endpoint could attempt orders.
+Do not rely on this arrangement for an unattended or publicly accessible
+production account. Use a private/authenticated bridge before funding it.
 
 ---
 
