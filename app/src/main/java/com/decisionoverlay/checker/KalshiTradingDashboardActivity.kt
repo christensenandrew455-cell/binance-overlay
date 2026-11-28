@@ -204,6 +204,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         content.addView(button("CHECK VERCEL CONNECTION & BALANCE") {
             command(KalshiPhoneTradingService.ACTION_CONNECT)
         })
+        content.addView(button("CHECK FOR APP UPDATES") {
+            // Android requires user confirmation to install an APK. Future
+            // releases use a stable certificate, so uninstall is unnecessary.
+            startActivity(Intent(Intent.ACTION_VIEW,
+                android.net.Uri.parse("https://github.com/christensenandrew455-cell/binance-overlay/releases/latest")))
+        })
         resetButton=button("RESET LOCK AFTER REVIEW") {
             AlertDialog.Builder(this)
                 .setTitle("Reset trading lock?")
