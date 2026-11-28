@@ -5,12 +5,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Let the latest commit finish building instead of cancelling an in-progress
-# run whenever another push arrives. This avoids confusing priority-cancellation
-# messages while the APK is being published.
+# Always build the newest commit. Cancel older queued or running builds
+# so only a verified, stable-signed release can be published.
 concurrency:
   group: android-apk-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: write
