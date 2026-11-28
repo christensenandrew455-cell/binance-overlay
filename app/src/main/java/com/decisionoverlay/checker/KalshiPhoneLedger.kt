@@ -155,7 +155,7 @@ internal class KalshiPhoneLedger(context: Context) :
             writableDatabase.execSQL("""INSERT INTO orders
                 (ticker,outcome,client_id,count,status,created) VALUES (?,?,?,?,?,?)""",
                 arrayOf(ticker,outcome,clientId,count,"UNCERTAIN",System.currentTimeMillis()))
-            log("ORDER_SENT","ticker=$ticker outcome=$outcome contracts=$count id=$clientId max=60c")
+            log("ORDER_SENT","ticker=$ticker outcome=$outcome contracts=$count id=$clientId max=69c")
             return true
         } catch(_: Exception) { return false }
     }
