@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.text.InputType
+import android.widget.EditText
+import androidx.appcompat.app.AlertDialog
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -51,6 +54,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var startButton:Button
     private lateinit var stopButton:Button
     private var checkingBalance=false
+    private var authorizingStart=false
+    private var startRequestId=0
     private val ledger by lazy {KalshiPhoneLedger(this)}
     private val permission=registerForActivityResult(
         ActivityResultContracts.RequestPermission()) {}
@@ -135,10 +140,54 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             Toast.makeText(this,"Service error: ${e.message}",Toast.LENGTH_LONG).show()
         }
     }
-    /** Start live trading after the existing fingerprint unlock; no password prompt. */
+    /** Ask for the Vercel `password` on every Start, never persist it on the phone. */
     private fun startDirect() {
-        if(!unlocked || isFinishing || ledger.status().active || ledger.status().locked) return
-        command(KalshiPhoneTradingService.ACTION_START)
+        if(!unlocked || isFinishing || authorizingStart ||
+            ledger.status().active || ledger.status().locked) return
+        val field=EditText(this).apply {
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint="Trading password"
+            isSingleLine=true
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Start Kalshi trading")
+            .setMessage("Enter the password you set in Vercel.")
+            .setView(field)
+            .setNegativeButton("Cancel",null)
+            .setPositiveButton("Start") { _,_ ->
+                val password=field.text.toString()
+                field.text.clear()
+                if(password.isEmpty()) {
+                    Toast.makeText(this,"Enter your trading password",Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                authorizingStart=true
+                val request=++startRequestId
+                refresh()
+                Thread({
+                    val attempt=runCatching {KalshiPhoneApi(this).authorizeStart(password)}
+                    runOnUiThread {
+                        if(request!=startRequestId || !unlocked || isFinishing) {
+                            KalshiPhoneApi(this).clearSession()
+                            return@runOnUiThread
+                        }
+                        authorizingStart=false
+                        if(attempt.isSuccess) {
+                            command(KalshiPhoneTradingService.ACTION_START)
+                        } else {
+                            val error=attempt.exceptionOrNull()?.message.orEmpty()
+                            val display=when {
+                                "PASSWORD_INCORRECT" in error -> "Incorrect password"
+                                "PASSWORD_NOT_CONFIGURED" in error -> "Set the Vercel variable: password"
+                                "HTTP_404" in error -> "New server code not deployed yet"
+                                else -> "Trading authorization failed. Check your connection."
+                            }
+                            Toast.makeText(this,display,Toast.LENGTH_LONG).show()
+                        }
+                        refresh()
+                    }
+                },"KalshiStartAuthorization").start()
+            }.show()
     }
 
     private fun refreshKalshi() {
@@ -191,7 +240,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         wager=label("FIXED WAGER —",14f,muted).also{content.addView(it)}
         val row=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL}
         startButton=button("START") { startDirect() }
-        stopButton=button("STOP") {command(KalshiPhoneTradingService.ACTION_STOP)}
+        stopButton=button("STOP") {
+            startRequestId++
+            authorizingStart=false
+            KalshiPhoneApi(this).clearSession()
+            command(KalshiPhoneTradingService.ACTION_STOP)
+        }
         row.addView(startButton,LinearLayout.LayoutParams(0,dp(54),1f))
         row.addView(stopButton,LinearLayout.LayoutParams(0,dp(54),1f))
         content.addView(row)
@@ -240,7 +294,11 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.reason=="VERCEL_CHECK_ENDPOINT_NOT_DEPLOYED" ->
                 "VERCEL SERVER UPDATE REQUIRED"
             s.reason=="ORDER_AUTH_REQUIRED" ->
-                "KALSHI CONNECTED · TRADING REQUIRES DEVICE AUTH"
+                "KALSHI CONNECTED · PRESS START FOR PASSWORD"
+            s.reason=="PASSWORD_NOT_CONFIGURED" ->
+                "TRADING PASSWORD NOT SET IN VERCEL"
+            s.reason=="TRADING_PASSWORD_REQUIRED" ->
+                "PRESS START TO ENTER TRADING PASSWORD"
             s.reason=="KALSHI_API_KEY_REJECTED" ->
                 "KALSHI API KEY ID OR SIGNATURE REJECTED"
             s.reason=="KALSHI_PRIVATE_KEY_FORMAT_ERROR" ->
@@ -260,7 +318,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
         balance.text=if(recent) s.equity?.let{money(it)}?:"—" else "—"
         wager.text="FIXED WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
-        startButton.isEnabled=!s.active&&!s.locked
+        startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart
         stopButton.isEnabled=true
         val t=ledger.today()
         counts.text="WINS ${t.wins}        LOSSES ${t.losses}"
