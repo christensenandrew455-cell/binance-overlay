@@ -95,6 +95,13 @@ internal class KalshiPhoneApi(private val context: Context) {
         if(j.isNull("ask"))return null
         return BigDecimal(j.getString("ask"))
     }
+    data class Asks(val yes:BigDecimal?,val no:BigDecimal?)
+    fun asks(ticker:String):Asks {
+        val j=call(JSONObject().put("action","asks").put("ticker",ticker))
+        fun price(key:String):BigDecimal? =
+            if(j.isNull(key)) null else BigDecimal(j.getString(key))
+        return Asks(price("yes"),price("no"))
+    }
     data class Submitted(val clientId:String,val orderId:String?,val fillCount:BigDecimal?)
     fun submit(ticker:String,outcome:String,count:Int,clientId:String):Submitted {
         require(outcome=="YES"||outcome=="NO")
