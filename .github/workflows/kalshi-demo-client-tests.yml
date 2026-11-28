@@ -29,4 +29,4 @@ jobs:
         with:
           node-version: "22"
       - name: Vercel bridge JavaScript tests
-        run: node --test tools/test_vercel_bridge.js
+        run: node --test tools/test_vercel_bridge.js tools/test_android_signing.js
