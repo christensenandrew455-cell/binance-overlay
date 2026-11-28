@@ -104,6 +104,7 @@ class KalshiPhoneTradingService : Service() {
             }
             ACTION_STOP -> {
                 stopped.set(true)
+                api.clearSession()
                 ledger.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 TradingNotifications.showStopped(this,"Stopped by you")
@@ -123,9 +124,12 @@ class KalshiPhoneTradingService : Service() {
                         ledger.connectionVerified(funds)
                         if(command==ACTION_CONNECT) return@Thread
                         if(command==ACTION_START) {
-                            // Never show TRADING ACTIVE if the public bridge cannot authorize orders.
+                            if(!api.hasSession()) {
+                                ledger.connectionFailed("TRADING_PASSWORD_REQUIRED")
+                                return@Thread
+                            }
                             if(!api.tradingEnabled()) {
-                                ledger.connectionFailed("ORDER_AUTH_REQUIRED")
+                                ledger.connectionFailed("PASSWORD_NOT_CONFIGURED")
                                 return@Thread
                             }
                             val started = ledger.activate(funds)
@@ -176,6 +180,7 @@ class KalshiPhoneTradingService : Service() {
                         }
                         ledger.connectionFailed(reason)
                     } finally {
+                        api.clearSession()
                         if (ledger.status().active) {
                             ledger.connectionFailed("TRADING_WORKER_STOPPED")
                         }
@@ -255,6 +260,12 @@ class KalshiPhoneTradingService : Service() {
             } catch (ex: Exception) {
                 trackers.clear()
                 val error=ex.javaClass.simpleName+": "+ex.message.orEmpty().take(130)
+                if("TRADING_SESSION_" in error || "TRADING_PASSWORD_REQUIRED" in error) {
+                    ledger.forceStop("TRADING_SESSION_EXPIRED: press Start and enter password")
+                    TradingNotifications.showStopped(this,"Trading session expired. Press Start again.")
+                    stopped.set(true)
+                    break
+                }
                 if(error!=lastError) ledger.log("WORKER_ERROR",error)
                 lastError=error
             }
