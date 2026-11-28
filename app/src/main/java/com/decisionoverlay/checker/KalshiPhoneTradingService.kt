@@ -276,11 +276,13 @@ class KalshiPhoneTradingService : Service() {
                         if(trackers.keys.any { !it.startsWith("$keys:") }) trackers.clear()
                         // Observe both contract ask series, including a few minutes
                         // before the allowed trigger minute, to detect 50 -> 60.
+                        val quotes=api.asks(keys)
+                        val sampledAt=SystemClock.elapsedRealtime()
                         for (outcome in listOf("YES","NO")) {
                             if(stopped.get() || !ledger.status().active) break
-                            val quote=api.ask(keys,outcome)
+                            val quote=if(outcome=="YES") quotes.yes else quotes.no
                             val tracker=trackers.getOrPut("$keys:$outcome") { QuoteTrigger() }
-                            val triggerTime=SystemClock.elapsedRealtime()
+                            val triggerTime=sampledAt
                             val decision=tracker.read(quote,triggerTime)
                             if(tracker.startedWatch)
                                 ledger.log("WATCH_50","market=$keys outcome=$outcome ask=$quote firstSeenUtc=${Instant.ofEpochMilli(tracker.firstSeenAt!!)}")
