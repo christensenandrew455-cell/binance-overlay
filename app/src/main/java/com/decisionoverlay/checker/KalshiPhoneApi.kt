@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit
 internal class KalshiPhoneApi(private val context: Context) {
     companion object {
         private const val API_URL = "https://binance-overlay-brown.vercel.app/api/kalshi"
+        @Volatile private var activeSession: String? = null
     }
     private val http = OkHttpClient.Builder()
         .connectTimeout(5,TimeUnit.SECONDS)
@@ -26,10 +27,14 @@ internal class KalshiPhoneApi(private val context: Context) {
 
     private fun call(payload: JSONObject): JSONObject {
         val raw=payload.toString()
-        val request=Request.Builder().url(API_URL)
+        val builder=Request.Builder().url(API_URL)
             .header("Accept","application/json")
             .post(raw.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-            .build()
+        if(payload.optString("action") in setOf("order","fills")) {
+            val session=activeSession ?: error("TRADING_PASSWORD_REQUIRED")
+            builder.header("Authorization","Bearer $session")
+        }
+        val request=builder.build()
         return http.newCall(request).execute().use { res ->
             val text=res.body?.string().orEmpty()
             if (!res.isSuccessful) {
@@ -46,6 +51,17 @@ internal class KalshiPhoneApi(private val context: Context) {
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()
     }
+    /** A new password is required for every press of START. Never save it. */
+    fun authorizeStart(password: String) {
+        activeSession=null
+        val j=call(JSONObject().put("action","start_session").put("password",password))
+        val token=j.getString("sessionToken")
+        require(token.length in 60..2048) {"TRADING_SESSION_INVALID"}
+        activeSession=token
+    }
+    fun clearSession() { activeSession=null }
+    fun hasSession(): Boolean = !activeSession.isNullOrBlank()
+
     fun tradingEnabled():Boolean {
         val result=call(JSONObject().put("action","capabilities"))
         return result.optBoolean("tradingEnabled",false)
