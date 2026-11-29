@@ -229,6 +229,34 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private var backtestRunning=false
+    private fun saveBacktestReport(report:String){
+        val filename="Kalshi-100-nights-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val saved=runCatching{
+            if(Build.VERSION.SDK_INT>=29){
+                val values=android.content.ContentValues().apply{
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/plain")
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS)
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                }
+                val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)
+                    ?:error("Cannot create download")
+                try{
+                    val output=contentResolver.openOutputStream(uri)?:error("Cannot open download")
+                    output.use{it.write(report.toByteArray(Charsets.UTF_8))}
+                    val done=android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)}
+                    contentResolver.update(uri,done,null,null)
+                }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+                "Downloads/"+filename
+            }else{
+                val dir=getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir
+                val file=java.io.File(dir,filename)
+                file.writeText(report,Charsets.UTF_8)
+                file.absolutePath
+            }
+        }
+        Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
+    }
     private fun showOvernightBacktest(){
         if(ledger.status().active || authorizingStart){
             Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
@@ -239,59 +267,37 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("BTC 15-minute • 11 PM–10 AM Eastern",16f))
-        panel.addView(label("50¢ → 60–69¢ within 120 seconds. Historical one-minute quote samples; no live orders.",13f,muted))
-        val selector=android.widget.Spinner(this)
-        val options=listOf("7 nights","30 nights","60 nights")
-        selector.adapter=android.widget.ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,options)
-        selector.setSelection(1)
-        panel.addView(selector)
-        val report=label("Choose the number of nights and press RUN.",12f)
+        panel.addView(label("100 nights • BTC 15-minute • 11 PM–10 AM Eastern",16f))
+        val report=label("Downloading historical markets…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
-        panel.addView(scroll,LinearLayout.LayoutParams(-1,dp(280)))
-        val cancelled=java.util.concurrent.atomic.AtomicBoolean(false)
+        panel.addView(scroll,LinearLayout.LayoutParams(-1,dp(300)))
         var resultText=""
-        val copy=button("COPY RESULTS"){
-            if(resultText.isNotBlank()){
-                val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Kalshi overnight backtest",resultText))
-                Toast.makeText(this,"Backtest copied",Toast.LENGTH_SHORT).show()
-            }
+        val download=button("DOWNLOAD"){
+            if(resultText.isNotBlank())saveBacktestReport(resultText)
         }
-        copy.isEnabled=false
-        panel.addView(copy)
+        download.isEnabled=false
+        panel.addView(download)
+        val cancelled=java.util.concurrent.atomic.AtomicBoolean(false)
         val dialog=AlertDialog.Builder(this).setTitle("OVERNIGHT BACKTEST")
-            .setView(panel).setPositiveButton("RUN",null)
-            .setNegativeButton("CLOSE",null).create()
+            .setView(panel).create()
         dialog.setOnDismissListener{cancelled.set(true)}
-        dialog.setOnShowListener{
-            val run=dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            run.setOnClickListener{
-                if(backtestRunning || ledger.status().active || authorizingStart)return@setOnClickListener
-                backtestRunning=true
-                cancelled.set(false)
-                val days=listOf(7,30,60)[selector.selectedItemPosition]
-                run.isEnabled=false;selector.isEnabled=false;copy.isEnabled=false
-                report.text="Downloading settled markets…"
-                Thread({
-                    val result=runCatching{
-                        KalshiOvernightBacktest().run(days,{cancelled.get() || ledger.status().active}){
-                            progress->runOnUiThread{if(dialog.isShowing)report.text=progress}
-                        }
-                    }.getOrElse{"Backtest failed: "+(it.message?.take(180)?:it.javaClass.simpleName)}
-                    runOnUiThread{
-                        backtestRunning=false
-                        if(dialog.isShowing){
-                            resultText=result;report.text=result;copy.isEnabled=true
-                            run.isEnabled=true;selector.isEnabled=true
-                            scroll.scrollTo(0,0)
-                        }
-                    }
-                },"KalshiOvernightBacktest").start()
-            }
-        }
+        backtestRunning=true
         dialog.show()
+        Thread({
+            val result=runCatching{
+                KalshiOvernightBacktest().run({cancelled.get() || ledger.status().active}){
+                    progress->runOnUiThread{if(dialog.isShowing)report.text=progress}
+                }
+            }.getOrElse{"Backtest failed: "+(it.message?.take(180)?:it.javaClass.simpleName)}
+            runOnUiThread{
+                backtestRunning=false
+                if(dialog.isShowing){
+                    resultText=result;report.text=result;download.isEnabled=true
+                    scroll.scrollTo(0,0)
+                }
+            }
+        },"KalshiOvernightBacktest").start()
     }
 
     private fun dashboard(){
