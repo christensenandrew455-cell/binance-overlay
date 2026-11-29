@@ -62,13 +62,13 @@ class KalshiPhoneTradingService : Service() {
     private fun prepareAhead(market:KalshiPhoneApi.Market) {
         val now=System.currentTimeMillis()
         val existing=readyOrder
-        if(existing?.ticker==market.ticker && existing.expiresAt-now>15000L)return
+        if(existing!=null && existing.ticker==market.ticker && existing.expiresAt-now>15000L)return
         if(SystemClock.elapsedRealtime()<nextPrepareAt || !preparingOrder.compareAndSet(false,true))return
         Thread({
             try {
                 if(stopped.get() || !ledger.status().active || !insideHours(Instant.now()) || ledger.hasMarket(market.ticker))return@Thread
                 val p=api.prepare(market.ticker)
-                if(stopped.get() || !ledger.status().active || !insideHours(Instant.now()) || ledger.hasMarket(market.ticker))return@Thread
+                if(stopped.get() || !ledger.status().active || !insideHours(Instant.now()) || !Instant.now().isBefore(market.closeTime) || ledger.hasMarket(market.ticker))return@Thread
                 val wager=ledger.checkRisk(p.funds)
                 val budget=if(wager==null) 0L else minOf(wager,p.funds.cashCents,p.funds.equityCents*30L/100L,60000L)
                 val count=minOf((budget/79L).toInt().coerceAtMost(1000),p.maxCount)
@@ -278,7 +278,10 @@ class KalshiPhoneTradingService : Service() {
                     readyOrder=null
                     reconcile()
                 }
-                if(!ledger.status().active)break;
+                if(!ledger.status().active) {
+                    TradingNotifications.showStopped(this,ledger.status().reason)
+                    break
+                }
                 if(inHours) {
                     val market=current(now)
                     if(market!=null && !ledger.hasMarket(market.ticker) && ledger.pending().isEmpty()) {
@@ -347,6 +350,7 @@ class KalshiPhoneTradingService : Service() {
                 } else { closeStream();readyOrder=null;cachedMarket=null;cachedAt=0L }
                 lastError=""
             } catch (ex: Exception) {
+                readyOrder=null
                 closeStream()
                 val error=ex.javaClass.simpleName+": "+ex.message.orEmpty().take(130)
                 if("HTTP_429_KALSHI_RATE_LIMITED" in error ||
@@ -457,7 +461,7 @@ class KalshiPhoneTradingService : Service() {
                     require(q>BigDecimal.ZERO && p>BigDecimal.ZERO && p<BigDecimal.ONE &&
                         ffee>=BigDecimal.ZERO)
                     ledger.log("FILL","market=$ticker fill=${f.optString("fill_id")} " +
-                        "contracts=$q price=$p fee=$ffee")
+                        "contracts=$q price=$p fee=$ffee executedAt=${f.optString("created_time","unknown")}")
                     count=count.add(q)
                     paid=paid.add(q.multiply(p))
                     fee=fee.add(ffee)
