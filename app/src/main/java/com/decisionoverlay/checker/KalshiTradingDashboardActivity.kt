@@ -143,7 +143,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     /** Ask for the Vercel `PASSWORD` on every Start, never persist it on the phone. */
     private fun startDirect() {
         if(!unlocked || isFinishing || authorizingStart ||
-            ledger.status().active || ledger.status().locked) return
+            ledger.status().active || ledger.status().locked || KalshiOvernightBacktestService.running()) return
         val field=EditText(this).apply {
             inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             hint="Trading password"
@@ -228,7 +228,6 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,"Logs copied",Toast.LENGTH_SHORT).show()
     }
 
-    private var backtestRunning=false
     private fun saveBacktestReport(report:String){
         val filename="Kalshi-100-nights-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
@@ -258,46 +257,53 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
     private fun showOvernightBacktest(){
-        if(ledger.status().active || authorizingStart){
-            Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
-            return
+        val service=KalshiOvernightBacktestService.Companion
+        val existing=service.result(this)
+        if(!service.running() && existing==null){
+            if(ledger.status().active || authorizingStart){
+                Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
+                return
+            }
+            try{
+                ContextCompat.startForegroundService(this,Intent(this,KalshiOvernightBacktestService::class.java))
+            }catch(e:Exception){
+                Toast.makeText(this,"Could not start backtest: "+e.javaClass.simpleName,Toast.LENGTH_LONG).show()
+                return
+            }
         }
-        if(backtestRunning)return
         val panel=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
         panel.addView(label("100 nights • BTC 15-minute • 11 PM–10 AM Eastern",16f))
-        val report=label("Downloading historical markets…",12f)
+        val report=label(existing?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
         panel.addView(scroll,LinearLayout.LayoutParams(-1,dp(300)))
-        var resultText=""
-        val download=button("DOWNLOAD"){
-            if(resultText.isNotBlank())saveBacktestReport(resultText)
-        }
-        download.isEnabled=false
+        var resultText=existing
+        val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
+        download.isEnabled=existing!=null
         panel.addView(download)
-        val cancelled=java.util.concurrent.atomic.AtomicBoolean(false)
         val dialog=AlertDialog.Builder(this).setTitle("OVERNIGHT BACKTEST")
             .setView(panel).create()
-        dialog.setOnDismissListener{cancelled.set(true)}
-        backtestRunning=true
-        dialog.show()
-        Thread({
-            val result=runCatching{
-                KalshiOvernightBacktest().run({cancelled.get() || ledger.status().active}){
-                    progress->runOnUiThread{if(dialog.isShowing)report.text=progress}
+        val poll=object:Runnable{
+            override fun run(){
+                if(!dialog.isShowing || isFinishing || isDestroyed)return
+                if(!service.running()){
+                    val saved=service.result(this@KalshiTradingDashboardActivity)
+                    if(saved!=null){
+                        resultText=saved;report.text=saved;download.isEnabled=true
+                        scroll.scrollTo(0,0)
+                        return
+                    }
                 }
-            }.getOrElse{"Backtest failed: "+(it.message?.take(180)?:it.javaClass.simpleName)}
-            runOnUiThread{
-                backtestRunning=false
-                if(dialog.isShowing){
-                    resultText=result;report.text=result;download.isEnabled=true
-                    scroll.scrollTo(0,0)
-                }
+                report.text=service.progress(this@KalshiTradingDashboardActivity)
+                handler.postDelayed(this,1500)
             }
-        },"KalshiOvernightBacktest").start()
+        }
+        dialog.setOnDismissListener{handler.removeCallbacks(poll)}
+        dialog.show()
+        if(existing==null)handler.postDelayed(poll,1000)
     }
 
     private fun dashboard(){
@@ -397,7 +403,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
         balance.text=if(recent) s.equity?.let{money(it)}?:"—" else "—"
         wager.text="FIXED WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
-        startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart
+        startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
         val t=ledger.today()
         counts.text="WINS ${t.wins}        LOSSES ${t.losses}"
