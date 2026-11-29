@@ -86,17 +86,18 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
                         return json
                     }
                     val retryable=r.code==429||r.code==408||r.code in 500..599
-                    if(!retryable||attempt==3)error("Kalshi HTTP "+r.code)
+                    if(!retryable)error("Kalshi HTTP "+r.code)
                     val delay=if(r.code==429)(r.header("Retry-After")?.toLongOrNull()?:60L).coerceIn(60L,3600L)
                         else (2L shl attempt)
                     nextRequest=SystemClock.elapsedRealtime()+delay*1000L
+                    if(attempt==3)error("Kalshi HTTP "+r.code)
                     progress("Kalshi HTTP "+r.code+" • retry "+(attempt+2)+"/4 in "+delay+"s")
                 }
             }catch(e:IOException){
                 if(cancel())error("BACKTEST_CANCELLED")
-                if(attempt==3)throw e
                 val delay=2L shl attempt
                 nextRequest=SystemClock.elapsedRealtime()+delay*1000L
+                if(attempt==3)throw e
                 progress("Network timeout/error • retry "+(attempt+2)+"/4 in "+delay+"s")
             }
         }
