@@ -259,7 +259,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun showOvernightBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val existing=service.result(this)
-        if(!service.running() && existing==null){
+        val resumePartial=existing?.contains("PARTIAL COVERAGE")==true
+        val starting=!service.running() && (existing==null || resumePartial)
+        if(starting){
             if(ledger.status().active || authorizingStart){
                 Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
                 return
@@ -275,7 +277,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("100 nights • BTC 15-minute • 11 PM–10 AM Eastern",16f))
+        panel.addView(label("100 nights • Hourly only • BTC 15-minute • 11 PM–10 AM Eastern",16f))
         val report=label(existing?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -303,7 +305,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         dialog.setOnDismissListener{handler.removeCallbacks(poll)}
         dialog.show()
-        if(existing==null)handler.postDelayed(poll,1000)
+        if(starting||service.running()||existing==null)handler.postDelayed(poll,1000)
     }
 
     private fun dashboard(){
