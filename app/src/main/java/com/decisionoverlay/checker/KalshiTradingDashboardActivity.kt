@@ -28,6 +28,8 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.time.ZoneId
+import java.time.ZonedDateTime
 
 /** Fingerprint-locked controls; the Kalshi private key stays in Vercel. */
 class KalshiTradingDashboardActivity:AppCompatActivity() {
@@ -188,6 +190,10 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             }.show()
     }
 
+    private fun inTradingWindow():Boolean {
+        val hour=ZonedDateTime.now(ZoneId.of("America/New_York")).hour
+        return hour in 10..12 || hour in 17..18
+    }
     private fun refreshKalshi() {
         if(!unlocked || checkingBalance) return
         checkingBalance=true
@@ -215,7 +221,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun copyLogs() {
-        val summary="Kalshi Trader\nStatus: " + ledger.status().reason +
+        val summary="Kalshi Trader\nStatus: " + (if (ledger.status().active && KalshiPhoneApi.inRateLimitCooldown()) "API_COOLDOWN" else if (ledger.status().active && !inTradingWindow()) "WAITING_FOR_WINDOW" else ledger.status().reason) +
             "\n\nRecent logs:\n" + ledger.recentEvents()
         val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Kalshi Trader logs",summary))
@@ -277,10 +283,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun refresh(){
         if(!unlocked||!::balance.isInitialized)return
         val s=ledger.status()
-        val recent=s.updated>0L && System.currentTimeMillis()-s.updated<60_000L
+        val recent=s.updated>0L && System.currentTimeMillis()-s.updated<90_000L
         state.text=when {
             checkingBalance -> "REFRESHING KALSHI BALANCE"
             s.locked -> "FORCE STOP · ${s.reason}"
+            s.active && KalshiPhoneApi.inRateLimitCooldown() -> "API COOLDOWN · WAITING TO RESUME"
+            s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
             s.active && !recent -> "TRADING INTERRUPTED · DATA STALE"
             s.active -> "TRADING ACTIVE"
             s.reason=="VERCEL_SERVER_UPDATE_PENDING" ->
