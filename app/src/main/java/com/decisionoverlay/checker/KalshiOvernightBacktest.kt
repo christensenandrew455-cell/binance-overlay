@@ -15,7 +15,7 @@ internal class KalshiOvernightBacktest {
     private val hours=listOf(23)+(0..9).toList()
     private val http=OkHttpClient.Builder().callTimeout(25,TimeUnit.SECONDS).build()
     private var nextRequest=0L
-    private data class Market(val ticker:String,val close:Long,val result:String)
+    private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean=false)
     private data class Hit(val minute:Int,val side:String,val won:Boolean)
     private class Stats {
         var eligible=0;var yes=0;var yw=0;var no=0;var nw=0
@@ -83,12 +83,33 @@ internal class KalshiOvernightBacktest {
         }while(cursor.isNotBlank())
         return out.values.sortedBy{it.close}
     }
+    private fun archivedMarkets(start:Long,end:Long,cancel:()->Boolean,progress:(String)->Unit):List<Market>{
+        val out=linkedMapOf<String,Market>()
+        val seen=hashSetOf<String>()
+        var cursor=""
+        do{
+            val q=if(cursor.isBlank())"" else "&cursor="+java.net.URLEncoder.encode(cursor,"UTF-8")
+            val r=get("/historical/markets?series_ticker=KXBTC15M&limit=1000"+q,cancel,progress)
+            val a=r.getJSONArray("markets")
+            for(i in 0 until a.length()){
+                val m=a.getJSONObject(i);val ticker=m.optString("ticker")
+                val close=runCatching{Instant.parse(m.getString("close_time")).epochSecond}.getOrNull()?:continue
+                val result=m.optString("result").lowercase(Locale.US)
+                if(ticker.startsWith("KXBTC15M-")&&close>start&&close<=end&&result in setOf("yes","no"))
+                    out[ticker]=Market(ticker,close,result,true)
+            }
+            progress("Reading archived market index • "+out.size+" matching markets")
+            cursor=r.optString("cursor")
+            if(cursor.isNotBlank()&&!seen.add(cursor))error("Repeated historical market cursor")
+        }while(cursor.isNotBlank())
+        return out.values.toList()
+    }
     private fun price(c:JSONObject,field:String):Int? =
-        c.optJSONObject(field)?.optString("close_dollars")?.toBigDecimalOrNull()?.let{
+        c.optJSONObject(field)?.let{q->q.optString("close_dollars").toBigDecimalOrNull() ?: q.optString("close").toBigDecimalOrNull()}?.let{
             if(it>java.math.BigDecimal.ZERO&&it<java.math.BigDecimal.ONE)it.movePointRight(4).toInt() else null
         }
-    fun run(days:Int,cancel:()->Boolean,progress:(String)->Unit):String{
-        require(days in 1..60)
+    fun run(cancel:()->Boolean,progress:(String)->Unit):String{
+        val days=100
         val total=Stats()
         val hourStats=hours.associateWith{Stats()}
         val minuteStats=(1..15).associateWith{Stats()}
@@ -100,6 +121,10 @@ internal class KalshiOvernightBacktest {
         val now=Instant.now().atZone(zone)
         val last=if(now.hour>=10)now.toLocalDate() else now.toLocalDate().minusDays(1)
         val first=last.minusDays(days.toLong()-1)
+        val rangeStart=first.minusDays(1).atTime(23,0).atZone(zone).toEpochSecond()
+        val rangeEnd=last.atTime(10,0).atZone(zone).toEpochSecond()
+        val cutoff=Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond
+        val archive=if(rangeStart<cutoff)archivedMarkets(rangeStart,rangeEnd,cancel,progress) else emptyList()
         for(d in 0 until days){
             val day=first.plusDays(d.toLong())
             val start=day.minusDays(1).atTime(23,0).atZone(zone).toEpochSecond()
@@ -107,17 +132,25 @@ internal class KalshiOvernightBacktest {
             val today=Stats()
             try{
                 progress("Night "+(d+1)+"/$days • $day • $scanned markets")
-                val markets=marketList(start,end,cancel,progress)
+                val historical=archive.filter{it.close>start&&it.close<=end}
+                val recent=if(end>=cutoff-86400L || historical.size<((end-start)/900).toInt()) marketList(start,end,cancel,progress) else emptyList()
+                val markets=(recent+historical).associateBy{it.ticker}.values.sortedBy{it.close}
                 expected+=((end-start)/900).toInt();found+=markets.size
                 var idx=0
                 while(idx<markets.size){
-                    val group=markets.drop(idx).take(12).takeWhile{it.close-markets[idx].close<=165*60}
+                    val group=markets.drop(idx).take(if(markets[idx].archived)1 else 12).takeWhile{it.archived==markets[idx].archived&&it.close-markets[idx].close<=165*60}
                     idx+=group.size
                     val from=group.first().close-900;val to=group.last().close
                     val tickers=group.joinToString(","){it.ticker}
-                    val r=get("/markets/candlesticks?market_tickers=$tickers&start_ts=$from&end_ts=$to&period_interval=1",cancel,progress)
-                    val rows=r.getJSONArray("markets")
-                    val quotes=(0 until rows.length()).map{rows.getJSONObject(it)}.associateBy{it.optString("market_ticker")}
+                    val quotes=if(group.first().archived){
+                        val m=group.first()
+                        val r=get("/historical/markets/"+m.ticker+"/candlesticks?start_ts=$from&end_ts=$to&period_interval=1",cancel,progress)
+                        mapOf(m.ticker to r)
+                    }else{
+                        val r=get("/markets/candlesticks?market_tickers=$tickers&start_ts=$from&end_ts=$to&period_interval=1",cancel,progress)
+                        val rows=r.getJSONArray("markets")
+                        (0 until rows.length()).map{rows.getJSONObject(it)}.associateBy{it.optString("market_ticker")}
+                    }
                     for(m in group){
                         val cs=quotes[m.ticker]?.optJSONArray("candlesticks")
                         if(cs==null){missing++;continue}
@@ -174,7 +207,7 @@ internal class KalshiOvernightBacktest {
                 for(m in 15 downTo 1)append("$m min: "+matrix.getValue(h).getValue(m).line()+"\n")
             }
             append("\nDAILY (night ending date)\n");daily.forEach{append(it+"\n")}
-            append("\n15-minute bucket requires an opening snapshot; no pre-opening watch is inferred. Expiry quote excluded. Missing data excluded, not counted as losses. No fees or fill model. Recent endpoint only; archive coverage not assumed.")
+            append("\n15-minute bucket requires an opening snapshot; no pre-opening watch is inferred. Expiry quote excluded. Missing data excluded, not counted as losses. No fees or fill model. Recent and archived endpoints used; verify actual coverage above.")
         }
     }
 }
