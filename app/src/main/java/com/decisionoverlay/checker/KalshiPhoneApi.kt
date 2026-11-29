@@ -1,6 +1,7 @@
 package com.decisionoverlay.checker
 
 import android.content.Context
+import android.os.SystemClock
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -17,6 +18,13 @@ internal class KalshiPhoneApi(private val context: Context) {
     companion object {
         private const val API_URL = "https://binance-overlay-brown.vercel.app/api/kalshi"
         @Volatile private var activeSession: String? = null
+        // Shared by dashboard and service instances within this app process.
+        private val requestLock = Any()
+        private const val REQUEST_GAP_MS = 1000L
+        private const val RATE_LIMIT_BACKOFF_MS = 60_000L
+        private var nextRequestAt = 0L
+        @Volatile private var cooldownUntil = 0L
+        fun inRateLimitCooldown(): Boolean = SystemClock.elapsedRealtime() < cooldownUntil
     }
     private val http = OkHttpClient.Builder()
         .connectTimeout(5,TimeUnit.SECONDS)
@@ -25,7 +33,18 @@ internal class KalshiPhoneApi(private val context: Context) {
         .followRedirects(false)
         .build()
 
-    private fun call(payload: JSONObject): JSONObject {
+    private fun call(payload: JSONObject): JSONObject = synchronized(requestLock) {
+        if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
+        val waitMs = nextRequestAt-SystemClock.elapsedRealtime()
+        if(waitMs>0) SystemClock.sleep(waitMs)
+        try {
+            callSerial(payload)
+        } finally {
+            nextRequestAt=SystemClock.elapsedRealtime()+REQUEST_GAP_MS
+        }
+    }
+
+    private fun callSerial(payload: JSONObject): JSONObject {
         val raw=payload.toString()
         val builder=Request.Builder().url(API_URL)
             .header("Accept","application/json")
@@ -38,6 +57,10 @@ internal class KalshiPhoneApi(private val context: Context) {
         return http.newCall(request).execute().use { res ->
             val text=res.body?.string().orEmpty()
             if (!res.isSuccessful) {
+                if(res.code==429) {
+                    val retrySeconds=res.header("Retry-After")?.toLongOrNull()?.coerceIn(0L,3600L) ?: 0L
+                    cooldownUntil=SystemClock.elapsedRealtime()+maxOf(RATE_LIMIT_BACKOFF_MS,retrySeconds*1000L)
+                }
                 val remoteError=runCatching {JSONObject(text).optString("error")}.getOrNull()
                 // Never put remote HTML, request headers or secret values into local logs.
                 val code=remoteError?.takeIf { Regex("^[A-Z0-9_]{1,80}$").matches(it) }
