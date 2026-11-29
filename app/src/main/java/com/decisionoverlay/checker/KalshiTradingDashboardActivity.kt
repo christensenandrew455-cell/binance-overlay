@@ -228,6 +228,72 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,"Logs copied",Toast.LENGTH_SHORT).show()
     }
 
+    private var backtestRunning=false
+    private fun showOvernightBacktest(){
+        if(ledger.status().active || authorizingStart){
+            Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
+            return
+        }
+        if(backtestRunning)return
+        val panel=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(12),dp(8),dp(12),dp(12))
+        }
+        panel.addView(label("BTC 15-minute • 11 PM–10 AM Eastern",16f))
+        panel.addView(label("50¢ → 60–69¢ within 120 seconds. Historical one-minute quote samples; no live orders.",13f,muted))
+        val selector=android.widget.Spinner(this)
+        val options=listOf("7 nights","30 nights","60 nights")
+        selector.adapter=android.widget.ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,options)
+        selector.setSelection(1)
+        panel.addView(selector)
+        val report=label("Choose the number of nights and press RUN.",12f)
+        report.setTextIsSelectable(true)
+        val scroll=ScrollView(this).apply{addView(report)}
+        panel.addView(scroll,LinearLayout.LayoutParams(-1,dp(280)))
+        val cancelled=java.util.concurrent.atomic.AtomicBoolean(false)
+        var resultText=""
+        val copy=button("COPY RESULTS"){
+            if(resultText.isNotBlank()){
+                val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Kalshi overnight backtest",resultText))
+                Toast.makeText(this,"Backtest copied",Toast.LENGTH_SHORT).show()
+            }
+        }
+        copy.isEnabled=false
+        panel.addView(copy)
+        val dialog=AlertDialog.Builder(this).setTitle("OVERNIGHT BACKTEST")
+            .setView(panel).setPositiveButton("RUN",null)
+            .setNegativeButton("CLOSE",null).create()
+        dialog.setOnDismissListener{cancelled.set(true)}
+        dialog.setOnShowListener{
+            val run=dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            run.setOnClickListener{
+                if(backtestRunning || ledger.status().active || authorizingStart)return@setOnClickListener
+                backtestRunning=true
+                cancelled.set(false)
+                val days=listOf(7,30,60)[selector.selectedItemPosition]
+                run.isEnabled=false;selector.isEnabled=false;copy.isEnabled=false
+                report.text="Downloading settled markets…"
+                Thread({
+                    val result=runCatching{
+                        KalshiOvernightBacktest().run(days,{cancelled.get() || ledger.status().active}){
+                            progress->runOnUiThread{if(dialog.isShowing)report.text=progress}
+                        }
+                    }.getOrElse{"Backtest failed: "+(it.message?.take(180)?:it.javaClass.simpleName)}
+                    runOnUiThread{
+                        backtestRunning=false
+                        if(dialog.isShowing){
+                            resultText=result;report.text=result;copy.isEnabled=true
+                            run.isEnabled=true;selector.isEnabled=true
+                            scroll.scrollTo(0,0)
+                        }
+                    }
+                },"KalshiOvernightBacktest").start()
+            }
+        }
+        dialog.show()
+    }
+
     private fun dashboard(){
         if(!unlocked)return
         root.removeAllViews();root.gravity=Gravity.TOP
@@ -254,6 +320,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         row.addView(stopButton,LinearLayout.LayoutParams(0,dp(54),1f))
         content.addView(row)
         content.addView(button("REFRESH") { refreshKalshi() })
+        content.addView(button("BACKTEST") { showOvernightBacktest() })
         content.addView(label("TODAY · EASTERN TIME",17f))
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
         net=label("NET —",15f,muted).also{content.addView(it)}
