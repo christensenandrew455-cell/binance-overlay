@@ -99,17 +99,24 @@ async function kalshi(method,path,body) {
     // For the order POST only, expose a bounded machine-readable rejection code.
     // Never relay arbitrary upstream bodies, credentials, or headers.
     if(method==="POST" && path==="/portfolio/events/orders") {
-      let code="UNKNOWN";
+      let code="UNKNOWN",hint="";
       try {
         const parsed=await response.json();
         const raw=parsed?.error?.code ?? parsed?.code;
         if(typeof raw==="string" && /^[A-Za-z0-9_']{1,64}$/.test(raw))
           code=raw.toUpperCase().replace(/'/g,"_");
+        // Only classify known field names from details, never return arbitrary text.
+        const detail=String(parsed?.error?.details ?? parsed?.details ?? "").toLowerCase();
+        const fields=[["post_only","POST_ONLY"],["post only","POST_ONLY"],["expiration_time","EXPIRATION"],
+          ["reduce_only","REDUCE_ONLY"],["client_order_id","CLIENT_ID"],["time_in_force","TIME_IN_FORCE"],
+          ["exchange_index","EXCHANGE_INDEX"],["subaccount","SUBACCOUNT"],["price","PRICE"],["count","COUNT"]];
+        const field=fields.find(([name])=>detail.includes(name));
+        if(field)hint="_DETAIL_"+field[1];
       } catch {}
       const definite=[400,403,404,409,410,429].includes(response.status) &&
-        code!=="ORDER_ALREADY_EXISTS";
-      if(definite) throw Object.assign(new Error("KALSHI_ORDER_REJECTED_"+response.status+"_"+code),{status:response.status});
-      throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_"+response.status+"_"+code),{status:502});
+        code!=="ORDER_ALREADY_EXISTS" && !(response.status===409 && code==="UNKNOWN");
+      if(definite) throw Object.assign(new Error("KALSHI_ORDER_REJECTED_"+response.status+"_"+code+hint),{status:response.status});
+      throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_"+response.status+"_"+code+hint),{status:502});
     }
     if(response.status===429)
       throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429});
@@ -243,7 +250,7 @@ module.exports=async function handler(req,res){
       const r=await kalshi("POST","/portfolio/events/orders",order);
       const o=r.order||r;
       return res.status(200).json({
-        clientId:order.client_order_id,
+        clientId:o.client_order_id??order.client_order_id,
         orderId:o.order_id||null,
         fillCount:o.fill_count??null,
         remainingCount:o.remaining_count??null
