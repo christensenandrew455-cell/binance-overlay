@@ -63,13 +63,27 @@ internal class KalshiPhoneApi(private val context: Context) {
                 }
                 val remoteError=runCatching {JSONObject(text).optString("error")}.getOrNull()
                 // Never put remote HTML, request headers or secret values into local logs.
-                val code=remoteError?.takeIf { Regex("^[A-Z0-9_]{1,80}$").matches(it) }
+                val code=remoteError?.takeIf { Regex("^[A-Z0-9_]{1,120}$").matches(it) }
                     ?: "NON_JSON_RESPONSE"
                 error("HTTP_${res.code}_$code")
             }
             runCatching {JSONObject(text)}
                 .getOrElse {error("SERVER_JSON_INVALID_${res.code}")}
         }
+    }
+    fun quoteStream(ticker:String):KalshiQuoteStream {
+        require(Regex("^KXBTC15M-[A-Za-z0-9-]+$").matches(ticker))
+        val token=activeSession ?: error("TRADING_PASSWORD_REQUIRED")
+        // Separate long-lived response from serialized REST account requests.
+        val request=Request.Builder().url(API_URL)
+            .header("Accept","application/x-ndjson")
+            .header("Authorization","Bearer $token")
+            .post(JSONObject().put("action","stream").put("ticker",ticker)
+                .toString().toRequestBody("text/plain; charset=utf-8".toMediaType()))
+            .build()
+        val client=http.newBuilder().readTimeout(16,TimeUnit.SECONDS)
+            .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
+        return KalshiQuoteStream(ticker,client.newCall(request))
     }
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()

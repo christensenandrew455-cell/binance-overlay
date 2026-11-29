@@ -61,6 +61,19 @@ function kalshiCredentials() {
   }
   return {id,privateKey};
 }
+function wsAuthHeaders() {
+  const {id,privateKey}=kalshiCredentials();
+  const ts=Date.now().toString();
+  const signature=crypto.sign(privateKey.asymmetricKeyType==="ed25519"?null:"sha256",
+    Buffer.from(ts+"GET"+"/trade-api/ws/v2"),{
+      key:privateKey,
+      ...(privateKey.asymmetricKeyType==="rsa"?{
+        padding:crypto.constants.RSA_PKCS1_PSS_PADDING,saltLength:32
+      }:{})
+    }).toString("base64");
+  return {"KALSHI-ACCESS-KEY":id,"KALSHI-ACCESS-TIMESTAMP":ts,
+    "KALSHI-ACCESS-SIGNATURE":signature};
+}
 async function kalshi(method,path,body) {
   const {id,privateKey}=kalshiCredentials();
   const ts=Date.now().toString();
@@ -183,6 +196,11 @@ module.exports=async function handler(req,res){
       return reject(res,503,"INCOMPLETE_FILLED_ORDERS");
     }
     if(!validateTicker(body.ticker))return reject(res,400,"INVALID_MARKET");
+    if(action==="stream") {
+      authenticate(req);
+      const {streamQuotes}=require("../lib/kalshi-quote-stream");
+      return await streamQuotes(req,res,body.ticker,wsAuthHeaders(),()=>authenticate(req));
+    }
     if(action==="market"){
       const r=await kalshi("GET","/markets/"+body.ticker);
       return res.status(200).json({market:parseMarket(r.market)});

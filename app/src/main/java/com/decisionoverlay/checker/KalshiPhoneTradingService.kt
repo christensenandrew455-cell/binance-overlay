@@ -48,6 +48,16 @@ class KalshiPhoneTradingService : Service() {
     private var lastInsideHours: Boolean? = null
     private var backingOff = false
     private var trackers = HashMap<String, KalshiObservedQuoteTrigger>()
+    @Volatile private var stream:KalshiQuoteStream?=null
+    private var streamRetryAt=0L
+    private var streamBackoff=3000L
+    private var streamReported=false
+    private fun closeStream() {
+        stream?.close()
+        stream=null
+        streamReported=false
+        trackers.clear()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -86,6 +96,7 @@ class KalshiPhoneTradingService : Service() {
             }
             ACTION_STOP -> {
                 stopped.set(true)
+                closeStream()
                 api.clearSession()
                 ledger.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -165,6 +176,7 @@ class KalshiPhoneTradingService : Service() {
                         }
                         ledger.connectionFailed(reason)
                     } finally {
+                        closeStream()
                         api.clearSession()
                         if (ledger.status().active) {
                             ledger.connectionFailed("TRADING_WORKER_STOPPED")
@@ -195,7 +207,7 @@ class KalshiPhoneTradingService : Service() {
 
     private fun current(now: Instant): KalshiPhoneApi.Market? {
         val time=SystemClock.elapsedRealtime()
-        if (time-cachedAt>25_000L || cachedMarket?.closeTime?.isBefore(now)==true) {
+        if (cachedAt==0L || time-cachedAt>25_000L || cachedMarket?.closeTime?.let {!now.isBefore(it)}==true) {
             cachedMarket=api.currentMarket(now)
             cachedAt=time
         }
@@ -208,7 +220,7 @@ class KalshiPhoneTradingService : Service() {
             if(begun<rateLimitUntil || KalshiPhoneApi.inRateLimitCooldown()) {
                 if(!backingOff) {
                     backingOff=true
-                    trackers.clear()
+                    closeStream()
                     ledger.log("RATE_LIMIT","API cooldown: requests paused")
                 }
                 try { Thread.sleep(3000L) }
@@ -245,33 +257,68 @@ class KalshiPhoneTradingService : Service() {
                     val market=current(now)
                     if(market!=null && !ledger.hasMarket(market.ticker)) {
                         val keys=market.ticker
-                        if(trackers.keys.any { !it.startsWith("$keys:") }) trackers.clear()
-                        // Observe both contract ask series, including a few minutes
-                        // before the allowed trigger minute, to detect 50 -> 60.
-                        val quotes=api.asks(keys)
-                        val sampledAt=SystemClock.elapsedRealtime()
-                        for (outcome in listOf("YES","NO")) {
-                            if(stopped.get() || !ledger.status().active) break
-                            val quote=if(outcome=="YES") quotes.yes else quotes.no
-                            val tracker=trackers.getOrPut("$keys:$outcome") { KalshiObservedQuoteTrigger() }
-                            val triggerTime=sampledAt
-                            val decision=tracker.read(quote,triggerTime,System.currentTimeMillis())
-                            if(tracker.startedWatch)
-                                ledger.log("WATCH_50","market=$keys outcome=$outcome ask=$quote firstSeenUtc=${Instant.ofEpochMilli(tracker.firstSeenAt!!)}")
-                            val seconds=tracker.anchor?.let {(triggerTime-it)/1000}
-                            if(decision=="MISSED_70")
-                                ledger.log("MISSED_LIMIT","market=$keys outcome=$outcome ask=$quote elapsedSec=$seconds (at/above 70c)")
-                            if(decision=="BUY" && allowed(Instant.now(),market.closeTime)) {
-                                ledger.log("BUY_SIGNAL","market=$keys outcome=$outcome ask=$quote first50Utc=${Instant.ofEpochMilli(tracker.firstSeenAt!!)} elapsedSec=$seconds maxFill=69c")
-                                buy(market,outcome)
-                                break
+                        if(stream!=null && stream?.ticker!=keys) {
+                            closeStream()
+                            streamRetryAt=0L;streamBackoff=3000L
+                        }
+                        val existing=stream
+                        if(existing?.closed==true) {
+                            val failure=existing.failure ?: "STREAM_ENDED"
+                            closeStream()
+                            ledger.log("STREAM_RESET","market=$keys reason=$failure")
+                            if("TRADING_SESSION_" in failure || "TRADING_PASSWORD_REQUIRED" in failure)
+                                error(failure)
+                            if("HTTP_429" in failure) {
+                                rateLimitUntil=SystemClock.elapsedRealtime()+60_000L
+                            }
+                            streamRetryAt=SystemClock.elapsedRealtime()+streamBackoff
+                            streamBackoff=(streamBackoff*2).coerceAtMost(60_000L)
+                        }
+                        if(stream==null && SystemClock.elapsedRealtime()>=streamRetryAt &&
+                            SystemClock.elapsedRealtime()>=rateLimitUntil && !stopped.get()) {
+                            stream=api.quoteStream(keys)
+                            ledger.log("STREAM_CONNECT","market=$keys")
+                        }
+                        val live=stream
+                        val sample=live?.next()
+                        if(live!=null && sample!=null && !live.closed) {
+                            if(SystemClock.elapsedRealtime()-sample.received !in 0L..2000L ||
+                                System.currentTimeMillis()-sample.wall !in -2000L..5000L) {
+                                closeStream()
+                                streamRetryAt=SystemClock.elapsedRealtime()+3000L
+                                ledger.log("STREAM_RESET","market=$keys stale quote")
+                            } else {
+                                if(!streamReported) {
+                                    streamReported=true;streamBackoff=3000L
+                                    ledger.log("STREAM_LIVE","market=$keys orderbook sequence=${sample.seq}")
+                                }
+                                for(outcome in listOf("YES","NO")) {
+                                    if(stopped.get() || !ledger.status().active || live.closed)break
+                                    val quote=sample.ask(outcome)
+                                    val tracker=trackers.getOrPut("$keys:$outcome") { KalshiObservedQuoteTrigger() }
+                                    val decision=tracker.read(quote,sample.received,sample.wall)
+                                    if(tracker.startedWatch)
+                                        ledger.log("WATCH_50","market=$keys outcome=$outcome ask=$quote seq=${sample.seq} firstSeenUtc=${Instant.ofEpochMilli(tracker.firstSeenAt!!)}")
+                                    val ms=tracker.anchor?.let {sample.received-it}
+                                    if(decision=="MISSED_70")
+                                        ledger.log("MISSED_LIMIT","market=$keys outcome=$outcome ask=$quote elapsedMs=$ms")
+                                    if(decision=="BUY" && allowed(Instant.now(),market.closeTime)) {
+                                        if(!live.canSubmit(outcome,sample.received)) {
+                                            ledger.log("MISSED_LIMIT","market=$keys quote changed or stale before order")
+                                            continue
+                                        }
+                                        ledger.log("BUY_SIGNAL","market=$keys outcome=$outcome ask=$quote seq=${sample.seq} first50Utc=${Instant.ofEpochMilli(tracker.firstSeenAt!!)} elapsedMs=$ms maxFill=69c")
+                                        buy(market,outcome,live,sample.received)
+                                        break
+                                    }
+                                }
                             }
                         }
-                    }
-                } else trackers.clear()
+                    } else closeStream()
+                } else closeStream()
                 lastError=""
             } catch (ex: Exception) {
-                trackers.clear()
+                closeStream()
                 val error=ex.javaClass.simpleName+": "+ex.message.orEmpty().take(130)
                 if("HTTP_429_KALSHI_RATE_LIMITED" in error ||
                     "HTTP_502_KALSHI_UPSTREAM_HTTP_429" in error) {
@@ -288,20 +335,23 @@ class KalshiPhoneTradingService : Service() {
                 if(error!=lastError) ledger.log("WORKER_ERROR",error)
                 lastError=error
             }
-            val sleep=(3000L-(SystemClock.elapsedRealtime()-begun)).coerceAtLeast(500L)
+            val sleep=if(stream!=null) 0L else (3000L-(SystemClock.elapsedRealtime()-begun)).coerceAtLeast(500L)
             try { Thread.sleep(sleep) } catch(_: InterruptedException) { break }
         }
     }
 
-    private fun buy(m: KalshiPhoneApi.Market, outcome: String) {
+    private fun buy(m: KalshiPhoneApi.Market, outcome: String, live:KalshiQuoteStream, signalAt:Long) {
         if(stopped.get() || !ledger.status().active ||
-            !allowed(Instant.now(),m.closeTime) || ledger.hasMarket(m.ticker)) return
+            !allowed(Instant.now(),m.closeTime) || ledger.hasMarket(m.ticker) || !live.canSubmit(outcome,signalAt)) return
         // Fresh equity + cash check, not just the balance when Start was tapped.
         val funds=api.balance()
         val wager=ledger.checkRisk(funds) ?: return
         if(stopped.get()) return
         // The exchange enforces the 69c maximum. No second quote request.
-        if(!allowed(Instant.now(),m.closeTime) || stopped.get()) return
+        if(!allowed(Instant.now(),m.closeTime) || stopped.get() || !live.canSubmit(outcome,signalAt)) {
+            ledger.log("MISSED_LIMIT","market=${m.ticker} price changed or stale during risk check")
+            return
+        }
         // 69c maximum execution plus up to 10c/contract reserved for fees.
         val budgetCents=minOf(wager,funds.cashCents,funds.equityCents*30L/100L,60000L)
         val count=(budgetCents/79L).toInt().coerceAtMost(1000)
@@ -311,8 +361,11 @@ class KalshiPhoneTradingService : Service() {
         ledger.log("ORDER_BUDGET","budget=${budgetCents}c contracts=$count maxEntry=69c feeReserve=10c worstCase=${count*79L}c")
         try {
             // An order with a network timeout is never resent automatically.
-            if(stopped.get() || !ledger.status().active)
-                throw IllegalStateException("Stopped after durable order claim")
+            if(stopped.get() || !ledger.status().active || !live.canSubmit(outcome,signalAt)) {
+                // No request has left the device; this is a known no-fill.
+                ledger.noFill(m.ticker)
+                return
+            }
             val receipt=api.submit(m.ticker,outcome,count,clientId)
             if(receipt.clientId != clientId || receipt.orderId.isNullOrBlank() ||
                 receipt.fillCount==null || receipt.fillCount < BigDecimal.ZERO ||
@@ -335,7 +388,7 @@ class KalshiPhoneTradingService : Service() {
             }
             ledger.forceStop("ORDER_UNCERTAIN: review before restarting")
             val detail=if(ex is IllegalStateException) ex.message.orEmpty().takeIf {
-                Regex("^(HTTP_[0-9]{3}_[A-Z0-9_]{1,80}|SERVER_JSON_INVALID_[0-9]{3}|TRADING_PASSWORD_REQUIRED|Unknown order status from Kalshi|Stopped after durable order claim)$").matches(it)
+                Regex("^(HTTP_[0-9]{3}_[A-Z0-9_]{1,120}|SERVER_JSON_INVALID_[0-9]{3}|TRADING_PASSWORD_REQUIRED|Unknown order status from Kalshi|Stopped after durable order claim)$").matches(it)
             } else null
             ledger.log("ORDER_ERROR",ex.javaClass.simpleName + (detail?.let { ": $it" } ?: ""))
             TradingNotifications.showStopped(this,"Order uncertain. Check logs and Kalshi.")
@@ -395,6 +448,7 @@ class KalshiPhoneTradingService : Service() {
 
     override fun onDestroy() {
         stopped.set(true)
+        closeStream()
         super.onDestroy()
     }
 }

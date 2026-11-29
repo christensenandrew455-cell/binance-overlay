@@ -1,0 +1,28 @@
+name: Kalshi stream review (offline)
+on:
+  pull_request:
+    paths:
+      - 'api/**'
+      - 'lib/**'
+      - 'app/**'
+      - 'tools/**'
+      - 'package.json'
+      - 'vercel.json'
+      - '.github/workflows/kalshi-stream-review.yml'
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts
+      - run: node --test tools/test_vercel_bridge.js tools/test_kalshi_quote_stream.js
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: chmod +x ./gradlew && ./gradlew testDebugUnitTest --stacktrace

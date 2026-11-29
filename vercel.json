@@ -1,0 +1,7 @@
+{
+  "functions": {
+    "api/kalshi.js": {
+      "maxDuration": 300
+    }
+  }
+}
