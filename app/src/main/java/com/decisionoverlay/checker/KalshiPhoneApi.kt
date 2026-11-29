@@ -44,17 +44,19 @@ internal class KalshiPhoneApi(private val context: Context) {
         }
     }
 
-    private fun callSerial(payload: JSONObject): JSONObject {
+    // Orders bypass the ordinary polling lock, never the exchange rate-limit cooldown.
+    private val orderHttp = http.newBuilder().retryOnConnectionFailure(false).build()
+    private fun callSerial(payload: JSONObject, urgent: Boolean = false): JSONObject {
         val raw=payload.toString()
         val builder=Request.Builder().url(API_URL)
             .header("Accept","application/json")
             .post(raw.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-        if(payload.optString("action") in setOf("order","fills")) {
+        if(payload.optString("action") in setOf("order","fills","prepare_order")) {
             val session=activeSession ?: error("TRADING_PASSWORD_REQUIRED")
             builder.header("Authorization","Bearer $session")
         }
         val request=builder.build()
-        return http.newCall(request).execute().use { res ->
+        return (if(urgent) orderHttp else http).newCall(request).execute().use { res ->
             val text=res.body?.string().orEmpty()
             if (!res.isSuccessful) {
                 if(res.code==429) {
@@ -139,17 +141,29 @@ internal class KalshiPhoneApi(private val context: Context) {
             if(j.isNull(key)) null else BigDecimal(j.getString(key))
         return Asks(price("yes"),price("no"))
     }
-    data class Submitted(val clientId:String,val orderId:String?,val fillCount:BigDecimal?,val remainingCount:BigDecimal?)
-    fun submit(ticker:String,outcome:String,count:Int,clientId:String):Submitted {
+    data class Prepared(val ticker:String,val funds:Funds,val maxCount:Int,val permit:String,val expiresAt:Long)
+    fun prepare(ticker:String):Prepared {
+        val j=call(JSONObject().put("action","prepare_order").put("ticker",ticker))
+        val funds=Funds(j.getLong("equityCents"),j.getLong("cashCents"))
+        require(funds.cashCents>=0 && funds.equityCents>=funds.cashCents)
+        val count=j.getInt("maxCount")
+        val permit=j.getString("permit")
+        require(count in 0..1000 && permit.length in 40..2048)
+        return Prepared(ticker,funds,count,permit,j.getLong("expiresAt"))
+    }
+    data class Submitted(val clientId:String,val orderId:String?,val fillCount:BigDecimal?,val remainingCount:BigDecimal?,val timing:JSONObject?)
+    fun submit(ticker:String,outcome:String,count:Int,clientId:String,permit:String):Submitted {
         require(outcome=="YES"||outcome=="NO")
         require(ticker.startsWith("KXBTC15M-")&&count in 1..1000)
-        val result=call(JSONObject().put("action","order").put("ticker",ticker)
-            .put("outcome",outcome).put("count",count))
+        if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
+        val result=callSerial(JSONObject().put("action","order").put("ticker",ticker)
+            .put("outcome",outcome).put("count",count).put("permit",permit),urgent=true)
         return Submitted(
             result.optString("clientId"),
             result.optString("orderId").takeIf { it.isNotBlank() && it!="null" },
             result.optString("fillCount").toBigDecimalOrNull(),
-            result.optString("remainingCount").toBigDecimalOrNull()
+            result.optString("remainingCount").toBigDecimalOrNull(),
+            result.optJSONObject("timing")
         )
     }
     fun fills(orderId:String):List<JSONObject> {
