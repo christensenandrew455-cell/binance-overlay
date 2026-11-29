@@ -10,7 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigDecimal
 import java.time.Instant
-import java.util.UUID
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /** The Kalshi private key remains in Vercel; the phone sends no Kalshi credentials. */
@@ -125,16 +125,17 @@ internal class KalshiPhoneApi(private val context: Context) {
             if(j.isNull(key)) null else BigDecimal(j.getString(key))
         return Asks(price("yes"),price("no"))
     }
-    data class Submitted(val clientId:String,val orderId:String?,val fillCount:BigDecimal?)
+    data class Submitted(val clientId:String,val orderId:String?,val fillCount:BigDecimal?,val remainingCount:BigDecimal?)
     fun submit(ticker:String,outcome:String,count:Int,clientId:String):Submitted {
         require(outcome=="YES"||outcome=="NO")
         require(ticker.startsWith("KXBTC15M-")&&count in 1..1000)
         val result=call(JSONObject().put("action","order").put("ticker",ticker)
             .put("outcome",outcome).put("count",count))
         return Submitted(
-            result.optString("clientId").ifBlank {clientId},
+            result.optString("clientId"),
             result.optString("orderId").takeIf { it.isNotBlank() && it!="null" },
-            result.optString("fillCount").toBigDecimalOrNull()
+            result.optString("fillCount").toBigDecimalOrNull(),
+            result.optString("remainingCount").toBigDecimalOrNull()
         )
     }
     fun fills(orderId:String):List<JSONObject> {
@@ -143,5 +144,10 @@ internal class KalshiPhoneApi(private val context: Context) {
         val rows=result.optJSONArray("fills")?:JSONArray()
         return (0 until rows.length()).map {rows.getJSONObject(it)}
     }
-    fun newClientId():String=UUID.randomUUID().toString()
+    fun newClientId(ticker:String):String {
+        val hex=MessageDigest.getInstance("SHA-256").digest(("kalshi-phone:"+ticker).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return listOf(hex.substring(0,8),hex.substring(8,12),"4"+hex.substring(13,16),
+            "8"+hex.substring(17,20),hex.substring(20,32)).joinToString("-")
+    }
 }

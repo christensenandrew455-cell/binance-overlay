@@ -170,11 +170,13 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
       const r=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome,count:10},"POST",auth);
       assert.equal(r.statusCode,200,JSON.stringify(r.body));
       assert.equal(r.body.fillCount,"0.00");
+      assert.equal(r.body.remainingCount,"0.00");
     }
     assert.deepEqual(captured.map(o=>({side:o.side,price:o.price})),[
       {side:"bid",price:"0.6900"},{side:"ask",price:"0.3100"}
     ]);
     assert.ok(captured.every(o=>o.time_in_force==="immediate_or_cancel"));
+    assert.ok(captured.every(o=>!Object.hasOwn(o,"post_only")));
     const over=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome:"YES",count:80},"POST",auth);
     assert.equal(over.statusCode,409);
     assert.equal(over.body.error,"BUDGET_EXCEEDED");

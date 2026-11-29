@@ -83,7 +83,21 @@ async function kalshi(method,path,body) {
     signal:AbortSignal.timeout(6500)
   });
   if (!response.ok) {
-    // Status number only. Never send Kalshi's response body or secrets to the phone.
+    // For the order POST only, expose a bounded machine-readable rejection code.
+    // Never relay arbitrary upstream bodies, credentials, or headers.
+    if(method==="POST" && path==="/portfolio/events/orders") {
+      let code="UNKNOWN";
+      try {
+        const parsed=await response.json();
+        const raw=parsed?.error?.code ?? parsed?.code;
+        if(typeof raw==="string" && /^[A-Za-z0-9_']{1,64}$/.test(raw))
+          code=raw.toUpperCase().replace(/'/g,"_");
+      } catch {}
+      const definite=[400,403,404,409,410,429].includes(response.status) &&
+        code!=="ORDER_ALREADY_EXISTS";
+      if(definite) throw Object.assign(new Error("KALSHI_ORDER_REJECTED_"+response.status+"_"+code),{status:response.status});
+      throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_"+response.status+"_"+code),{status:502});
+    }
     if(response.status===429)
       throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429});
     throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:502});
@@ -205,7 +219,6 @@ module.exports=async function handler(req,res){
         count:body.count.toFixed(2),
         price:body.outcome==="YES"?"0.6900":"0.3100",
         time_in_force:"immediate_or_cancel",
-        post_only:false,
         self_trade_prevention_type:"taker_at_cross",
         cancel_order_on_pause:true
       };
@@ -214,7 +227,8 @@ module.exports=async function handler(req,res){
       return res.status(200).json({
         clientId:order.client_order_id,
         orderId:o.order_id||null,
-        fillCount:o.fill_count??null
+        fillCount:o.fill_count??null,
+        remainingCount:o.remaining_count??null
       });
     }
     return reject(res,400,"UNSUPPORTED_ACTION");

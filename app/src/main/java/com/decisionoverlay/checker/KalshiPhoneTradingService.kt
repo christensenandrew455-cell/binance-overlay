@@ -47,55 +47,7 @@ class KalshiPhoneTradingService : Service() {
     private var rateLimitUntil = 0L
     private var lastInsideHours: Boolean? = null
     private var backingOff = false
-    private var trackers = HashMap<String, QuoteTrigger>()
-
-    private class QuoteTrigger {
-        var anchor: Long? = null
-        var firstSeenAt: Long? = null
-        var fired = false
-        var startedWatch = false
-            private set
-        private var previousAsk: BigDecimal? = null
-        private var previousAt: Long? = null
-
-        fun read(ask: BigDecimal?, now: Long): String? {
-            startedWatch = false
-            if (fired) return null
-            if (ask == null || ask <= ZERO || ask >= BigDecimal.ONE) {
-                anchor = null
-                firstSeenAt = null
-                previousAsk = null
-                previousAt = null
-                return null
-            }
-            if (anchor != null && now-anchor!! > 120_000L) {
-                anchor = null
-                firstSeenAt = null
-            }
-            val prior = previousAsk
-            val priorAt = previousAt
-            val freshPrior = prior != null && priorAt != null && now-priorAt <= 120_000L
-            val atFifty = ask.compareTo(FIFTY) == 0
-            val hitFifty = (atFifty && (prior == null || prior.compareTo(FIFTY) != 0)) ||
-                (freshPrior && prior != null &&
-                    ((prior < FIFTY && ask > FIFTY) || (prior > FIFTY && ask < FIFTY)))
-            previousAsk = ask
-            previousAt = now
-
-            // A new watch requires a distinct 50c touch or crossing, not
-            // repeated observations of a price that stays below 50c.
-            if (anchor == null && hitFifty) {
-                anchor = now
-                firstSeenAt = System.currentTimeMillis()
-                startedWatch = true
-            }
-            if (anchor != null && ask >= SIXTY) {
-                fired = true
-                return if (ask < SEVENTY) "BUY" else "MISSED_70"
-            }
-            return if (startedWatch) "WATCH_50" else null
-        }
-    }
+    private var trackers = HashMap<String, KalshiObservedQuoteTrigger>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -301,9 +253,9 @@ class KalshiPhoneTradingService : Service() {
                         for (outcome in listOf("YES","NO")) {
                             if(stopped.get() || !ledger.status().active) break
                             val quote=if(outcome=="YES") quotes.yes else quotes.no
-                            val tracker=trackers.getOrPut("$keys:$outcome") { QuoteTrigger() }
+                            val tracker=trackers.getOrPut("$keys:$outcome") { KalshiObservedQuoteTrigger() }
                             val triggerTime=sampledAt
-                            val decision=tracker.read(quote,triggerTime)
+                            val decision=tracker.read(quote,triggerTime,System.currentTimeMillis())
                             if(tracker.startedWatch)
                                 ledger.log("WATCH_50","market=$keys outcome=$outcome ask=$quote firstSeenUtc=${Instant.ofEpochMilli(tracker.firstSeenAt!!)}")
                             val seconds=tracker.anchor?.let {(triggerTime-it)/1000}
@@ -354,7 +306,7 @@ class KalshiPhoneTradingService : Service() {
         val budgetCents=minOf(wager,funds.cashCents,funds.equityCents*30L/100L,60000L)
         val count=(budgetCents/79L).toInt().coerceAtMost(1000)
         if(count<=0) return
-        val clientId=api.newClientId()
+        val clientId=api.newClientId(m.ticker)
         if(!ledger.claim(m.ticker,outcome,count,clientId)) return
         ledger.log("ORDER_BUDGET","budget=${budgetCents}c contracts=$count maxEntry=69c feeReserve=10c worstCase=${count*79L}c")
         try {
@@ -362,15 +314,25 @@ class KalshiPhoneTradingService : Service() {
             if(stopped.get() || !ledger.status().active)
                 throw IllegalStateException("Stopped after durable order claim")
             val receipt=api.submit(m.ticker,outcome,count,clientId)
-            if(receipt.fillCount==BigDecimal.ZERO) {
+            if(receipt.clientId != clientId || receipt.orderId.isNullOrBlank() ||
+                receipt.fillCount==null || receipt.fillCount < BigDecimal.ZERO ||
+                receipt.fillCount > BigDecimal(count) || receipt.remainingCount?.compareTo(BigDecimal.ZERO)!=0)
+                error("Unknown order status from Kalshi")
+            if(receipt.fillCount.compareTo(BigDecimal.ZERO)==0) {
                 // IOC canceled without a fill; no order remains to reconcile.
                 ledger.noFill(m.ticker)
                 return
             }
-            if(receipt.orderId.isNullOrBlank() || receipt.fillCount==null)
-                error("Unknown order status from Kalshi")
             ledger.acknowledge(m.ticker,receipt.orderId)
         } catch(ex: Exception) {
+            val confirmed=ex is IllegalStateException &&
+                Regex("^HTTP_4[0-9]{2}_KALSHI_ORDER_REJECTED_[0-9]{3}_[A-Z0-9_]{1,64}$").matches(ex.message.orEmpty())
+            if(confirmed) {
+                ledger.rejected(m.ticker,ex.message.orEmpty())
+                ledger.stop("ORDER_REJECTED: review error before restarting")
+                TradingNotifications.showStopped(this,"Order rejected. Check the Kalshi error code.")
+                return
+            }
             ledger.forceStop("ORDER_UNCERTAIN: review before restarting")
             val detail=if(ex is IllegalStateException) ex.message.orEmpty().takeIf {
                 Regex("^(HTTP_[0-9]{3}_[A-Z0-9_]{1,80}|SERVER_JSON_INVALID_[0-9]{3}|TRADING_PASSWORD_REQUIRED|Unknown order status from Kalshi|Stopped after durable order claim)$").matches(it)

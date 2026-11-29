@@ -175,6 +175,11 @@ internal class KalshiPhoneLedger(context: Context) :
         return rows
     }
 
+    @Synchronized fun rejected(ticker: String, reason: String) {
+        writableDatabase.execSQL("UPDATE orders SET status='REJECTED' WHERE ticker=? AND status='UNCERTAIN'",arrayOf(ticker))
+        log("ORDER_REJECTED","market=$ticker code=$reason")
+    }
+
     @Synchronized fun noFill(ticker: String) {
         writableDatabase.execSQL("UPDATE orders SET status='NO_FILL' WHERE ticker=?",arrayOf(ticker))
         log("NO_FILL","market=$ticker")
