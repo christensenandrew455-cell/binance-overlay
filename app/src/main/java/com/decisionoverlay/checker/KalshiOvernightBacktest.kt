@@ -4,16 +4,20 @@ import android.os.SystemClock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import android.util.AtomicFile
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /** Public historical market data only. No credentials or orders. */
-internal class KalshiOvernightBacktest {
+internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
     private val zone=ZoneId.of("America/New_York")
     private val hours=listOf(23)+(0..9).toList()
-    private val http=OkHttpClient.Builder().callTimeout(25,TimeUnit.SECONDS).build()
+    private val http=OkHttpClient.Builder().callTimeout(45,TimeUnit.SECONDS).build()
     private var nextRequest=0L
     private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean=false)
     private data class Hit(val minute:Int,val side:String,val won:Boolean)
@@ -44,22 +48,56 @@ internal class KalshiOvernightBacktest {
             return false
         }
     }
+    // Reuse successful settled candle downloads across interrupted runs.
+    private fun checkpoint(path:String):AtomicFile? {
+        if(!path.contains("/candlesticks?"))return null
+        val dir=checkpointDir?:return null
+        val key=MessageDigest.getInstance("SHA-256").digest(path.toByteArray(Charsets.UTF_8))
+            .joinToString(""){String.format(Locale.US,"%02x",it.toInt() and 255)}
+        return AtomicFile(File(dir,key+".json"))
+    }
     private fun get(path:String,cancel:()->Boolean,progress:(String)->Unit):JSONObject{
-        repeat(3){attempt->
+        if(cancel())error("BACKTEST_CANCELLED")
+        val saved=checkpoint(path)
+        if(saved!=null){
+            runCatching{JSONObject(String(saved.readFully(),Charsets.UTF_8))}.getOrNull()?.let{return it}
+        }
+        repeat(4){attempt->
             while(SystemClock.elapsedRealtime()<nextRequest){
                 if(cancel())error("BACKTEST_CANCELLED")
                 SystemClock.sleep(200)
             }
             if(cancel())error("BACKTEST_CANCELLED")
             val request=Request.Builder().url("https://external-api.kalshi.com/trade-api/v2"+path).build()
-            http.newCall(request).execute().use{r->
-                nextRequest=SystemClock.elapsedRealtime()+1100
-                val body=r.body?.string().orEmpty()
-                if(r.isSuccessful)return JSONObject(body)
-                if(r.code!=429||attempt==2)error("Kalshi HTTP "+r.code)
-                val retry=(r.header("Retry-After")?.toLongOrNull()?:60L).coerceIn(60L,3600L)
-                nextRequest=SystemClock.elapsedRealtime()+retry*1000L
-                progress("Rate limited: waiting $retry seconds")
+            try{
+                http.newCall(request).execute().use{r->
+                    nextRequest=SystemClock.elapsedRealtime()+1100
+                    val body=r.body?.string().orEmpty()
+                    if(r.isSuccessful){
+                        val json=JSONObject(body)
+                        if(saved!=null){
+                            runCatching{
+                                checkpointDir?.mkdirs()
+                                val stream=saved.startWrite()
+                                try{stream.write(body.toByteArray(Charsets.UTF_8));saved.finishWrite(stream)}
+                                catch(e:Exception){saved.failWrite(stream);throw e}
+                            }.onFailure{progress("Candle cache write failed; continuing")}
+                        }
+                        return json
+                    }
+                    val retryable=r.code==429||r.code==408||r.code in 500..599
+                    if(!retryable||attempt==3)error("Kalshi HTTP "+r.code)
+                    val delay=if(r.code==429)(r.header("Retry-After")?.toLongOrNull()?:60L).coerceIn(60L,3600L)
+                        else (2L shl attempt)
+                    nextRequest=SystemClock.elapsedRealtime()+delay*1000L
+                    progress("Kalshi HTTP "+r.code+" • retry "+(attempt+2)+"/4 in "+delay+"s")
+                }
+            }catch(e:IOException){
+                if(cancel())error("BACKTEST_CANCELLED")
+                if(attempt==3)throw e
+                val delay=2L shl attempt
+                nextRequest=SystemClock.elapsedRealtime()+delay*1000L
+                progress("Network timeout/error • retry "+(attempt+2)+"/4 in "+delay+"s")
             }
         }
         error("Request failed")
@@ -112,12 +150,9 @@ internal class KalshiOvernightBacktest {
         val days=100
         val total=Stats()
         val hourStats=hours.associateWith{Stats()}
-        val minuteStats=(1..15).associateWith{Stats()}
-        val morning=(1..15).associateWith{Stats()}
-        val matrix=hours.associateWith{(1..15).associateWith{Stats()}}
-        val daily=mutableListOf<String>()
+        val errors=mutableListOf<String>()
         var found=0;var scanned=0;var missing=0;var ambiguous=0;var completed=0;var expected=0
-        var failure:String?=null
+        var attempted=0;var failedQuotes=0;var stopped=false
         val now=Instant.now().atZone(zone)
         val last=if(now.hour>=10)now.toLocalDate() else now.toLocalDate().minusDays(1)
         val first=last.minusDays(days.toLong()-1)
@@ -129,20 +164,23 @@ internal class KalshiOvernightBacktest {
             val day=first.plusDays(d.toLong())
             val start=day.minusDays(1).atTime(23,0).atZone(zone).toEpochSecond()
             val end=day.atTime(10,0).atZone(zone).toEpochSecond()
-            val today=Stats()
+            if(cancel()){stopped=true;break}
+            attempted++
+            expected+=((end-start)/900).toInt()
+            var nightFailed=false
             try{
                 progress("Night "+(d+1)+"/$days • $day • $scanned markets")
                 val historical=archive.filter{it.close>start&&it.close<=end}
                 val recent=if(end>=cutoff-86400L || historical.size<((end-start)/900).toInt()) marketList(start,end,cancel,progress) else emptyList()
                 val markets=(recent+historical).associateBy{it.ticker}.values.sortedBy{it.close}
-                expected+=((end-start)/900).toInt();found+=markets.size
+                found+=markets.size
                 var idx=0
                 while(idx<markets.size){
                     val group=markets.drop(idx).take(if(markets[idx].archived)1 else 12).takeWhile{it.archived==markets[idx].archived&&it.close-markets[idx].close<=165*60}
                     idx+=group.size
                     val from=group.first().close-900;val to=group.last().close
                     val tickers=group.joinToString(","){it.ticker}
-                    val quotes=if(group.first().archived){
+                    val quotes=try{if(group.first().archived){
                         val m=group.first()
                         val r=get("/historical/markets/"+m.ticker+"/candlesticks?start_ts=$from&end_ts=$to&period_interval=1",cancel,progress)
                         mapOf(m.ticker to r)
@@ -150,6 +188,12 @@ internal class KalshiOvernightBacktest {
                         val r=get("/markets/candlesticks?market_tickers=$tickers&start_ts=$from&end_ts=$to&period_interval=1",cancel,progress)
                         val rows=r.getJSONArray("markets")
                         (0 until rows.length()).map{rows.getJSONObject(it)}.associateBy{it.optString("market_ticker")}
+                    }}catch(e:Exception){
+                        if(cancel())throw e
+                        nightFailed=true;failedQuotes+=group.size
+                        errors.add("$day "+group.first().ticker+" ("+group.size+" markets): "+(e.message?:e.javaClass.simpleName).take(120))
+                        progress("Night "+(d+1)+"/$days • failed batch recorded; continuing")
+                        continue
                     }
                     for(m in group){
                         val cs=quotes[m.ticker]?.optJSONArray("candlesticks")
@@ -166,48 +210,43 @@ internal class KalshiOvernightBacktest {
                         }
                         val hour=Instant.ofEpochSecond(m.close-900).atZone(zone).hour
                         val hs=hourStats[hour]?:continue
-                        scanned++;total.eligible++;hs.eligible++;today.eligible++
-                        val y=Watch();val n=Watch();val hits=mutableListOf<Hit>()
+                        scanned++;total.eligible++;hs.eligible++
+                        val y=Watch();val n=Watch();var firstHit:Hit?=null
                         for((t,pair) in samples){
-                            val minute=((m.close-t)/60).toInt()
-                            val cell=matrix.getValue(hour).getValue(minute)
-                            val ms=minuteStats.getValue(minute);val am=morning.getValue(minute)
-                            if(pair.first!=null&&pair.second!=null){cell.eligible++;ms.eligible++;if(hour in 7..9)am.eligible++}
                             val yes=y.read(pair.first,t);val no=n.read(pair.second,t)
                             if(yes&&no){ambiguous++;continue}
-                            if((yes||no)&&pair.first!=null&&pair.second!=null){
-                                val side=if(yes)"yes" else "no";val hit=Hit(minute,side,m.result==side)
-                                hits.add(hit);cell.add(hit);ms.add(hit);if(hour in 7..9)am.add(hit)
+                            if(firstHit==null&&(yes||no)&&pair.first!=null&&pair.second!=null){
+                                val side=if(yes)"yes" else "no"
+                                firstHit=Hit(((m.close-t)/60).toInt(),side,m.result==side)
                             }
                         }
-                        hits.firstOrNull()?.let{total.add(it);hs.add(it);today.add(it)}
+                        firstHit?.let{total.add(it);hs.add(it)}
                     }
                     progress("Night "+(d+1)+"/$days • $day • $scanned markets")
                 }
-                completed++;daily.add("$day: "+today.line())
-            }catch(e:Exception){failure=e.message?.take(150)?:e.javaClass.simpleName;daily.add("$day (partial): "+today.line());break}
+                if(!nightFailed)completed++
+            }catch(e:Exception){
+                if(cancel()){stopped=true;break}
+                errors.add("$day market list/scan: "+(e.message?:e.javaClass.simpleName).take(120))
+                progress("Night "+(d+1)+"/$days • incomplete; continuing")
+            }
         }
         return buildString{
             append("BTC 15-MIN OVERNIGHT BACKTEST\n11 PM–10 AM ET | $first through $last (night ending dates)\n")
             append("50c touch/cross → 60–69c within 120s | YES and NO | official settlement\n")
             append("One-minute ask close samples; NO ask = 1 minus YES bid. Not tick replay or verified fills.\n")
-            append("Nights completed: $completed/$days | Settled markets found: $found/$expected expected in attempted nights | Analyzed: $scanned | Missing quotes: $missing | Ambiguous signals skipped: $ambiguous\n")
-            if(failure!=null)append("PARTIAL / STOPPED: $failure\n")
+            append("Nights attempted: $attempted/$days | Nights without request errors: $completed/$days | Settled markets found: $found/$expected expected | Analyzed: $scanned | Missing quotes: $missing | Failed quote requests (markets): $failedQuotes | Ambiguous signals skipped: $ambiguous\n")
+            if(stopped||completed<days||found!=expected||scanned!=found)append("PARTIAL COVERAGE: check missing markets, missing quotes and request errors.\n")
             append("\nFIRST SIGNAL PER MARKET\n"+total.line()+"\n")
-            if(completed>0&&failure==null)append(String.format(Locale.US,"Average signals/night: %.2f\n",total.count.toDouble()/completed))
+            if(attempted==days&&completed==days&&scanned==expected)append(String.format(Locale.US,"Average signals/night: %.2f\n",total.count.toDouble()/days))
             append("\nBY HOUR ET (first signal per market)\n")
             for(h in hours)append(String.format(Locale.US,"%02d:00–%02d:00 ",h,(h+1)%24)+hourStats.getValue(h).line()+"\n")
-            append("\nBY MINUTE REMAINING (first qualifying signal per side; later opposite-side signals may appear in a different minute)\n")
-            for(m in 15 downTo 1)append("$m min: "+minuteStats.getValue(m).line()+"\n")
-            append("\n7 AM–10 AM ET: ALL MINUTES\n")
-            for(m in 15 downTo 1)append("$m min: "+morning.getValue(m).line()+"\n")
-            append("\nHOUR × MINUTE REMAINING\n")
-            for(h in hours){
-                append(String.format(Locale.US,"\n%02d:00–%02d:00 ET\n",h,(h+1)%24))
-                for(m in 15 downTo 1)append("$m min: "+matrix.getValue(h).getValue(m).line()+"\n")
+            if(errors.isNotEmpty()){
+                append("\nREQUEST ERRORS ("+errors.size+")\n")
+                errors.take(100).forEach{append(it+"\n")}
+                if(errors.size>100)append("Additional errors: "+(errors.size-100)+"\n")
             }
-            append("\nDAILY (night ending date)\n");daily.forEach{append(it+"\n")}
-            append("\n15-minute bucket requires an opening snapshot; no pre-opening watch is inferred. Expiry quote excluded. Missing data excluded, not counted as losses. No fees or fill model. Recent and archived endpoints used; verify actual coverage above.")
+            append("\nHourly report only. Cached successful candle downloads are reusable for a later minute analysis. Missing data excluded, not counted as losses. No fees or fill model.")
         }
     }
 }
