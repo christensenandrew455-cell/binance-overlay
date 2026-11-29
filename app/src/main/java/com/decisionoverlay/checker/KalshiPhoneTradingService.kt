@@ -45,6 +45,8 @@ class KalshiPhoneTradingService : Service() {
     private var lastReconcile = 0L
     private var lastBalance = 0L
     private var rateLimitUntil = 0L
+    private var lastInsideHours: Boolean? = null
+    private var backingOff = false
     private var trackers = HashMap<String, QuoteTrigger>()
 
     private class QuoteTrigger {
@@ -149,6 +151,8 @@ class KalshiPhoneTradingService : Service() {
                     try {
                         // Validate real Kalshi connectivity before activating trading.
                         val funds = api.balance()
+                        lastBalance=SystemClock.elapsedRealtime()
+                        lastReconcile=lastBalance
                         ledger.connectionVerified(funds)
                         if(command==ACTION_CONNECT) return@Thread
                         if(command==ACTION_START) {
@@ -191,7 +195,8 @@ class KalshiPhoneTradingService : Service() {
                                 "KALSHI_API_KEY_REJECTED"
                             "HTTP_502_KALSHI_UPSTREAM_HTTP_403" in message ->
                                 "KALSHI_ACCOUNT_ACCESS_DENIED"
-                            "HTTP_502_KALSHI_UPSTREAM_HTTP_429" in message ->
+                            "HTTP_429_KALSHI_RATE_LIMITED" in message ||
+                                "HTTP_502_KALSHI_UPSTREAM_HTTP_429" in message ->
                                 "KALSHI_RATE_LIMITED"
                             "HTTP_503_KALSHI_BALANCE_RESPONSE_INVALID" in message ->
                                 "KALSHI_BALANCE_RESPONSE_INVALID"
@@ -248,13 +253,28 @@ class KalshiPhoneTradingService : Service() {
     private fun runLoop() {
         while (!stopped.get() && ledger.status().active) {
             val begun=SystemClock.elapsedRealtime()
-            if(begun<rateLimitUntil) {
-                try { Thread.sleep(minOf(3000L,rateLimitUntil-begun)) }
+            if(begun<rateLimitUntil || KalshiPhoneApi.inRateLimitCooldown()) {
+                if(!backingOff) {
+                    backingOff=true
+                    trackers.clear()
+                    ledger.log("RATE_LIMIT","API cooldown: requests paused")
+                }
+                try { Thread.sleep(3000L) }
                 catch(_: InterruptedException) { break }
                 continue
             }
             try {
                 val now=Instant.now()
+                if(backingOff) {
+                    backingOff=false
+                    ledger.log("RATE_LIMIT_RESUMED","Cooldown ended; resuming scheduled checks")
+                }
+                val inHours=insideHours(now)
+                if(lastInsideHours!=inHours) {
+                    lastInsideHours=inHours
+                    ledger.log(if(inHours) "WATCH_ACTIVE" else "WAITING_FOR_WINDOW",
+                        if(inHours) "Watching BTC YES/NO" else "Trading windows: 10am-1pm, 5pm-7pm ET")
+                }
                 // Orders still verify current cash and equity on the server.
                 if(begun-lastBalance>60_000L) {
                     val funds=api.balance()
@@ -269,7 +289,7 @@ class KalshiPhoneTradingService : Service() {
                     lastReconcile=begun
                     reconcile()
                 }
-                if(insideHours(now)) {
+                if(inHours) {
                     val market=current(now)
                     if(market!=null && !ledger.hasMarket(market.ticker)) {
                         val keys=market.ticker
@@ -304,7 +324,8 @@ class KalshiPhoneTradingService : Service() {
                 if("HTTP_429_KALSHI_RATE_LIMITED" in error ||
                     "HTTP_502_KALSHI_UPSTREAM_HTTP_429" in error) {
                     rateLimitUntil=SystemClock.elapsedRealtime()+60_000L
-                    ledger.log("RATE_LIMIT","Kalshi 429: pausing API polling for 60 seconds")
+                    backingOff=true
+                    ledger.log("RATE_LIMIT","Kalshi 429: pausing API polling for at least 60 seconds")
                 }
                 if("TRADING_SESSION_" in error || "TRADING_PASSWORD_REQUIRED" in error) {
                     ledger.forceStop("TRADING_SESSION_EXPIRED: press Start and enter password")
@@ -401,6 +422,7 @@ class KalshiPhoneTradingService : Service() {
                 TradingNotifications.showSettlement(this,(if(pnl>=0) "+" else "-")+abs,
                     ticker.hashCode())
             } catch(ex: Exception) {
+                if(ex.message.orEmpty().contains("HTTP_429_KALSHI_RATE_LIMITED")) throw ex
                 ledger.forceStop("SETTLEMENT_REVIEW: incomplete P&L data")
                 ledger.log("RECONCILIATION_ERROR",ex.javaClass.simpleName)
                 TradingNotifications.showStopped(this,"Settlement needs manual review")
