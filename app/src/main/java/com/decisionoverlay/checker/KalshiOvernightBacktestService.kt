@@ -70,7 +70,7 @@ class KalshiOvernightBacktestService:Service(){
             var finalStatus="Backtest interrupted; open the app to run again."
             try{
                 val report=if(ledger.status().active) "Backtest stopped: live trader is active."
-                    else KalshiOvernightBacktest().run({cancelled.get()||ledger.status().active}){text->
+                    else KalshiOvernightBacktest(File(filesDir,"kalshi-settled-candles-v1")).run({cancelled.get()||ledger.status().active}){text->
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
                     }
@@ -78,7 +78,7 @@ class KalshiOvernightBacktestService:Service(){
                     val tmp=File(filesDir,REPORT+".tmp")
                     tmp.writeText(report,Charsets.UTF_8)
                     if(!tmp.renameTo(File(filesDir,REPORT)))error("Could not save report")
-                    finalStatus="Report saved. Open the app and tap BACKTEST, then DOWNLOAD."
+                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial report saved; some historical data is missing." else "Hourly report saved. Open the app and tap BACKTEST, then DOWNLOAD."
                 }
             }catch(e:Exception){
                 finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)
