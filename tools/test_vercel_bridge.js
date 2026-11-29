@@ -170,11 +170,13 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
       const r=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome,count:10},"POST",auth);
       assert.equal(r.statusCode,200,JSON.stringify(r.body));
       assert.equal(r.body.fillCount,"0.00");
+      assert.equal(r.body.remainingCount,"0.00");
     }
     assert.deepEqual(captured.map(o=>({side:o.side,price:o.price})),[
       {side:"bid",price:"0.6900"},{side:"ask",price:"0.3100"}
     ]);
     assert.ok(captured.every(o=>o.time_in_force==="immediate_or_cancel"));
+    assert.ok(captured.every(o=>!Object.hasOwn(o,"post_only")));
     const over=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome:"YES",count:80},"POST",auth);
     assert.equal(over.statusCode,409);
     assert.equal(over.body.error,"BUDGET_EXCEEDED");
@@ -190,4 +192,46 @@ test("Kalshi 429 returns a rate-limit error",()=>withCreds(async()=>{
   const r=await call({action:"balance"});
   assert.equal(r.statusCode,429);
   assert.equal(r.body.error,"KALSHI_RATE_LIMITED");
+}));
+
+test("Order rejection codes are preserved, duplicate and uncertain responses are not called rejected",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  process.env.PASSWORD="x";
+  const RealDate=global.Date;
+  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  global.Date=class extends RealDate {
+    constructor(...args){if(args.length)super(...args);else super(fixed);}
+    static now(){return fixed;}
+  };
+  try {
+    const login=await call({action:"start_session",password:"x"});
+    let upstream={status:400,body:{error:{code:"invalid_order",details:"post_only incompatible"}}};
+    global.fetch=async(url,opts)=>{
+      if(url.endsWith("/markets/KXBTC15M-26NOV281715-15"))
+        return {ok:true,json:async()=>({market:{status:"active",close_time:new RealDate(fixed+8*60000).toISOString()}})};
+      if(url.endsWith("/portfolio/balance"))
+        return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
+      if(url.endsWith("/portfolio/events/orders")&&opts.method==="POST")
+        return {ok:false,status:upstream.status,json:async()=>upstream.body};
+      throw Error("unexpected API call");
+    };
+    const auth={authorization:"Bearer "+login.body.sessionToken};
+    const order={action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome:"NO",count:10};
+    const rejected=await call(order,"POST",auth);
+    assert.equal(rejected.statusCode,400);
+    assert.equal(rejected.body.error,"KALSHI_ORDER_REJECTED_400_INVALID_ORDER_DETAIL_POST_ONLY");
+    upstream={status:409,body:{code:"order_already_exists"}};
+    const duplicate=await call(order,"POST",auth);
+    assert.equal(duplicate.statusCode,502);
+    assert.equal(duplicate.body.error,"KALSHI_ORDER_UNKNOWN_409_ORDER_ALREADY_EXISTS");
+    upstream={status:503,body:{error:{code:"service_unavailable"}}};
+    const unknown=await call(order,"POST",auth);
+    assert.equal(unknown.statusCode,502);
+    assert.equal(unknown.body.error,"KALSHI_ORDER_UNKNOWN_503_SERVICE_UNAVAILABLE");
+    const noAuth=await call({action:"stream",ticker:order.ticker});
+    assert.equal(noAuth.statusCode,403);
+    assert.equal(noAuth.body.error,"TRADING_PASSWORD_REQUIRED");
+  }finally{global.Date=RealDate;}
 }));

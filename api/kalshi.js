@@ -61,6 +61,19 @@ function kalshiCredentials() {
   }
   return {id,privateKey};
 }
+function wsAuthHeaders() {
+  const {id,privateKey}=kalshiCredentials();
+  const ts=Date.now().toString();
+  const signature=crypto.sign(privateKey.asymmetricKeyType==="ed25519"?null:"sha256",
+    Buffer.from(ts+"GET"+"/trade-api/ws/v2"),{
+      key:privateKey,
+      ...(privateKey.asymmetricKeyType==="rsa"?{
+        padding:crypto.constants.RSA_PKCS1_PSS_PADDING,saltLength:32
+      }:{})
+    }).toString("base64");
+  return {"KALSHI-ACCESS-KEY":id,"KALSHI-ACCESS-TIMESTAMP":ts,
+    "KALSHI-ACCESS-SIGNATURE":signature};
+}
 async function kalshi(method,path,body) {
   const {id,privateKey}=kalshiCredentials();
   const ts=Date.now().toString();
@@ -83,7 +96,28 @@ async function kalshi(method,path,body) {
     signal:AbortSignal.timeout(6500)
   });
   if (!response.ok) {
-    // Status number only. Never send Kalshi's response body or secrets to the phone.
+    // For the order POST only, expose a bounded machine-readable rejection code.
+    // Never relay arbitrary upstream bodies, credentials, or headers.
+    if(method==="POST" && path==="/portfolio/events/orders") {
+      let code="UNKNOWN",hint="";
+      try {
+        const parsed=await response.json();
+        const raw=parsed?.error?.code ?? parsed?.code;
+        if(typeof raw==="string" && /^[A-Za-z0-9_']{1,64}$/.test(raw))
+          code=raw.toUpperCase().replace(/'/g,"_");
+        // Only classify known field names from details, never return arbitrary text.
+        const detail=String(parsed?.error?.details ?? parsed?.details ?? "").toLowerCase();
+        const fields=[["post_only","POST_ONLY"],["post only","POST_ONLY"],["expiration_time","EXPIRATION"],
+          ["reduce_only","REDUCE_ONLY"],["client_order_id","CLIENT_ID"],["time_in_force","TIME_IN_FORCE"],
+          ["exchange_index","EXCHANGE_INDEX"],["subaccount","SUBACCOUNT"],["price","PRICE"],["count","COUNT"]];
+        const field=fields.find(([name])=>detail.includes(name));
+        if(field)hint="_DETAIL_"+field[1];
+      } catch {}
+      const definite=[400,403,404,409,410,429].includes(response.status) &&
+        code!=="ORDER_ALREADY_EXISTS" && !(response.status===409 && code==="UNKNOWN");
+      if(definite) throw Object.assign(new Error("KALSHI_ORDER_REJECTED_"+response.status+"_"+code+hint),{status:response.status});
+      throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_"+response.status+"_"+code+hint),{status:502});
+    }
     if(response.status===429)
       throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429});
     throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:502});
@@ -169,6 +203,11 @@ module.exports=async function handler(req,res){
       return reject(res,503,"INCOMPLETE_FILLED_ORDERS");
     }
     if(!validateTicker(body.ticker))return reject(res,400,"INVALID_MARKET");
+    if(action==="stream") {
+      authenticate(req);
+      const {streamQuotes}=require("../lib/kalshi-quote-stream");
+      return await streamQuotes(req,res,body.ticker,wsAuthHeaders(),()=>authenticate(req));
+    }
     if(action==="market"){
       const r=await kalshi("GET","/markets/"+body.ticker);
       return res.status(200).json({market:parseMarket(r.market)});
@@ -205,16 +244,16 @@ module.exports=async function handler(req,res){
         count:body.count.toFixed(2),
         price:body.outcome==="YES"?"0.6900":"0.3100",
         time_in_force:"immediate_or_cancel",
-        post_only:false,
         self_trade_prevention_type:"taker_at_cross",
         cancel_order_on_pause:true
       };
       const r=await kalshi("POST","/portfolio/events/orders",order);
       const o=r.order||r;
       return res.status(200).json({
-        clientId:order.client_order_id,
+        clientId:o.client_order_id??order.client_order_id,
         orderId:o.order_id||null,
-        fillCount:o.fill_count??null
+        fillCount:o.fill_count??null,
+        remainingCount:o.remaining_count??null
       });
     }
     return reject(res,400,"UNSUPPORTED_ACTION");
