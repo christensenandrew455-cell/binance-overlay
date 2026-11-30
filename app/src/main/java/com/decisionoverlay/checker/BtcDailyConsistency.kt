@@ -17,6 +17,11 @@ internal object BtcDailyConsistency {
         val firstWins get()=complete.count{it.hits.firstOrNull()?.won==true}
         val firstRate get()=if(active==0)0.0 else firstWins.toDouble()/active
         val allRate get()=if(signals==0)0.0 else wins.toDouble()/signals
+        fun daysAtLeast(n:Int)=complete.count{it.hits.size>=n}
+        fun daysBetween(low:Int,high:Int)=complete.count{it.hits.size in low..high}
+        val mean get()=if(complete.isEmpty())0.0 else signals.toDouble()/complete.size
+        fun daysAbove80AtLeast(n:Int)=complete.count{it.hits.size>=n&&it.hits.count{h->h.won}*5>it.hits.size*4}
+        fun reaches(target:Int)=complete.isNotEmpty()&&median>=target&&allRate>0.8
         val median get():Double {
             val n=complete.map{it.hits.size}.sorted()
             return if(n.isEmpty())0.0 else (n[(n.size-1)/2]+n[n.size/2])/2.0
@@ -60,38 +65,93 @@ internal object BtcDailyConsistency {
             .thenByDescending{it.training.firstRate}
             .thenBy{it.name})
     }
+    private val universe=(0 until 96).flatMap{slot->(1..14).map{Key(slot,it)}}.toSet()
+    private data class Group(val time:Int,val minute:Int)
+    // Pool adjacent opportunities to reduce one-win timing buckets.
+    // All thresholds and grouping schemes are fixed before evaluation.
+    fun frequencyCandidates(training:List<Day>):List<Candidate>{
+        val hits=training.filter{it.complete}.flatMap{it.hits}
+        val out=mutableListOf<Candidate>()
+        val families=listOf(
+            Triple("exact slot/minute",1,1),
+            Triple("hour/minute",4,1),
+            Triple("4-hour/minute",16,1),
+            Triple("all-day/minute",96,1),
+            Triple("quarter/all minutes",1,14),
+            Triple("hour/3-minute band",4,3),
+            Triple("4-hour/3-minute band",16,3),
+            Triple("all-day/3-minute band",96,3))
+        for((label,slotWidth,minuteWidth) in families){
+            fun group(k:Key)=Group(k.slot/slotWidth,(k.left-1)/minuteWidth)
+            val grouped=hits.groupBy{group(it.key)}
+            for(min in listOf(1,2,3,5,10,20,30)){
+                // Small buckets are explicitly exploratory; larger buckets are also tested.
+                for(rate in listOf(80,85,90)){
+                    val allowed=grouped.filterValues{h->h.size>=min&&h.count{it.won}*100>=h.size*rate}.keys
+                    val keys=universe.filter{group(it) in allowed}.toSet()
+                    if(keys.isNotEmpty())out.add(Candidate("$label min=$min rate=$rate",keys,summarize(training,keys)))
+                }
+            }
+        }
+        return out
+    }
+    fun chooseFrequency(candidates:List<Candidate>,target:Int):Candidate?{
+        // Select only from discovery. Prefer achieving >80% on discovery, then
+        // daily coverage, then pooled accuracy and fewer timing keys.
+        return candidates.sortedWith(compareByDescending<Candidate>{it.training.allRate>0.8}
+            .thenByDescending{it.training.daysAtLeast(target)}
+            .thenByDescending{it.training.allRate}
+            .thenBy{it.keys.size}
+            .thenBy{it.name}).firstOrNull()
+    }
     private fun pct(n:Int,d:Int)=if(d==0)"N/A" else String.format(Locale.US,"%.2f%%",100.0*n/d)
-    fun line(s:Summary):String{
-        val unknown=s.rows.size-s.complete.size
-        return "days with signal=${s.active}/${s.complete.size} (${pct(s.active,s.complete.size)}) | zero days=${s.complete.size-s.active} | incomplete days=$unknown | median/day=${s.median} | longest known zero streak=${s.longestGap} | all wins=${s.wins}/${s.signals} (${pct(s.wins,s.signals)}) | first daily wins=${s.firstWins}/${s.active} (${pct(s.firstWins,s.active)}) | strict pass=${s.passes}"
+    private fun decimal(n:Double)=String.format(Locale.US,"%.2f",n)
+    fun frequencyLine(s:Summary):String{
+        val n=s.complete.size
+        return "complete=$n/${s.rows.size} | signals=${s.signals} | wins=${s.wins}/${s.signals} (${pct(s.wins,s.signals)}) | mean/day=${decimal(s.mean)} | median/day=${decimal(s.median)} | zero days=${n-s.active} | >=16 days=${s.daysAtLeast(16)}/$n (${pct(s.daysAtLeast(16),n)}) | >=32 days=${s.daysAtLeast(32)}/$n (${pct(s.daysAtLeast(32),n)}) | 16-32 days=${s.daysBetween(16,32)}/$n | >=16 and daily win rate >80%=${s.daysAbove80AtLeast(16)}/$n | >=32 and daily win rate >80%=${s.daysAbove80AtLeast(32)}/$n"
     }
     fun report(days:List<Day>):String=buildString{
         val train=days.take(50)
         val test=days.drop(50)
-        appendLine("DAILY CONSISTENCY RESEARCH — at least one signal every calendar day, both first-daily and all-signal win rates strictly above 80%")
-        appendLine("Discovery: ${train.first().date} to ${train.last().date}; chronological evaluation: ${test.first().date} to ${test.last().date}. This date split is retrospective, not a new independent dataset.")
-        appendLine("Timing keys qualify at >=80% discovery win rate. Candidate minimum discovery signals: 1, 5, 10. Candidate pools: full day, individual hours, fixed 4-hour blocks. First signal per market unchanged. Only fully observed days scored; missing days prevent strict pass. First daily signal chosen chronologically, without seeing its outcome.")
-        val ranked=candidates(train)
-        if(ranked.isEmpty()){
-            appendLine("No discovery candidates. No daily consistency claim.")
+        appendLine("DAILY FREQUENCY RESEARCH — 16 signals/day minimum target, 32 ideal, overall win rate strictly above 80%")
+        appendLine("Discovery: ${train.first().date} to ${train.last().date}; chronological evaluation: ${test.first().date} to ${test.last().date}. This previously examined 100-day period is not a new independent dataset.")
+        appendLine("Full 24h. First signal per market unchanged. Fixed families: exact slot/minute, hour/minute, 4-hour/minute, all-day/minute, quarter/all minutes and pooled 3-minute bands. Discovery group thresholds: 80/85/90% and minimum 1/2/3/5/10/20/30 observations. Pooled keys may have no individual discovery hits. Minimum 1 is exploratory, not evidence of reliability.")
+        appendLine("Complete days only in denominators; incomplete days separately reported. Typical-day criterion = median >= target AND pooled win rate >80%; daily target percentages shown explicitly, no guarantee of daily signals. First daily signal rate no longer a gate.")
+        appendLine("UNFILTERED BASELINE DISCOVERY "+frequencyLine(summarize(train,universe)))
+        appendLine("UNFILTERED BASELINE EVALUATION "+frequencyLine(summarize(test,universe)))
+        val pool=frequencyCandidates(train)
+        appendLine("Discovery configurations: ${pool.size}; distinct timing sets: ${pool.distinctBy{it.keys}.size}")
+        if(pool.isEmpty()){
+            appendLine("No discovery candidates. No frequency claim.")
             return@buildString
         }
-        appendLine("DISCOVERY CANDIDATES (ranked using discovery only)")
-        for(c in ranked)appendLine("${c.name} | keys=${c.keys.size} | "+line(c.training))
-        val chosen=ranked.first()
-        val evaluated=summarize(test,chosen.keys)
-        appendLine("\nFROZEN CANDIDATE: ${chosen.name} | keys=${chosen.keys.size}")
-        appendLine("DISCOVERY "+line(chosen.training))
-        appendLine("EVALUATION "+line(evaluated))
-        appendLine("STRICT RESULT: "+if(evaluated.passes)"PASS on this evaluation sample only" else "NOT VERIFIED — daily coverage, completeness or win rate failed")
-        appendLine("FROZEN TIMING KEYS ET")
-        for(k in chosen.keys.sortedWith(compareBy<Key>{it.slot}.thenByDescending{it.left})){
-            appendLine(String.format(Locale.US,"%02d:%02d | %d mins left",k.slot/4,k.slot%4*15,k.left))
-        }
-        appendLine("DAILY RESULTS (frozen candidate; incomplete rows shown but not scored)")
-        for(r in chosen.training.rows+evaluated.rows){
-            val first=r.hits.firstOrNull()
-            appendLine("${r.day.date} | ${if(r.day.complete)"complete" else "INCOMPLETE"} | signals=${r.hits.size} | wins=${r.hits.count{it.won}} | first=${first?.let{if(it.won)"WIN" else "LOSS"}?:"NONE"}")
+        appendLine("DISCOVERY CANDIDATES (not evaluation-ranked); separate exploratory and pooled min-10 tracks evaluated, no post-evaluation winner selection.")
+        for(c in pool.sortedBy{it.name})appendLine("${c.name} | keys=${c.keys.size} | "+frequencyLine(c.training))
+        val evidenceTracks=listOf(
+            "exploratory" to pool,
+            "pooled min 10" to pool.filter{!it.name.startsWith("exact ")&&(it.name.contains("min=10 ")||it.name.contains("min=20 ")||it.name.contains("min=30 "))}
+        )
+        // Both evidence tracks are fixed in advance, not selected on evaluation.
+        val frozen=evidenceTracks.flatMap{(track,options)->listOf(16,32).mapNotNull{target->
+            chooseFrequency(options,target)?.let{Triple(track,target,it)}
+        }}
+        for((track,target,c) in frozen){
+            val evaluated=summarize(test,c.keys)
+            appendLine("\nFROZEN TARGET $target ($track): ${c.name} | keys=${c.keys.size}")
+            appendLine("DISCOVERY "+frequencyLine(c.training))
+            appendLine("EVALUATION "+frequencyLine(evaluated))
+            appendLine("TYPICAL-DAY RESULT: "+if(evaluated.reaches(target))"MET on complete evaluation days only" else "NOT MET")
+            if(evaluated.complete.size!=evaluated.rows.size)appendLine("INCOMPLETE COVERAGE — cannot establish target across every calendar day.")
+            appendLine("FROZEN TIMING KEYS ET")
+            for(k in c.keys.sortedWith(compareBy<Key>{it.slot}.thenByDescending{it.left})){
+                appendLine(String.format(Locale.US,"%02d:%02d | %d mins left",k.slot/4,k.slot%4*15,k.left))
+            }
+            appendLine("DAILY RESULTS (incomplete rows shown but not scored)")
+            for(r in c.training.rows+evaluated.rows){
+                val hits=r.hits.size
+                val wins=r.hits.count{it.won}
+                appendLine("${r.day.date} | ${if(r.day.complete)"complete" else "INCOMPLETE"} | signals=$hits | wins=$wins | win rate=${pct(wins,hits)}")
+            }
         }
     }
 }
