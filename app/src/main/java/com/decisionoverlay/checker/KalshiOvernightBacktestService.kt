@@ -21,7 +21,7 @@ class KalshiOvernightBacktestService:Service(){
         private const val CHANNEL="kalshi_overnight_backtest"
         private const val NOTIFICATION=4191
         private const val PREFS="overnight_backtest"
-        private const val REPORT="kalshi-100-nights-hourly-v2.txt"
+        private const val REPORT="binance-100-nights-hourly-v3.txt"
         private val busy=AtomicBoolean(false)
         fun running()=busy.get()
         fun progress(context:Context):String =
@@ -43,7 +43,7 @@ class KalshiOvernightBacktestService:Service(){
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Kalshi 100-night backtest")
+            .setContentTitle("Binance 100-night backtest")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open).setOnlyAlertOnce(true)
@@ -54,7 +54,7 @@ class KalshiOvernightBacktestService:Service(){
         if(!busy.compareAndSet(false,true))return START_NOT_STICKY
         cancelled.set(false)
         if(Build.VERSION.SDK_INT>=26)
-            manager.createNotificationChannel(NotificationChannel(CHANNEL,"Kalshi historical backtest",NotificationManager.IMPORTANCE_LOW))
+            manager.createNotificationChannel(NotificationChannel(CHANNEL,"Binance historical backtest",NotificationManager.IMPORTANCE_LOW))
         val initial=note("Preparing historical data…",true)
         if(Build.VERSION.SDK_INT>=34)startForeground(NOTIFICATION,initial,ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(NOTIFICATION,initial)
@@ -70,7 +70,7 @@ class KalshiOvernightBacktestService:Service(){
             var finalStatus="Backtest interrupted; open the app to run again."
             try{
                 val report=if(ledger.status().active) "Backtest stopped: live trader is active."
-                    else KalshiOvernightBacktest(File(filesDir,"kalshi-settled-candles-v1")).run({cancelled.get()||ledger.status().active}){text->
+                    else KalshiOvernightBacktest(File(filesDir,"binance-btcusd-night-candles-v1")).run({cancelled.get()||ledger.status().active}){text->
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
                     }
