@@ -179,8 +179,15 @@ async function kalshi(method,path,body) {
       if(definite) throw Object.assign(new Error("KALSHI_ORDER_REJECTED_"+response.status+"_"+code+hint),{status:response.status});
       throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_"+response.status+"_"+code+hint),{status:502});
     }
-    if(response.status===429)
-      throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429});
+    if(response.status===429) {
+      // Log only the endpoint category, no tickers, query values or credentials.
+      const bucket=path.startsWith("/portfolio/balance")?"BALANCE":path.startsWith("/markets")?"MARKET":"OTHER";
+      console.warn("KALSHI_RATE_LIMIT",bucket);
+      const reset=Number(response.headers?.get?.("X-RateLimit-Reset"));
+      const retryAfter=Number(response.headers?.get?.("Retry-After"));
+      const delay=Math.max(Number.isFinite(reset)?reset:0,Number.isFinite(retryAfter)?retryAfter:0);
+      throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429,retryAfter:Math.max(2,Math.min(3600,Math.ceil(delay)))});
+    }
     throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:502});
   }
   return response.json();
@@ -216,7 +223,12 @@ async function marketFunds(market){
   const exchangeIndex=market?.exchange_index;
   if(!Number.isSafeInteger(exchangeIndex)||exchangeIndex<0)
     throw Object.assign(new Error("KALSHI_MARKET_EXCHANGE_UNKNOWN"),{status:503});
-  const [total,local]=await Promise.all([funds(),funds(exchangeIndex)]);
+  // Kalshi balance has its own 1 request/sec bucket on Basic and Advanced,
+  // with no burst allowance. Wait after the first response before the next read.
+  // The Android client already serializes bridge REST calls. Do not delay writes.
+  const total=await funds();
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  const local=await funds(exchangeIndex);
   const budgetCents=Math.min(60000,Math.floor(total.equityCents*.30),total.cashCents,local.cashCents);
   const maxCount=Math.min(1000,Math.floor(budgetCents/(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)));
   return {...total,exchangeIndex,exchangeCashCents:local.cashCents,budgetCents,maxCount};
@@ -355,6 +367,7 @@ module.exports=async function handler(req,res){
     return reject(res,400,"UNSUPPORTED_ACTION");
   }catch(e){
     const status=Number(e.status)||500;
+    if(status===429 && Number.isSafeInteger(e.retryAfter))res.setHeader("Retry-After",String(e.retryAfter));
     return reject(res,status,status===500?"SERVER_ERROR":e.message);
   }
 };
