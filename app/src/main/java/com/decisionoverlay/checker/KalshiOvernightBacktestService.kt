@@ -21,7 +21,7 @@ class KalshiOvernightBacktestService:Service(){
         private const val CHANNEL="kalshi_overnight_backtest"
         private const val NOTIFICATION=4191
         private const val PREFS="overnight_backtest"
-        private const val REPORT="binance-100-nights-hourly-v3.txt"
+        private const val REPORT="binance-100-days-quarter-minute-v4.txt"
         private val busy=AtomicBoolean(false)
         fun running()=busy.get()
         fun progress(context:Context):String =
@@ -43,7 +43,7 @@ class KalshiOvernightBacktestService:Service(){
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Binance 100-night backtest")
+            .setContentTitle("Binance 100-day backtest")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open).setOnlyAlertOnce(true)
@@ -78,7 +78,7 @@ class KalshiOvernightBacktestService:Service(){
                     val tmp=File(filesDir,REPORT+".tmp")
                     tmp.writeText(report,Charsets.UTF_8)
                     if(!tmp.renameTo(File(filesDir,REPORT)))error("Could not save report")
-                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial report saved; some historical data is missing." else "Hourly report saved. Open the app and tap BACKTEST, then DOWNLOAD."
+                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial report saved; some historical data is missing." else "Quarter-minute report saved. Open the app and tap BACKTEST, then DOWNLOAD."
                 }
             }catch(e:Exception){
                 finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)
