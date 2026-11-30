@@ -142,7 +142,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     /** Ask for the Vercel `PASSWORD` on every Start, never persist it on the phone. */
     private fun startDirect() {
-        if(!unlocked || isFinishing || authorizingStart ||
+        if(!unlocked || isFinishing || authorizingStart || checkingBalance ||
             ledger.status().active || ledger.status().locked || KalshiOvernightBacktestService.running()) return
         val field=EditText(this).apply {
             inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -196,7 +196,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         return KalshiRangeSchedule.selectedMarket(java.time.Instant.now())
     }
     private fun refreshKalshi(showToast:Boolean=true) {
-        if(!unlocked || checkingBalance) return
+        if(!unlocked || checkingBalance || authorizingStart) return
         checkingBalance=true
         refresh()
         Thread {
@@ -407,7 +407,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
         balance.text=if(recent) s.equity?.let{money(it)}?:"—" else "—"
         wager.text="FIXED WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
-        startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!KalshiOvernightBacktestService.running()
+        startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
         val t=ledger.today()
         counts.text="WINS ${t.wins}        LOSSES ${t.losses}"
