@@ -26,7 +26,7 @@ function readPermit(req,token,ticker,count) {
   if(mac.length!==expected.length||!crypto.timingSafeEqual(mac,expected))return null;
   try {
     const p=JSON.parse(Buffer.from(parts[0],"base64url").toString());
-    if(p.ticker!==ticker||!Number.isSafeInteger(p.expiresAt)||p.expiresAt<=Date.now()||p.expiresAt>Date.now()+PREPARED_TTL_MS||!Number.isSafeInteger(p.maxCount)||count>p.maxCount)return null;
+    if(p.ticker!==ticker||!Number.isSafeInteger(p.expiresAt)||p.expiresAt<=Date.now()||p.expiresAt>Date.now()+PREPARED_TTL_MS||!Number.isSafeInteger(p.maxCount)||count>p.maxCount||!Number.isSafeInteger(p.exchangeIndex)||p.exchangeIndex<0)return null;
     return p;
   }catch{return null;}
 }
@@ -202,13 +202,24 @@ function clientOrderId(ticker) {
   return [hex.slice(0,8),hex.slice(8,12),"4"+hex.slice(13,16),
     "8"+hex.slice(17,20),hex.slice(20,32)].join("-");
 }
-async function funds(){
-  const r=await kalshi("GET","/portfolio/balance");
+async function funds(exchangeIndex){
+  const path="/portfolio/balance"+(exchangeIndex===undefined?"":"?exchange_index="+exchangeIndex);
+  const r=await kalshi("GET",path);
   const cash=Number(r.balance);
   const holdings=Number(r.portfolio_value??0);
   if (!Number.isSafeInteger(cash)||!Number.isSafeInteger(holdings)||
       cash<0||holdings<0) throw Object.assign(new Error("KALSHI_BALANCE_RESPONSE_INVALID"),{status:503});
   return {equityCents:cash+holdings,cashCents:cash};
+}
+// The market metadata, not a guessed category or the account total, identifies the shard.
+async function marketFunds(market){
+  const exchangeIndex=market?.exchange_index;
+  if(!Number.isSafeInteger(exchangeIndex)||exchangeIndex<0)
+    throw Object.assign(new Error("KALSHI_MARKET_EXCHANGE_UNKNOWN"),{status:503});
+  const [total,local]=await Promise.all([funds(),funds(exchangeIndex)]);
+  const budgetCents=Math.min(60000,Math.floor(total.equityCents*.30),total.cashCents,local.cashCents);
+  const maxCount=Math.min(1000,Math.floor(budgetCents/(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)));
+  return {...total,exchangeIndex,exchangeCashCents:local.cashCents,budgetCents,maxCount};
 }
 module.exports=async function handler(req,res){
   res.setHeader("Cache-Control","no-store");
@@ -286,31 +297,35 @@ module.exports=async function handler(req,res){
       const close=Date.parse(market?.close_time);
       if(!["active","open"].includes(market?.status)||!Number.isFinite(close)||close<=Date.now()||close>Date.now()+900000)
         return reject(res,409,"OUTSIDE_TRADE_WINDOW");
-      const f=await funds();
+      const f=await marketFunds(market);
       if(f.equityCents<10000)return reject(res,409,"BELOW_100_MINIMUM");
-      const maxCount=Math.min(1000,Math.floor(Math.min(60000,Math.floor(f.equityCents*.30),f.cashCents)/(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)));
       const expiresAt=Math.min(close,Date.now()+PREPARED_TTL_MS);
-      return res.status(200).json({...f,maxCount,expiresAt,permit:issuePermit(req,{ticker:body.ticker,closeTime:market.close_time,maxCount,expiresAt})});
+      if(f.maxCount===0)console.info("KALSHI_EXCHANGE_FUNDS_UNAVAILABLE",JSON.stringify({exchangeIndex:f.exchangeIndex,hasExchangeCash:f.exchangeCashCents>0}));
+      return res.status(200).json({...f,expiresAt,permit:issuePermit(req,{ticker:body.ticker,closeTime:market.close_time,maxCount:f.maxCount,exchangeIndex:f.exchangeIndex,expiresAt})});
     }
     if(action==="order"){
       const receivedAt=Date.now();
       authenticate(req);
       if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||
         body.count<1||body.count>1000)return reject(res,400,"INVALID_ORDER");
+      let exchangeIndex;
       if(body.permit!==undefined){
         const p=readPermit(req,body.permit,body.ticker,body.count);
         if(!p)return reject(res,409,"PREPARED_ORDER_INVALID");
         if(!validEntryWindow(p.closeTime))return reject(res,409,"OUTSIDE_TRADE_WINDOW");
+        exchangeIndex=p.exchangeIndex;
       }else{
         // Existing APKs retain the original just-in-time checks.
         const current=await kalshi("GET","/markets/"+body.ticker);
         const market=current.market;
         if(!["active","open"].includes(market?.status)||!validEntryWindow(market.close_time))
           return reject(res,409,"OUTSIDE_TRADE_WINDOW");
-        const f=await funds();
+        const f=await marketFunds(market);
         if(f.equityCents<10000)return reject(res,409,"BELOW_100_MINIMUM");
-        if(body.count*(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)>Math.min(60000,Math.floor(f.equityCents*.30),f.cashCents))
+        if(body.count>f.maxCount)
           return reject(res,409,"BUDGET_EXCEEDED");
+        exchangeIndex=f.exchangeIndex;
+        if(!validEntryWindow(market.close_time))return reject(res,409,"OUTSIDE_TRADE_WINDOW");
       }
       // NO second price check. Submit an immediate-or-cancel limit order.
       // The V2 YES-scale ask of 31c buys NO for at most 69c.
@@ -322,7 +337,8 @@ module.exports=async function handler(req,res){
         price:body.outcome==="YES"?"0.6900":"0.3100",
         time_in_force:"immediate_or_cancel",
         self_trade_prevention_type:"taker_at_cross",
-        cancel_order_on_pause:true
+        cancel_order_on_pause:true,
+        exchange_index:exchangeIndex
       };
       const sendAt=Date.now();
       const r=await kalshi("POST","/portfolio/events/orders",order);
