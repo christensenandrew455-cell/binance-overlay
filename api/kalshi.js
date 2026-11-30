@@ -8,6 +8,27 @@ const SERIES = "KXBTC15M";
 // Hard maximum below 70 cents, enforced at matching with an IOC limit order.
 const MAX_ENTRY_CENTS = 69;
 const FEE_RESERVE_CENTS = 10;
+const PREPARED_TTL_MS = 30000;
+function permitMac(data,req) {
+  // Bind the short-lived permit to the authenticated Start session.
+  return crypto.createHmac("sha256",process.env.PASSWORD).update("kalshi-prepared-v1\0").update(String(req.headers?.authorization??req.headers?.Authorization)).update("\0").update(data).digest();
+}
+function issuePermit(req,claims) {
+  const data=Buffer.from(JSON.stringify(claims)).toString("base64url");
+  return data+"."+permitMac(data,req).toString("base64url");
+}
+function readPermit(req,token,ticker,count) {
+  if(typeof token!=="string"||token.length>2048)return null;
+  const parts=token.split(".");
+  if(parts.length!==2||parts.some(p=>!p||!/^[A-Za-z0-9_-]+$/.test(p)))return null;
+  const mac=Buffer.from(parts[1],"base64url"), expected=permitMac(parts[0],req);
+  if(mac.length!==expected.length||!crypto.timingSafeEqual(mac,expected))return null;
+  try {
+    const p=JSON.parse(Buffer.from(parts[0],"base64url").toString());
+    if(p.ticker!==ticker||!Number.isSafeInteger(p.expiresAt)||p.expiresAt<=Date.now()||p.expiresAt>Date.now()+PREPARED_TTL_MS||!Number.isSafeInteger(p.maxCount)||count>p.maxCount)return null;
+    return p;
+  }catch{return null;}
+}
 function reject(res, status, error) {
   res.status(status).json({error});
 }
@@ -194,7 +215,7 @@ module.exports=async function handler(req,res){
         const r=await kalshi("GET",p);
         all.push(...(r.fills||[]).map(f=>({
           fill_id:f.fill_id,count_fp:f.count_fp,outcome_side:f.outcome_side,
-          action:f.action,yes_price_dollars:f.yes_price_dollars,
+          action:f.action,created_time:f.created_time??null,yes_price_dollars:f.yes_price_dollars,
           no_price_dollars:f.no_price_dollars,fee_cost:f.fee_cost
         })));
         cursor=r.cursor||"";
@@ -221,20 +242,39 @@ module.exports=async function handler(req,res){
       const r=await kalshi("GET","/markets/"+body.ticker+"/orderbook");
       return res.status(200).json({ask:quote(r,body.outcome)});
     }
-    if(action==="order"){
+    if(action==="prepare_order"){
       authenticate(req);
-      if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||
-        body.count<1||body.count>1000)return reject(res,400,"INVALID_ORDER");
       const current=await kalshi("GET","/markets/"+body.ticker);
       const market=current.market;
-      if(!["active","open"].includes(market?.status)||!validEntryWindow(market.close_time))
+      const close=Date.parse(market?.close_time);
+      if(!["active","open"].includes(market?.status)||!Number.isFinite(close)||close<=Date.now()||close>Date.now()+900000)
         return reject(res,409,"OUTSIDE_TRADE_WINDOW");
       const f=await funds();
       if(f.equityCents<10000)return reject(res,409,"BELOW_100_MINIMUM");
-      // Worst-case 69c fill plus up to 10c/contract fee reserve.
-      if(body.count*(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)>
-         Math.min(60000,Math.floor(f.equityCents*.30),f.cashCents))
-        return reject(res,409,"BUDGET_EXCEEDED");
+      const maxCount=Math.min(1000,Math.floor(Math.min(60000,Math.floor(f.equityCents*.30),f.cashCents)/(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)));
+      const expiresAt=Math.min(close,Date.now()+PREPARED_TTL_MS);
+      return res.status(200).json({...f,maxCount,expiresAt,permit:issuePermit(req,{ticker:body.ticker,closeTime:market.close_time,maxCount,expiresAt})});
+    }
+    if(action==="order"){
+      const receivedAt=Date.now();
+      authenticate(req);
+      if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||
+        body.count<1||body.count>1000)return reject(res,400,"INVALID_ORDER");
+      if(body.permit!==undefined){
+        const p=readPermit(req,body.permit,body.ticker,body.count);
+        if(!p)return reject(res,409,"PREPARED_ORDER_INVALID");
+        if(!validEntryWindow(p.closeTime))return reject(res,409,"OUTSIDE_TRADE_WINDOW");
+      }else{
+        // Existing APKs retain the original just-in-time checks.
+        const current=await kalshi("GET","/markets/"+body.ticker);
+        const market=current.market;
+        if(!["active","open"].includes(market?.status)||!validEntryWindow(market.close_time))
+          return reject(res,409,"OUTSIDE_TRADE_WINDOW");
+        const f=await funds();
+        if(f.equityCents<10000)return reject(res,409,"BELOW_100_MINIMUM");
+        if(body.count*(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)>Math.min(60000,Math.floor(f.equityCents*.30),f.cashCents))
+          return reject(res,409,"BUDGET_EXCEEDED");
+      }
       // NO second price check. Submit an immediate-or-cancel limit order.
       // The V2 YES-scale ask of 31c buys NO for at most 69c.
       const order={
@@ -247,13 +287,16 @@ module.exports=async function handler(req,res){
         self_trade_prevention_type:"taker_at_cross",
         cancel_order_on_pause:true
       };
+      const sendAt=Date.now();
       const r=await kalshi("POST","/portfolio/events/orders",order);
+      const responseAt=Date.now();
       const o=r.order||r;
       return res.status(200).json({
         clientId:o.client_order_id??order.client_order_id,
         orderId:o.order_id||null,
         fillCount:o.fill_count??null,
-        remainingCount:o.remaining_count??null
+        remainingCount:o.remaining_count??null,
+        timing:{receivedAt,sendAt,responseAt,bridgePrepMs:sendAt-receivedAt,exchangeRoundTripMs:responseAt-sendAt}
       });
     }
     return reject(res,400,"UNSUPPORTED_ACTION");

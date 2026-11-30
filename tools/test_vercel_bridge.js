@@ -235,3 +235,59 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
     assert.equal(noAuth.body.error,"TRADING_PASSWORD_REQUIRED");
   }finally{global.Date=RealDate;}
 }));
+
+test("prepared execution makes only the order POST and rejects stale, altered or oversized permits",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  process.env.PASSWORD="x";
+  const RealDate=global.Date;
+  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  let clock=fixed;
+  global.Date=class extends RealDate {
+    constructor(...args){if(args.length)super(...args);else super(clock);}
+    static now(){return clock;}
+  };
+  try {
+    const ticker="KXBTC15M-26NOV281715-15";
+    const login=await call({action:"start_session",password:"x"});
+    const auth={authorization:"Bearer "+login.body.sessionToken};
+    const calls=[];
+    global.fetch=async(url,opts)=>{
+      calls.push(opts.method+" "+url);
+      if(url.endsWith("/markets/"+ticker))return {ok:true,json:async()=>({market:{status:"active",close_time:new RealDate(fixed+8*60000).toISOString()}})};
+      if(url.endsWith("/portfolio/balance"))return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
+      if(url.endsWith("/portfolio/events/orders")&&opts.method==="POST"){
+        const o=JSON.parse(opts.body);
+        assert.equal(o.price,"0.6900");
+        assert.equal(o.time_in_force,"immediate_or_cancel");
+        return {ok:true,json:async()=>({order_id:"id123456",fill_count:"0.00",remaining_count:"0.00"})};
+      }
+      throw Error("unexpected upstream call");
+    };
+    const p=await call({action:"prepare_order",ticker},"POST",auth);
+    assert.equal(p.statusCode,200);
+    assert.equal(p.body.maxCount,79);
+    assert.equal(calls.length,2);
+    calls.length=0;
+    const order={action:"order",ticker,outcome:"YES",count:79,permit:p.body.permit};
+    for(const bad of [{...order,count:80},{...order,ticker:"KXBTC15M-other"},{...order,permit:"x."+p.body.permit.split(".")[1]}]){
+      const r=await call(bad,"POST",auth);
+      assert.equal(r.statusCode,409);
+      assert.equal(r.body.error,"PREPARED_ORDER_INVALID");
+    }
+    const second=await call({action:"start_session",password:"x"});
+    const other=await call(order,"POST",{authorization:"Bearer "+second.body.sessionToken});
+    assert.equal(other.statusCode,409);
+    assert.equal(calls.length,0);
+    const r=await call(order,"POST",auth);
+    assert.equal(r.statusCode,200,JSON.stringify(r.body));
+    assert.equal(calls.length,1);
+    assert.match(calls[0],/^POST .*portfolio\/events\/orders$/);
+    assert.equal(r.body.timing.bridgePrepMs,0);
+    clock+=31000;
+    const expired=await call(order,"POST",auth);
+    assert.equal(expired.statusCode,409);
+    assert.equal(calls.length,1);
+  }finally{global.Date=RealDate;}
+}));
