@@ -93,7 +93,7 @@ internal object BtcDailyConsistency {
                 }
             }
         }
-        return out.distinctBy{it.keys}
+        return out
     }
     fun chooseFrequency(candidates:List<Candidate>,target:Int):Candidate?{
         // Select only from discovery. Prefer achieving >80% on discovery, then
@@ -120,17 +120,24 @@ internal object BtcDailyConsistency {
         appendLine("UNFILTERED BASELINE DISCOVERY "+frequencyLine(summarize(train,universe)))
         appendLine("UNFILTERED BASELINE EVALUATION "+frequencyLine(summarize(test,universe)))
         val pool=frequencyCandidates(train)
-        appendLine("Distinct discovery candidate sets: ${pool.size}")
+        appendLine("Discovery configurations: ${pool.size}; distinct timing sets: ${pool.distinctBy{it.keys}.size}")
         if(pool.isEmpty()){
             appendLine("No discovery candidates. No frequency claim.")
             return@buildString
         }
-        appendLine("DISCOVERY CANDIDATES (not evaluation-ranked)")
+        appendLine("DISCOVERY CANDIDATES (not evaluation-ranked); separate exploratory and pooled min-10 tracks evaluated, no post-evaluation winner selection.")
         for(c in pool.sortedBy{it.name})appendLine("${c.name} | keys=${c.keys.size} | "+frequencyLine(c.training))
-        val frozen=listOf(16,32).mapNotNull{target->chooseFrequency(pool,target)?.let{target to it}}
-        for((target,c) in frozen){
+        val evidenceTracks=listOf(
+            "exploratory" to pool,
+            "pooled min 10" to pool.filter{!it.name.startsWith("exact ")&&(it.name.contains("min=10 ")||it.name.contains("min=20 ")||it.name.contains("min=30 "))}
+        )
+        // Both evidence tracks are fixed in advance, not selected on evaluation.
+        val frozen=evidenceTracks.flatMap{(track,options)->listOf(16,32).mapNotNull{target->
+            chooseFrequency(options,target)?.let{Triple(track,target,it)}
+        }}
+        for((track,target,c) in frozen){
             val evaluated=summarize(test,c.keys)
-            appendLine("\nFROZEN TARGET $target: ${c.name} | keys=${c.keys.size}")
+            appendLine("\nFROZEN TARGET $target ($track): ${c.name} | keys=${c.keys.size}")
             appendLine("DISCOVERY "+frequencyLine(c.training))
             appendLine("EVALUATION "+frequencyLine(evaluated))
             appendLine("TYPICAL-DAY RESULT: "+if(evaluated.reaches(target))"MET on complete evaluation days only" else "NOT MET")
