@@ -46,4 +46,45 @@ class BtcDailyConsistencyTest {
         assertEquals(0,s.wins)
         assertFalse(s.passes)
     }
+
+    @Test fun dailyTargetCountsNotJustAverage(){
+        val concentrated=(0..3).map{day(it,if(it==0)List(64){j->hit(at=j.toLong())} else emptyList())}
+        val clustered=BtcDailyConsistency.summarize(concentrated,setOf(key))
+        assertEquals(16.0,clustered.mean,0.0)
+        assertEquals(0.0,clustered.median,0.0)
+        assertEquals(1,clustered.daysAtLeast(16))
+        assertEquals(1,clustered.daysAtLeast(32))
+        assertFalse(clustered.reaches(16))
+        val steady=BtcDailyConsistency.summarize((0..3).map{day(it,List(16){j->hit(at=j.toLong())})},setOf(key))
+        assertEquals(16.0,steady.median,0.0)
+        assertEquals(4,steady.daysAtLeast(16))
+        assertEquals(4,steady.daysBetween(16,32))
+        assertTrue(steady.reaches(16))
+        assertFalse(steady.reaches(32))
+    }
+
+    @Test fun frequencyThresholdAndMissingDays(){
+        val s=BtcDailyConsistency.summarize(listOf(
+            day(0,List(20){j->hit(j<16,j.toLong())}),
+            day(1,List(32){j->hit(at=j.toLong())},false)),setOf(key))
+        assertEquals(1,s.complete.size)
+        assertEquals(1,s.daysAtLeast(16))
+        assertEquals(0,s.daysAtLeast(32))
+        assertEquals(0,s.daysAbove80AtLeast(16))
+        assertFalse(s.reaches(16))
+    }
+
+    @Test fun pooledFrequencyKeysFrozenBeforeEvaluation(){
+        val train=(0..19).map{day(it,listOf(hit(k=key)))}
+        val pool=BtcDailyConsistency.frequencyCandidates(train)
+        val chosen=pool.first{it.name=="all-day/minute min=10 rate=80"}
+        assertTrue(other in chosen.keys)
+        assertEquals(96,chosen.keys.size)
+        val test=(20..29).map{day(it,listOf(hit(false,k=other)))}
+        val result=BtcDailyConsistency.summarize(test,chosen.keys)
+        assertEquals(10,result.signals)
+        assertEquals(0,result.wins)
+        assertFalse(result.reaches(16))
+        assertNotNull(BtcDailyConsistency.chooseFrequency(pool,16))
+    }
 }
