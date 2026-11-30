@@ -206,6 +206,7 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
             val selectedDaily=BtcDailyConsistency.summarize(allDays,allowed)
             appendLine("DAILY FREQUENCY (same-data selected timings; complete days only)")
             appendLine(BtcDailyConsistency.frequencyLine(selectedDaily))
+            appendLine("Days reaching 40 signals: ${selectedDaily.daysAtLeast(40)}/${selectedDaily.complete.size} complete days")
             for(row in selectedDaily.rows){
                 appendLine("${row.day.date} | ${if(row.day.complete)"complete" else "INCOMPLETE"} | signals=${row.hits.size} | wins=${row.hits.count{it.won}}")
             }
