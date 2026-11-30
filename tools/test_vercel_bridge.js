@@ -291,3 +291,48 @@ test("prepared execution makes only the order POST and rejects stale, altered or
     assert.equal(calls.length,1);
   }finally{global.Date=RealDate;}
 }));
+
+test("Binance candle bridge uses only fixed BTCUSD 1m read endpoint and server key",async()=>{
+  const handler=require("../api/binance-candles.js");
+  const old=process.env.BINANCE_API_KEY, originalFetch=global.fetch;
+  const start=Date.UTC(2026,9,1),end=start+720*60000;
+  const invoke=async(query,method="GET")=>{
+    const out={statusCode:200,body:null,headers:{}};
+    await handler({method,query},{
+      setHeader(k,v){out.headers[k]=v;},
+      status(c){out.statusCode=c;return this;},
+      json(b){out.body=b;return this;}
+    });
+    return out;
+  };
+  try{
+    let calls=0;
+    global.fetch=async(url,opts)=>{
+      calls++;
+      assert.equal(url.origin,"https://api.binance.us");
+      assert.equal(url.pathname,"/api/v3/klines");
+      assert.equal(url.searchParams.get("symbol"),"BTCUSD");
+      assert.equal(url.searchParams.get("interval"),"1m");
+      assert.equal(url.searchParams.get("limit"),"720");
+      assert.equal(url.searchParams.get("startTime"),String(start));
+      assert.equal(url.searchParams.get("endTime"),String(end-1));
+      assert.equal(opts.headers["X-MBX-APIKEY"],"test-key");
+      return {ok:true,json:async()=>[]};
+    };
+    delete process.env.BINANCE_API_KEY;
+    assert.equal((await invoke({start:String(start),end:String(end)})).statusCode,503);
+    process.env.BINANCE_API_KEY="test-key";
+    assert.equal((await invoke({start:String(start+1),end:String(end)})).statusCode,400);
+    assert.equal((await invoke({start:String(start),end:String(start+1001*60000)})).statusCode,400);
+    assert.equal((await invoke({start:String(start),end:String(end)},"POST")).statusCode,405);
+    assert.equal(calls,0);
+    const result=await invoke({start:String(start),end:String(end)});
+    assert.equal(result.statusCode,200);
+    assert.equal(result.body.symbol,"BTCUSD");
+    assert.equal(calls,1);
+    assert.ok(!JSON.stringify(result).includes("test-key"));
+  }finally{
+    global.fetch=originalFetch;
+    if(old===undefined)delete process.env.BINANCE_API_KEY;else process.env.BINANCE_API_KEY=old;
+  }
+});
