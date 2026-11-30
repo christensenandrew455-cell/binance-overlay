@@ -2,6 +2,7 @@
 // Public compatibility bridge: read-only actions are available without a password.
 // Real-money orders and fill history require a password-authorized Start session.
 const crypto = require("node:crypto");
+const {validEntryWindow}=require("../lib/kalshi-range-schedule");
 const {startSession,authenticate} = require("./device-auth");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
@@ -157,16 +158,6 @@ function quote(book,outcome) {
 function parseMarket(m) {
   return {ticker:m.ticker,close_time:m.close_time,status:m.status,result:m.result??null};
 }
-function validEntryWindow(closeTime) {
-  const now=Date.now();
-  const remaining=Math.floor((Date.parse(closeTime)-now)/60000);
-  if (![12,10,9,8,7,5].includes(remaining)) return false;
-  // Convert to Eastern time with daylight saving handled by Intl.
-  const hour=Number(new Intl.DateTimeFormat("en-US",{
-    timeZone:"America/New_York",hour:"2-digit",hourCycle:"h23"
-  }).format(new Date(now)));
-  return (hour>=10 && hour<13)||(hour>=17 && hour<19);
-}
 function clientOrderId(ticker) {
   const hex=crypto.createHash("sha256").update("kalshi-phone:"+ticker).digest("hex");
   return [hex.slice(0,8),hex.slice(8,12),"4"+hex.slice(13,16),
@@ -191,6 +182,7 @@ module.exports=async function handler(req,res){
     const action=body.action;
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
+      scheduleVersion:"range85-v1",
       tradingEnabled:typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
