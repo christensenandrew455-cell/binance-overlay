@@ -54,10 +54,10 @@ test("Kalshi key formats and invalid key error",()=>withCreds(async()=>{
   const der=privateKey.export({format:"der",type:"pkcs8"}).toString("base64");
   process.env.KALSHI_API_ID="test-key";
   global.fetch=async()=>({ok:true,json:async()=>({balance:12000,portfolio_value:0})});
-  for(const variant of [pem,JSON.stringify(pem),pem.replace(/\n/g,"\\n"),der]){
+  for(const variant of [pem,JSON.stringify(pem),pem.replace(/\n/g,"\\n"),der, "\'"+pem+"\'", Buffer.from(pem).toString("base64"), der.match(/.{1,64}/g).join("\n"), Buffer.from(der,"base64").toString("base64url")]){
     process.env.KALSHI_API_KEY=variant;
     const r=await call({action:"balance"});
-    assert.equal(r.statusCode,200,variant.slice(0,12));
+    assert.equal(r.statusCode,200);
     assert.equal(r.body.equityCents,12000);
   }
   process.env.KALSHI_API_KEY="not a private key";
