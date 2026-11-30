@@ -22,8 +22,11 @@ function startSession(body) {
     .update(requiredPassword(),"utf8").digest();
   const actual=crypto.createHash("sha256")
     .update(typeof body.password==="string"?body.password:"","utf8").digest();
-  if(!crypto.timingSafeEqual(expected,actual))
+  if(!crypto.timingSafeEqual(expected,actual)) {
+    // No entered or configured password (or hashes) are ever logged.
+    console.warn("KALSHI_START_PASSWORD_MISMATCH");
     fail("PASSWORD_INCORRECT",401);
+  }
   const expiresAt=Date.now()+LIFETIME_MS;
   const data=Buffer.from(JSON.stringify({
     scope:"kalshi-orders-v1",issuedAt:Date.now(),expiresAt,
