@@ -54,6 +54,7 @@ class KalshiPhoneTradingService : Service() {
     private var streamMarketTicker:String?=null
     private data class ReadyOrder(val ticker:String,val count:Int,val budgetCents:Long,val permit:String,val expiresAt:Long)
     @Volatile private var readyOrder:ReadyOrder?=null
+    private var lastFundingNotice:String?=null
     private val preparingOrder=AtomicBoolean(false)
     @Volatile private var nextPrepareAt=0L
 
@@ -69,16 +70,23 @@ class KalshiPhoneTradingService : Service() {
                 val p=api.prepare(market.ticker)
                 if(stopped.get() || !ledger.status().active || !insideHours(Instant.now()) || !Instant.now().isBefore(market.closeTime) || ledger.hasMarket(market.ticker))return@Thread
                 val wager=ledger.checkRisk(p.funds)
-                val budget=if(wager==null) 0L else minOf(wager,p.funds.cashCents,p.funds.equityCents*30L/100L,60000L)
+                val budget=if(wager==null) 0L else minOf(wager,p.funds.cashCents,p.exchangeCashCents,p.funds.equityCents*30L/100L,60000L)
                 val count=minOf((budget/79L).toInt().coerceAtMost(1000),p.maxCount)
                 readyOrder=if(count>0 && p.expiresAt>System.currentTimeMillis()+1000L)
                     ReadyOrder(p.ticker,count,budget,p.permit,p.expiresAt) else null
-                if(readyOrder!=null)ledger.log("ORDER_PREPARED","market=${p.ticker} contracts=$count budget=${budget}c expiresAt=${p.expiresAt}")
+                if(readyOrder!=null){
+                    lastFundingNotice=null
+                    ledger.log("ORDER_PREPARED","market=${p.ticker} contracts=$count budget=${budget}c totalCash=${p.funds.cashCents}c exchange=${p.exchangeIndex} exchangeCash=${p.exchangeCashCents}c expiresAt=${p.expiresAt}")
+                }else if(p.maxCount==0 && p.exchangeCashCents<79L){
+                    val notice="market=${p.ticker} exchange=${p.exchangeIndex} exchangeCash=${p.exchangeCashCents}c totalCash=${p.funds.cashCents}c; fund the market exchange"
+                    if(lastFundingNotice!=notice)ledger.log("EXCHANGE_FUNDS_UNAVAILABLE",notice)
+                    lastFundingNotice=notice
+                }
             } catch(ex:Exception) {
                 readyOrder=null
                 ledger.log("PREPARE_ERROR",ex.javaClass.simpleName+": "+ex.message.orEmpty().take(100))
             } finally {
-                nextPrepareAt=SystemClock.elapsedRealtime()+3000L
+                nextPrepareAt=SystemClock.elapsedRealtime()+if(lastFundingNotice!=null) 15000L else 3000L
                 preparingOrder.set(false)
             }
         },"KalshiPrepareOrder").start()
@@ -411,7 +419,7 @@ class KalshiPhoneTradingService : Service() {
             if(confirmed) {
                 ledger.rejected(m.ticker,ex.message.orEmpty())
                 if(ex.message=="HTTP_409_PREPARED_ORDER_INVALID")return
-                ledger.stop("ORDER_REJECTED: review error before restarting")
+                ledger.stop(if(ex.message.orEmpty().contains("INSUFFICIENT_BALANCE")) "INSUFFICIENT_EXCHANGE_BALANCE: check Kalshi exchange funds" else "ORDER_REJECTED: review error before restarting")
                 TradingNotifications.showStopped(this,"Order rejected. Check the Kalshi error code.")
                 return
             }
