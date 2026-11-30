@@ -145,7 +145,7 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
   process.env.PASSWORD="x";
   const RealDate=global.Date;
-  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  const fixed=RealDate.parse("2026-11-28T16:37:00-05:00");
   global.Date=class extends RealDate {
     constructor(...args){if(args.length)super(...args);else super(fixed);}
     static now(){return fixed;}
@@ -155,7 +155,7 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
     assert.equal(login.statusCode,200);
     const captured=[];
     global.fetch=async(url,opts)=>{
-      if(url.endsWith("/markets/KXBTC15M-26NOV281715-15"))
+      if(url.endsWith("/markets/KXBTC15M-26NOV281645-45"))
         return {ok:true,json:async()=>({market:{status:"active",close_time:new RealDate(fixed+8*60000).toISOString()}})};
       if(url.endsWith("/portfolio/balance"))
         return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
@@ -167,7 +167,7 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
     };
     const auth={authorization:"Bearer "+login.body.sessionToken};
     for(const outcome of ["YES","NO"]){
-      const r=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome,count:10},"POST",auth);
+      const r=await call({action:"order",ticker:"KXBTC15M-26NOV281645-45",outcome,count:10},"POST",auth);
       assert.equal(r.statusCode,200,JSON.stringify(r.body));
       assert.equal(r.body.fillCount,"0.00");
       assert.equal(r.body.remainingCount,"0.00");
@@ -177,7 +177,7 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
     ]);
     assert.ok(captured.every(o=>o.time_in_force==="immediate_or_cancel"));
     assert.ok(captured.every(o=>!Object.hasOwn(o,"post_only")));
-    const over=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome:"YES",count:80},"POST",auth);
+    const over=await call({action:"order",ticker:"KXBTC15M-26NOV281645-45",outcome:"YES",count:80},"POST",auth);
     assert.equal(over.statusCode,409);
     assert.equal(over.body.error,"BUDGET_EXCEEDED");
     assert.equal(captured.length,2);
@@ -200,7 +200,7 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
   process.env.PASSWORD="x";
   const RealDate=global.Date;
-  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  const fixed=RealDate.parse("2026-11-28T16:37:00-05:00");
   global.Date=class extends RealDate {
     constructor(...args){if(args.length)super(...args);else super(fixed);}
     static now(){return fixed;}
@@ -209,7 +209,7 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
     const login=await call({action:"start_session",password:"x"});
     let upstream={status:400,body:{error:{code:"invalid_order",details:"post_only incompatible"}}};
     global.fetch=async(url,opts)=>{
-      if(url.endsWith("/markets/KXBTC15M-26NOV281715-15"))
+      if(url.endsWith("/markets/KXBTC15M-26NOV281645-45"))
         return {ok:true,json:async()=>({market:{status:"active",close_time:new RealDate(fixed+8*60000).toISOString()}})};
       if(url.endsWith("/portfolio/balance"))
         return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
@@ -218,7 +218,7 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
       throw Error("unexpected API call");
     };
     const auth={authorization:"Bearer "+login.body.sessionToken};
-    const order={action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome:"NO",count:10};
+    const order={action:"order",ticker:"KXBTC15M-26NOV281645-45",outcome:"NO",count:10};
     const rejected=await call(order,"POST",auth);
     assert.equal(rejected.statusCode,400);
     assert.equal(rejected.body.error,"KALSHI_ORDER_REJECTED_400_INVALID_ORDER_DETAIL_POST_ONLY");
@@ -242,14 +242,14 @@ test("prepared execution makes only the order POST and rejects stale, altered or
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
   process.env.PASSWORD="x";
   const RealDate=global.Date;
-  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  const fixed=RealDate.parse("2026-11-28T16:37:00-05:00");
   let clock=fixed;
   global.Date=class extends RealDate {
     constructor(...args){if(args.length)super(...args);else super(clock);}
     static now(){return clock;}
   };
   try {
-    const ticker="KXBTC15M-26NOV281715-15";
+    const ticker="KXBTC15M-26NOV281645-45";
     const login=await call({action:"start_session",password:"x"});
     const auth={authorization:"Bearer "+login.body.sessionToken};
     const calls=[];
@@ -336,3 +336,6 @@ test("Binance candle bridge uses only fixed BTCUSD 1m read endpoint and server k
     if(old===undefined)delete process.env.BINANCE_API_KEY;else process.env.BINANCE_API_KEY=old;
   }
 });
+
+// Run schedule boundary and DST regression tests in the existing offline CI command.
+require('../test/kalshi-range-schedule.test.js');
