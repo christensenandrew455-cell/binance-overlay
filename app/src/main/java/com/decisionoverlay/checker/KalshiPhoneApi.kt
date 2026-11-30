@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 /** The Kalshi private key remains in Vercel; the phone sends no Kalshi credentials. */
 internal class KalshiPhoneApi(private val context: Context) {
     companion object {
-        private const val API_URL = "https://binance-overlay-brown.vercel.app/api/kalshi"
+        private const val API_URL = "https://binance-overlay.vercel.app/api/kalshi"
         @Volatile private var activeSession: String? = null
         // Shared by dashboard and service instances within this app process.
         private val requestLock = Any()
