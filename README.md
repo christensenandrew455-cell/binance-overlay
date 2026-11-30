@@ -10,7 +10,9 @@ copy your logs first.
 The Kalshi connection needs `KALSHI_API_ID` and `KALSHI_API_KEY` in Vercel.
 To authorize **live trading**, set a third Production environment variable named
 exactly `PASSWORD` (UPPERCASE). Its value may be any nonempty length; choose
-a hard-to-guess value. There is no Binance key or old owner access code.
+a hard-to-guess value. There is no old owner access code. For the separate
+100-night Binance backtest, configure a read-only Binance.US key as
+`BINANCE_API_KEY` in Vercel Production; never put it in the APK.
 After deployment, tapping **START** on Android prompts for this password **every
 time**, then requests a signed, expiring 8-hour trading session from the server.
 Wrong passwords never start trading. The Android app keeps fingerprint unlock;
@@ -22,6 +24,20 @@ Vercel project serving `binance-overlay.vercel.app`, and install
 the matching updated APK; the variable by itself does not update old code.
 
 ---
+
+## Overnight Binance chart backtest
+
+In the trading dashboard, tap BACKTEST, run the 100-night scan, then DOWNLOAD.
+The foreground service uses the new Vercel /api/binance-candles endpoint
+(Binance.US BTCUSD, 1m) and caches complete nightly batches locally.
+Each night covers 11 PM–10 AM Eastern, including daylight saving transitions.
+The preceding candle high/low midpoint is the target; the rolling average of
+60 completed high-low ranges (percent of open) times minutes left defines
+the +/-90 band. The +/-60 band is one-quarter of that distance. Count the
+first observed center touch/cross to +/-60 within two minutes, excluding expiry
+as an entry. Wins are final BTC close strictly on the signaled side; ties are
+non-wins. The report gives total and hourly coverage, hits, wins, UP/DOWN
+breakdowns, and errors. These are BTC candle proxies, not Kalshi odds or fills.
 
 # BTC 15-minute BINANCE pattern backtest — 27 locked paths
 
