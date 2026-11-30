@@ -188,10 +188,11 @@ test("Kalshi 429 returns a rate-limit error",()=>withCreds(async()=>{
   const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
   process.env.KALSHI_API_ID="test-id";
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
-  global.fetch=async()=>({ok:false,status:429});
+  global.fetch=async()=>({ok:false,status:429,headers:{get:name=>name==="X-RateLimit-Reset"?"2.35":null}});
   const r=await call({action:"balance"});
   assert.equal(r.statusCode,429);
   assert.equal(r.body.error,"KALSHI_RATE_LIMITED");
+  assert.equal(r.headers["Retry-After"],"3");
 }));
 
 test("Order rejection codes are preserved, duplicate and uncertain responses are not called rejected",()=>withCreds(async()=>{
@@ -403,12 +404,18 @@ test("Market shard cash, not aggregate cash, limits prepared and direct orders",
     const ticker="KXBTC15M-26NOV281645-45";
     const login=await call({action:"start_session",password:"test"});
     const auth={authorization:"Bearer "+login.body.sessionToken};
-    let local=0,index=2,posts=0;
+    let local=0,index=2,posts=0,aggregateReadAt=0;
     global.fetch=async(url,opts)=>{
       if(url.endsWith("/markets/"+ticker))
         return {ok:true,json:async()=>({market:{status:"active",exchange_index:index,close_time:new RealDate(fixed+8*60000).toISOString()}})};
-      if(url.endsWith("/portfolio/balance"))return {ok:true,json:async()=>({balance:18500,portfolio_value:0})};
-      if(url.endsWith("/portfolio/balance?exchange_index=2"))return {ok:true,json:async()=>({balance:local,portfolio_value:0})};
+      if(url.endsWith("/portfolio/balance")){
+        aggregateReadAt=performance.now();
+        return {ok:true,json:async()=>({balance:18500,portfolio_value:0})};
+      }
+      if(url.endsWith("/portfolio/balance?exchange_index=2")){
+        assert.ok(performance.now()-aggregateReadAt>=1000,"balance calls must not burst");
+        return {ok:true,json:async()=>({balance:local,portfolio_value:0})};
+      }
       if(url.endsWith("/portfolio/events/orders")&&opts.method==="POST"){
         posts++;
         const o=JSON.parse(opts.body);
