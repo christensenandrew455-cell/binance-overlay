@@ -28,7 +28,6 @@ class KalshiPhoneTradingService : Service() {
         const val ACTION_CONNECT = "com.decisionoverlay.checker.TRADER_CONNECT"
         private const val FGS_ID = 4182
         private val ET = ZoneId.of("America/New_York")
-        private val LEFT = setOf(12,10,9,8,7,5)
         private val ZERO = BigDecimal.ZERO
         private val FIFTY = BigDecimal("0.50")
         private val SIXTY = BigDecimal("0.60")
@@ -159,6 +158,7 @@ class KalshiPhoneTradingService : Service() {
                                 ledger.connectionFailed("PASSWORD_NOT_CONFIGURED")
                                 return@Thread
                             }
+                            if(stopped.get())return@Thread
                             val started = ledger.activate(funds)
                             if(started!="ACTIVE") {
                                 ledger.log("START_REJECTED",started)
@@ -178,6 +178,7 @@ class KalshiPhoneTradingService : Service() {
                     } catch(ex: Exception) {
                         val message=ex.message.orEmpty().uppercase()
                         val reason=when {
+                            "VERCEL_SERVER_UPDATE_PENDING" in message -> "VERCEL_SERVER_UPDATE_PENDING"
                             ex is java.net.UnknownHostException -> "PHONE_DNS_ERROR"
                             ex is javax.net.ssl.SSLException -> "PHONE_TLS_ERROR"
                             ex is java.net.SocketTimeoutException ||
@@ -226,16 +227,8 @@ class KalshiPhoneTradingService : Service() {
         }
     }
 
-    private fun allowed(now: Instant, close: Instant): Boolean {
-        val local = now.atZone(ET)
-        val hourAllowed = local.hour in 10..12 || local.hour in 17..18
-        val remaining = Duration.between(now,close).seconds
-        return hourAllowed && remaining > 0 && (remaining/60).toInt() in LEFT
-    }
-    private fun insideHours(now: Instant): Boolean {
-        val h=now.atZone(ET).hour
-        return h in 10..12 || h in 17..18
-    }
+    private fun allowed(now: Instant, close: Instant)=KalshiRangeSchedule.allowed(now,close)
+    private fun insideHours(now: Instant)=KalshiRangeSchedule.selectedMarket(now)
 
     private fun current(now: Instant): KalshiPhoneApi.Market? {
         val time=SystemClock.elapsedRealtime()
@@ -269,7 +262,7 @@ class KalshiPhoneTradingService : Service() {
                 if(lastInsideHours!=inHours) {
                     lastInsideHours=inHours
                     ledger.log(if(inHours) "WATCH_ACTIVE" else "WAITING_FOR_WINDOW",
-                        if(inHours) "Watching BTC YES/NO" else "Trading windows: 10am-1pm, 5pm-7pm ET")
+                        if(inHours) "Watching BTC YES/NO" else "Waiting for next selected quarter-hour market (ET)")
                 }
                 // Finish outstanding settlement checks before preparing another order.
                 // No account polling while idle outside the trading windows.
@@ -388,7 +381,7 @@ class KalshiPhoneTradingService : Service() {
         ledger.log("ORDER_BUDGET","budget=${budgetCents}c contracts=$count maxEntry=69c feeReserve=10c worstCase=${count*79L}c")
         try {
             // An order with a network timeout is never resent automatically.
-            if(stopped.get() || !ledger.status().active || !live.canSubmit(outcome,signalAt)) {
+            if(stopped.get() || !ledger.status().active || !allowed(Instant.now(),m.closeTime) || !live.canSubmit(outcome,signalAt)) {
                 // No request has left the device; this is a known no-fill.
                 ledger.noFill(m.ticker)
                 return
