@@ -25,19 +25,21 @@ the matching updated APK; the variable by itself does not update old code.
 
 ---
 
-## Overnight Binance chart backtest
+## Full-day Binance quarter-minute chart backtest
 
-In the trading dashboard, tap BACKTEST, run the 100-night scan, then DOWNLOAD.
-The foreground service uses the new Vercel /api/binance-candles endpoint
-(Binance.US BTCUSD, 1m) and caches complete nightly batches locally.
-Each night covers 11 PM–10 AM Eastern, including daylight saving transitions.
-The preceding candle high/low midpoint is the target; the rolling average of
-60 completed high-low ranges (percent of open) times minutes left defines
-the +/-90 band. The +/-60 band is one-quarter of that distance. Count the
-first observed center touch/cross to +/-60 within two minutes, excluding expiry
-as an entry. Wins are final BTC close strictly on the signaled side; ties are
-non-wins. The report gives total and hourly coverage, hits, wins, UP/DOWN
-breakdowns, and errors. These are BTC candle proxies, not Kalshi odds or fills.
+Tap BACKTEST on the trading dashboard to scan the latest 100 complete
+Eastern calendar days, then DOWNLOAD. The foreground scanner uses the
+Vercel Binance.US BTCUSD 1m endpoint in market-aligned batches (up to 780
+candles per request including 60 warmup candles), with local caching.
+All 96 quarter-hour market starts are reported, with exact signal minute
+rows from 14 through 1 minutes remaining. 15 minutes left is N/A because
+the first completed in-market candle is at 14 minutes remaining. The first
+signal per market is retained; hit rates use all valid markets in the start
+slot as denominator, and win rates use signals at the exact minute.
+The preceding candle high/low midpoint is the target and the rolling
+60-candle range defines the symmetric bands. Wins use the final BTC candle
+close, not official Kalshi settlement or actual fills. Missing markets and
+DST are explicitly reported. Live trader rules are unchanged.
 
 # BTC 15-minute BINANCE pattern backtest — 27 locked paths
 
