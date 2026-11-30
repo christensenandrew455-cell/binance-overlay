@@ -182,7 +182,7 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
             if(stopped||complete!=days||total.eligible!=total.expected)appendLine("PARTIAL COVERAGE: missing markets excluded from hit rate; no invented data.")
             appendLine("\nTOTAL "+total.line())
             appendLine()
-            appendLine(BtcDailyConsistency.report(allDays))
+            appendLine(BtcMarketRangeResearch.report(allDays,IntArray(96){quarterly.getValue(it).eligible}))
             appendLine("\nBY 15-MINUTE MARKET START AND EXACT SIGNAL MINUTE (ET)")
             appendLine("Hit rate = signals at this exact minute / all analyzed markets for this start time. Win rate = wins / signals at this minute. Only first signal per market; later signals are not counted. No direction filtering. Repeated DST hour included.")
             appendLine("15 minutes left is not observable as a completed in-market signal; N/A, not a measured 0%.")
