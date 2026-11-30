@@ -3,14 +3,14 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const handler = require("../api/kalshi.js");
 
-async function call(body = {}, method = "POST", headers = {}) {
+async function call(body = {}, method = "POST", headers = {}, query = {}) {
   const out = {statusCode:200,body:null,headers:{}};
   const res = {
     setHeader(key,value) {out.headers[key]=value;return this;},
     status(code) {out.statusCode=code;return this;},
     json(value) {out.body=value;return this;}
   };
-  await handler({method,body:JSON.stringify(body),headers},res);
+  await handler({method,body:JSON.stringify(body),headers,query},res);
   return out;
 }
 
@@ -339,3 +339,48 @@ test("Binance candle bridge uses only fixed BTCUSD 1m read endpoint and server k
 
 // Run schedule boundary and DST regression tests in the existing offline CI command.
 require('../test/kalshi-range-schedule.test.js');
+
+test("Credential diagnostic reports only fixed categories in private runtime logs",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("ed25519");
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  process.env.PASSWORD="test secret ";
+  let calls=0;
+  global.fetch=async()=>{calls++;throw Error("No upstream calls for diagnostics");};
+  const logs=[],oldInfo=console.info,oldWarn=console.warn;
+  console.info=(...args)=>logs.push(args.join(" "));
+  console.warn=(...args)=>logs.push(args.join(" "));
+  try {
+    const r=await call({},"GET",{}, {diagnostic:"1"});
+    assert.equal(r.statusCode,200);
+    assert.deepEqual(r.body,{ok:true,diagnosticVersion:"credentials-v1"});
+    assert.match(logs[0],/"key":"ED25519_OK"/);
+    assert.match(logs[0],/"passwordHasOuterWhitespace":true/);
+    process.env.KALSHI_API_KEY="-----BEGIN PRIVATE KEY-----\ninvalid\n";
+    await call({},"GET",{}, {diagnostic:"1"});
+    assert.match(logs[1],/MISSING_PEM_END/);
+    const b=await call({action:"balance"});
+    assert.equal(b.body.error,"KALSHI_PRIVATE_KEY_FORMAT_INVALID");
+    assert.match(logs[2],/MISSING_PEM_END/);
+    const bad=await call({action:"start_session",password:"test secret"});
+    assert.equal(bad.statusCode,401);
+    assert.match(logs[3],/KALSHI_START_PASSWORD_MISMATCH/);
+    assert.equal(calls,0);
+    assert.ok(!logs.join(" ").includes("test secret"));
+    assert.ok(!logs.join(" ").includes("test-id"));
+    assert.ok(!logs.join(" ").includes("-----BEGIN"));
+  }finally{console.info=oldInfo;console.warn=oldWarn;}
+}));
+test("Ed25519 balance requests use correct Kalshi signing algorithm and path",()=>withCreds(async()=>{
+  const {privateKey,publicKey}=crypto.generateKeyPairSync("ed25519");
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  global.fetch=async(url,opts)=>{
+    assert.equal(url,"https://external-api.kalshi.com/trade-api/v2/portfolio/balance");
+    const ts=opts.headers["KALSHI-ACCESS-TIMESTAMP"];
+    assert.ok(crypto.verify(null,Buffer.from(ts+"GET/trade-api/v2/portfolio/balance"),publicKey,
+      Buffer.from(opts.headers["KALSHI-ACCESS-SIGNATURE"],"base64")));
+    return {ok:true,json:async()=>({balance:12000,portfolio_value:0})};
+  };
+  assert.equal((await call({action:"balance"})).statusCode,200);
+}));
