@@ -182,7 +182,36 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
             if(stopped||complete!=days||total.eligible!=total.expected)appendLine("PARTIAL COVERAGE: missing markets excluded from hit rate; no invented data.")
             appendLine("\nTOTAL "+total.line())
             appendLine()
-            appendLine(BtcDailyConsistency.report(allDays))
+            appendLine("QUALIFYING EXACT MARKET-MINUTE TIMINGS — historical win rate >=80%")
+            appendLine("All 24 hours Eastern; each row is one exact quarter-hour market start and exact minutes remaining. No hourly grouping, no minimum hit rate. First signal per market only. Selected on this same dataset; not independently validated.")
+            var qualifyingKeys=0
+            var qualifyingHits=0
+            var qualifyingWins=0
+            val allowed=mutableSetOf<BtcDailyConsistency.Key>()
+            for(q in slots){
+                val qualifying=byMinute.getValue(q).entries.filter{(_,stats)->stats.hits>0&&stats.wins*5>=stats.hits*4}.sortedByDescending{it.key}
+                if(qualifying.isEmpty())continue
+                appendLine("\n${slotName(q)} MARKET (ET)")
+                for((left,stats) in qualifying){
+                    qualifyingKeys++
+                    qualifyingHits+=stats.hits
+                    qualifyingWins+=stats.wins
+                    allowed.add(BtcDailyConsistency.Key(q,left))
+                    appendLine("$left mins left | "+stats.line())
+                }
+            }
+            appendLine("\nQUALIFYING TOTAL: $qualifyingKeys exact timings | $qualifyingHits signals | $qualifyingWins wins | "+
+                "win rate="+(if(qualifyingHits==0)"N/A" else String.format(Locale.US,"%.2f%%",100.0*qualifyingWins/qualifyingHits))+
+                " | observed signals per requested day="+String.format(Locale.US,"%.2f",qualifyingHits.toDouble()/days))
+            val selectedDaily=BtcDailyConsistency.summarize(allDays,allowed)
+            appendLine("DAILY FREQUENCY (same-data selected timings; complete days only)")
+            appendLine(BtcDailyConsistency.frequencyLine(selectedDaily))
+            appendLine("Days reaching 40 signals: ${selectedDaily.daysAtLeast(40)}/${selectedDaily.complete.size} complete days")
+            for(row in selectedDaily.rows){
+                appendLine("${row.day.date} | ${if(row.day.complete)"complete" else "INCOMPLETE"} | signals=${row.hits.size} | wins=${row.hits.count{it.won}}")
+            }
+            appendLine("40/day is a research target, not a forced quota. Below-threshold timings are excluded even if frequency is below target.")
+            // Keep the complete raw table below for audit, but omit the grouped timing research from this report.
             appendLine("\nBY 15-MINUTE MARKET START AND EXACT SIGNAL MINUTE (ET)")
             appendLine("Hit rate = signals at this exact minute / all analyzed markets for this start time. Win rate = wins / signals at this minute. Only first signal per market; later signals are not counted. No direction filtering. Repeated DST hour included.")
             appendLine("15 minutes left is not observable as a completed in-market signal; N/A, not a measured 0%.")
