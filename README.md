@@ -18,7 +18,7 @@ it never stores the entered password or Kalshi private key. Session tokens are
 held in memory only and discarded at STOP/service termination. Orders and
 fill history require a valid session. No device registration or additional
 Vercel authentication code is used. Deploy the updated backend in the
-Vercel project serving `binance-overlay-brown.vercel.app`, and install
+Vercel project serving `binance-overlay.vercel.app`, and install
 the matching updated APK; the variable by itself does not update old code.
 
 ---
