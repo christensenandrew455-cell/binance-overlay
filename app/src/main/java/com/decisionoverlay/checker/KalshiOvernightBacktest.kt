@@ -119,10 +119,12 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
             quarterly.getValue(q).expected++
             byMinute.getValue(q).values.forEach{it.expected++}
         }
+        val daily=linkedMapOf<java.time.LocalDate,BtcDailyConsistency.Day>()
         for((day,start,end) in windows){
             if(cancel()){stopped=true;break}
             attempted++
             val before=total.eligible
+            val hits=mutableListOf<BtcDailyConsistency.Hit>()
             try{
                 // Two market-aligned batches per ordinary day. Each has 60 warmup
                 // candles; a failed batch does not discard the other half.
@@ -146,6 +148,7 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
                         val m=BtcOvernightBandMath.analyze(candles,t)?:continue
                         total.add(m)
                         val q=slot(t)
+                        m.signal?.let{hit->hits.add(BtcDailyConsistency.Hit(BtcDailyConsistency.Key(q,hit.minutesLeft),hit.won,t+(15-hit.minutesLeft)*minute))}
                         quarterly.getValue(q).add(m)
                         for((left,stats) in byMinute.getValue(q)){
                             stats.add(m,left)
@@ -162,8 +165,11 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
                 val reason=(e.message?:e.javaClass.simpleName).take(150)
                 errors.add("$day: $reason")
                 if(reason.contains("BINANCE_API_KEY_NOT_CONFIGURED")||reason.contains("HTTP 404")||reason.contains("BINANCE_HTTP_401")||reason.contains("BINANCE_HTTP_403"))break
+            }finally{
+                daily[day]=BtcDailyConsistency.Day(day,total.eligible-before==((end-start)/(15*minute)).toInt(),hits.toList())
             }
         }
+        val allDays=windows.map{(day,_,_)->daily[day]?:BtcDailyConsistency.Day(day,false,emptyList())}
         return buildString{
             appendLine("BTCUSD 100-DAY BINANCE QUARTER-MINUTE BACKTEST")
             appendLine("24 hours Eastern | $first through $last (100 complete local calendar days)")
@@ -175,6 +181,8 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
             appendLine("Days attempted: $attempted/$days | Fully analyzed: $complete/$days | Missing markets: ${total.expected-total.eligible}")
             if(stopped||complete!=days||total.eligible!=total.expected)appendLine("PARTIAL COVERAGE: missing markets excluded from hit rate; no invented data.")
             appendLine("\nTOTAL "+total.line())
+            appendLine()
+            appendLine(BtcDailyConsistency.report(allDays))
             appendLine("\nBY 15-MINUTE MARKET START AND EXACT SIGNAL MINUTE (ET)")
             appendLine("Hit rate = signals at this exact minute / all analyzed markets for this start time. Win rate = wins / signals at this minute. Only first signal per market; later signals are not counted. No direction filtering. Repeated DST hour included.")
             appendLine("15 minutes left is not observable as a completed in-market signal; N/A, not a measured 0%.")
