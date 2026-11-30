@@ -142,7 +142,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             if(j.isNull(key)) null else BigDecimal(j.getString(key))
         return Asks(price("yes"),price("no"))
     }
-    data class Prepared(val ticker:String,val funds:Funds,val maxCount:Int,val permit:String,val expiresAt:Long)
+    data class Prepared(val ticker:String,val funds:Funds,val maxCount:Int,val permit:String,val expiresAt:Long,val exchangeIndex:Int,val exchangeCashCents:Long)
     fun prepare(ticker:String):Prepared {
         val j=call(JSONObject().put("action","prepare_order").put("ticker",ticker))
         val funds=Funds(j.getLong("equityCents"),j.getLong("cashCents"))
@@ -150,7 +150,10 @@ internal class KalshiPhoneApi(private val context: Context) {
         val count=j.getInt("maxCount")
         val permit=j.getString("permit")
         require(count in 0..1000 && permit.length in 40..2048)
-        return Prepared(ticker,funds,count,permit,j.getLong("expiresAt"))
+        val exchangeIndex=j.getInt("exchangeIndex")
+        val exchangeCash=j.getLong("exchangeCashCents")
+        require(exchangeIndex>=0 && exchangeCash>=0 && count*79L<=exchangeCash) {"INVALID_EXCHANGE_BUDGET"}
+        return Prepared(ticker,funds,count,permit,j.getLong("expiresAt"),exchangeIndex,exchangeCash)
     }
     data class Submitted(val clientId:String,val orderId:String?,val fillCount:BigDecimal?,val remainingCount:BigDecimal?,val timing:JSONObject?)
     fun submit(ticker:String,outcome:String,count:Int,clientId:String,permit:String):Submitted {

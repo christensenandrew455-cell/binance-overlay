@@ -156,8 +156,8 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
     const captured=[];
     global.fetch=async(url,opts)=>{
       if(url.endsWith("/markets/KXBTC15M-26NOV281645-45"))
-        return {ok:true,json:async()=>({market:{status:"active",close_time:new RealDate(fixed+8*60000).toISOString()}})};
-      if(url.endsWith("/portfolio/balance"))
+        return {ok:true,json:async()=>({market:{status:"active",exchange_index:2,close_time:new RealDate(fixed+8*60000).toISOString()}})};
+      if(url.endsWith("/portfolio/balance")||url.endsWith("/portfolio/balance?exchange_index=2"))
         return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
       if(url.endsWith("/portfolio/events/orders") && opts.method==="POST"){
         captured.push(JSON.parse(opts.body));
@@ -175,7 +175,7 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
     assert.deepEqual(captured.map(o=>({side:o.side,price:o.price})),[
       {side:"bid",price:"0.6900"},{side:"ask",price:"0.3100"}
     ]);
-    assert.ok(captured.every(o=>o.time_in_force==="immediate_or_cancel"));
+    assert.ok(captured.every(o=>o.time_in_force==="immediate_or_cancel"&&o.exchange_index===2));
     assert.ok(captured.every(o=>!Object.hasOwn(o,"post_only")));
     const over=await call({action:"order",ticker:"KXBTC15M-26NOV281645-45",outcome:"YES",count:80},"POST",auth);
     assert.equal(over.statusCode,409);
@@ -210,8 +210,8 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
     let upstream={status:400,body:{error:{code:"invalid_order",details:"post_only incompatible"}}};
     global.fetch=async(url,opts)=>{
       if(url.endsWith("/markets/KXBTC15M-26NOV281645-45"))
-        return {ok:true,json:async()=>({market:{status:"active",close_time:new RealDate(fixed+8*60000).toISOString()}})};
-      if(url.endsWith("/portfolio/balance"))
+        return {ok:true,json:async()=>({market:{status:"active",exchange_index:2,close_time:new RealDate(fixed+8*60000).toISOString()}})};
+      if(url.endsWith("/portfolio/balance")||url.endsWith("/portfolio/balance?exchange_index=2"))
         return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
       if(url.endsWith("/portfolio/events/orders")&&opts.method==="POST")
         return {ok:false,status:upstream.status,json:async()=>upstream.body};
@@ -255,11 +255,12 @@ test("prepared execution makes only the order POST and rejects stale, altered or
     const calls=[];
     global.fetch=async(url,opts)=>{
       calls.push(opts.method+" "+url);
-      if(url.endsWith("/markets/"+ticker))return {ok:true,json:async()=>({market:{status:"active",close_time:new RealDate(fixed+8*60000).toISOString()}})};
-      if(url.endsWith("/portfolio/balance"))return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
+      if(url.endsWith("/markets/"+ticker))return {ok:true,json:async()=>({market:{status:"active",exchange_index:2,close_time:new RealDate(fixed+8*60000).toISOString()}})};
+      if(url.endsWith("/portfolio/balance")||url.endsWith("/portfolio/balance?exchange_index=2"))return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
       if(url.endsWith("/portfolio/events/orders")&&opts.method==="POST"){
         const o=JSON.parse(opts.body);
         assert.equal(o.price,"0.6900");
+        assert.equal(o.exchange_index,2);
         assert.equal(o.time_in_force,"immediate_or_cancel");
         return {ok:true,json:async()=>({order_id:"id123456",fill_count:"0.00",remaining_count:"0.00"})};
       }
@@ -268,7 +269,9 @@ test("prepared execution makes only the order POST and rejects stale, altered or
     const p=await call({action:"prepare_order",ticker},"POST",auth);
     assert.equal(p.statusCode,200);
     assert.equal(p.body.maxCount,79);
-    assert.equal(calls.length,2);
+    assert.equal(calls.length,3);
+    assert.equal(p.body.exchangeIndex,2);
+    assert.equal(p.body.exchangeCashCents,21000);
     calls.length=0;
     const order={action:"order",ticker,outcome:"YES",count:79,permit:p.body.permit};
     for(const bad of [{...order,count:80},{...order,ticker:"KXBTC15M-other"},{...order,permit:"x."+p.body.permit.split(".")[1]}]){
@@ -383,4 +386,58 @@ test("Ed25519 balance requests use correct Kalshi signing algorithm and path",()
     return {ok:true,json:async()=>({balance:12000,portfolio_value:0})};
   };
   assert.equal((await call({action:"balance"})).statusCode,200);
+}));
+
+test("Market shard cash, not aggregate cash, limits prepared and direct orders",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  process.env.PASSWORD="test";
+  const RealDate=global.Date;
+  const fixed=RealDate.parse("2026-11-28T16:37:00-05:00");
+  global.Date=class extends RealDate {
+    constructor(...args){if(args.length)super(...args);else super(fixed);}
+    static now(){return fixed;}
+  };
+  try {
+    const ticker="KXBTC15M-26NOV281645-45";
+    const login=await call({action:"start_session",password:"test"});
+    const auth={authorization:"Bearer "+login.body.sessionToken};
+    let local=0,index=2,posts=0;
+    global.fetch=async(url,opts)=>{
+      if(url.endsWith("/markets/"+ticker))
+        return {ok:true,json:async()=>({market:{status:"active",exchange_index:index,close_time:new RealDate(fixed+8*60000).toISOString()}})};
+      if(url.endsWith("/portfolio/balance"))return {ok:true,json:async()=>({balance:18500,portfolio_value:0})};
+      if(url.endsWith("/portfolio/balance?exchange_index=2"))return {ok:true,json:async()=>({balance:local,portfolio_value:0})};
+      if(url.endsWith("/portfolio/events/orders")&&opts.method==="POST"){
+        posts++;
+        const o=JSON.parse(opts.body);
+        assert.equal(o.exchange_index,2);
+        assert.equal(o.count,"12.00");
+        return {ok:true,json:async()=>({order_id:"id123456",fill_count:"0.00",remaining_count:"0.00"})};
+      }
+      throw Error("unexpected request");
+    };
+    const request={action:"prepare_order",ticker};
+    const p=await call(request,"POST",auth);
+    assert.equal(p.statusCode,200);
+    assert.equal(p.body.equityCents,18500);
+    assert.equal(p.body.exchangeCashCents,0);
+    assert.equal(p.body.maxCount,0);
+    const order={action:"order",ticker,outcome:"YES",count:70};
+    assert.equal((await call({...order,permit:p.body.permit},"POST",auth)).body.error,"PREPARED_ORDER_INVALID");
+    assert.equal((await call(order,"POST",auth)).body.error,"BUDGET_EXCEEDED");
+    assert.equal(posts,0);
+    local=1000;
+    const q=await call(request,"POST",auth);
+    assert.equal(q.statusCode,200);
+    assert.equal(q.body.maxCount,12);
+    assert.equal(q.body.budgetCents,1000);
+    assert.equal((await call({...order,count:13,permit:q.body.permit},"POST",auth)).body.error,"PREPARED_ORDER_INVALID");
+    assert.equal((await call({...order,count:12,permit:q.body.permit},"POST",auth)).statusCode,200);
+    assert.equal(posts,1);
+    index=undefined;
+    assert.equal((await call(request,"POST",auth)).body.error,"KALSHI_MARKET_EXCHANGE_UNKNOWN");
+    assert.equal(posts,1);
+  }finally{global.Date=RealDate;}
 }));
