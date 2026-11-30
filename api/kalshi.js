@@ -76,6 +76,39 @@ function readKalshiPrivateKey(input) {
   }
   throw new Error("NOT_PRIVATE_PEM_OR_PKCS8");
 }
+// Fixed categories only: never print key bytes, IDs, passwords, or raw crypto errors.
+function keyFormatCategory(input) {
+  if(typeof input!=="string"||!input.trim())return "MISSING";
+  let v=input.trim();
+  if(/^[A-Za-z0-9_-]{8}-[A-Za-z0-9_-]{4}-[A-Za-z0-9_-]{4}-[A-Za-z0-9_-]{4}-[A-Za-z0-9_-]{12}$/.test(v))return "LOOKS_LIKE_KEY_ID";
+  if(/-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/.test(v)){
+    if(/-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(v))return "ENCRYPTED_PEM";
+    if(!/-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(v))return "MISSING_PEM_END";
+    return "PEM_PRESENT_BUT_UNREADABLE";
+  }
+  if(/-----BEGIN (?:RSA )?PUBLIC KEY-----/.test(v))return "PUBLIC_KEY_NOT_PRIVATE";
+  if(/^(?:KALSHI_API_KEY\s*=|file:|\/|[A-Za-z]:\\)/.test(v))return "ASSIGNMENT_OR_FILE_PATH";
+  if(/^[A-Za-z0-9+/_=\s-]{80,}$/.test(v))return "BASE64_UNREADABLE";
+  if(v.startsWith("{")||v.startsWith('"')||v.startsWith("'"))return "WRAPPER_UNREADABLE";
+  return "UNRECOGNIZED_FORMAT";
+}
+function credentialDiagnostic() {
+  const id=process.env.KALSHI_API_ID?.trim();
+  const pem=process.env.KALSHI_API_KEY;
+  let key="MISSING";
+  if(pem) {
+    try {
+      const parsed=readKalshiPrivateKey(pem);
+      key=parsed.asymmetricKeyType==="rsa"?"RSA_OK":
+        parsed.asymmetricKeyType==="ed25519"?"ED25519_OK":"UNSUPPORTED_KEY_TYPE";
+    }catch {key=keyFormatCategory(pem);}
+  }
+  const password=process.env.PASSWORD;
+  console.info("KALSHI_CREDENTIAL_DIAGNOSTIC",JSON.stringify({
+    key, idConfigured:Boolean(id), passwordConfigured:Boolean(password),
+    passwordHasOuterWhitespace:typeof password==="string"&&password!==password.trim()
+  }));
+}
 function kalshiCredentials() {
   const id = process.env.KALSHI_API_ID?.trim();
   const pem = process.env.KALSHI_API_KEY;
@@ -84,6 +117,7 @@ function kalshiCredentials() {
   try {
     privateKey=readKalshiPrivateKey(pem);
   } catch {
+    console.warn("KALSHI_PRIVATE_KEY_DIAGNOSTIC",keyFormatCategory(pem));
     throw Object.assign(new Error("KALSHI_PRIVATE_KEY_FORMAT_INVALID"),{status:503});
   }
   return {id,privateKey};
@@ -180,6 +214,12 @@ module.exports=async function handler(req,res){
   res.setHeader("Cache-Control","no-store");
   res.setHeader("X-Content-Type-Options","nosniff");
   res.setHeader("Access-Control-Allow-Origin","null");
+  if(req.method==="GET" && req.query?.diagnostic==="1") {
+    // No Kalshi request, no account information or credential status in response.
+    // Detailed fixed-category output remains in project runtime logs.
+    credentialDiagnostic();
+    return res.status(200).json({ok:true,diagnosticVersion:"credentials-v1"});
+  }
   if(req.method!=="POST")return reject(res,405,"METHOD_NOT_ALLOWED");
   try{
     const body = typeof req.body==="string" ? JSON.parse(req.body) : req.body;
