@@ -18,23 +18,26 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
     private val slots=0 until 96
     private val minute=60_000L
     private val http=OkHttpClient.Builder().callTimeout(40,TimeUnit.SECONDS).followRedirects(false).build()
-    private class Stats {
+    internal class Stats {
         var expected=0;var eligible=0;var up=0;var upWins=0;var down=0;var downWins=0;var ties=0;var signalTies=0
         val hits get()=up+down
         val wins get()=upWins+downWins
-        fun add(m:BtcOvernightBandMath.Market){
+        fun add(m:BtcOvernightBandMath.Market,onlyMinute:Int?=null){
             eligible++
             if(m.tied)ties++
             val s=m.signal?:return
+            if(onlyMinute!=null&&s.minutesLeft!=onlyMinute)return
             if(m.tied)signalTies++
             if(s.side==1){up++;if(s.won)upWins++}else{down++;if(s.won)downWins++}
         }
         private fun pct(n:Int,d:Int)=if(d==0)"N/A" else String.format(Locale.US,"%.2f%%",100.0*n/d)
         fun line()="markets=$eligible/$expected | hit rate=$hits/$eligible ("+pct(hits,eligible)+") | win rate=$wins/$hits ("+pct(wins,hits)+") | UP hits=$up ("+pct(up,eligible)+") wins=$upWins/$up ("+pct(upWins,up)+") | DOWN hits=$down ("+pct(down,eligible)+") wins=$downWins/$down ("+pct(downWins,down)+") | ties=$ties signal ties=$signalTies"
     }
-    private fun slot(t:Long):Int {
-        val local=Instant.ofEpochMilli(t).atZone(zone)
-        return local.hour*4+local.minute/15
+    internal companion object {
+        fun slot(t:Long):Int {
+            val local=Instant.ofEpochMilli(t).atZone(ZoneId.of("America/New_York"))
+            return local.hour*4+local.minute/15
+        }
     }
     private fun slotName(slot:Int):String=String.format(Locale.US,"%02d:%02d",slot/4,(slot%4)*15)
     private fun parse(body:String,from:Long,to:Long):Map<Long,BtcAcmMath.Candle>{
@@ -145,7 +148,7 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
                         val q=slot(t)
                         quarterly.getValue(q).add(m)
                         for((left,stats) in byMinute.getValue(q)){
-                            stats.add(if(m.signal?.minutesLeft==left)m else m.copy(signal=null))
+                            stats.add(m,left)
                         }
                     }
                     if(stopped)break
