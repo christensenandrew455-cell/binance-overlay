@@ -176,6 +176,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                             command(KalshiPhoneTradingService.ACTION_START)
                         } else {
                             val error=attempt.exceptionOrNull()?.message.orEmpty()
+                            val safe=error.takeIf{Regex("^HTTP_[0-9]{3}_[A-Z0-9_]{1,120}$").matches(it)} ?: attempt.exceptionOrNull()?.javaClass?.simpleName.orEmpty()
+                            ledger.log("START_AUTH_FAILED",safe)
                             val display=when {
                                 "PASSWORD_INCORRECT" in error -> "Incorrect password"
                                 "PASSWORD_NOT_CONFIGURED" in error -> "Set the Vercel variable: PASSWORD"
@@ -191,10 +193,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun inTradingWindow():Boolean {
-        val hour=ZonedDateTime.now(ZoneId.of("America/New_York")).hour
-        return hour in 10..12 || hour in 17..18
+        return KalshiRangeSchedule.selectedMarket(java.time.Instant.now())
     }
-    private fun refreshKalshi() {
+    private fun refreshKalshi(showToast:Boolean=true) {
         if(!unlocked || checkingBalance) return
         checkingBalance=true
         refresh()
@@ -213,7 +214,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 checkingBalance=false
                 if(unlocked && !isFinishing) {
                     refresh()
-                    Toast.makeText(this,if(result.isSuccess)"Kalshi balance refreshed"
+                    if(showToast)Toast.makeText(this,if(result.isSuccess)"Kalshi balance refreshed"
                         else "Refresh failed. Check the logs.",Toast.LENGTH_LONG).show()
                 }
             }
@@ -357,6 +358,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         refresh()
         handler.removeCallbacks(refreshTimer)
         handler.postDelayed(refreshTimer,3000)
+        if(!ledger.status().active)refreshKalshi(false)
     }
 
     private fun money(cents:Long):String="$"+BigDecimal(cents)
@@ -370,7 +372,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.locked -> "FORCE STOP · ${s.reason}"
             s.active && KalshiPhoneApi.inRateLimitCooldown() -> "API COOLDOWN · WAITING TO RESUME"
             s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
-            s.active && !recent -> "TRADING INTERRUPTED · DATA STALE"
+            s.active && !recent -> "TRADER RUNNING · BALANCE STALE"
             s.active -> "TRADING ACTIVE"
             s.reason=="VERCEL_SERVER_UPDATE_PENDING" ->
                 "VERCEL UPDATE PENDING · SERVER STILL ON OLD VERSION"
