@@ -103,7 +103,7 @@ internal class KalshiPhoneApi(private val context: Context) {
 
     fun tradingEnabled():Boolean {
         val result=call(JSONObject().put("action","capabilities"))
-        if(result.optString("scheduleVersion")!="range85-v1") error("VERCEL_SERVER_UPDATE_PENDING")
+        if(result.optString("scheduleVersion")!="original-hours-v1") error("VERCEL_SERVER_UPDATE_PENDING")
         return result.optBoolean("tradingEnabled",false)
     }
     fun balance():Funds {

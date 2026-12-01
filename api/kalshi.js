@@ -250,7 +250,7 @@ module.exports=async function handler(req,res){
     const action=body.action;
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
-      scheduleVersion:"range85-v1",
+      scheduleVersion:"original-hours-v1",
       tradingEnabled:typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });

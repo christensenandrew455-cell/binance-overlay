@@ -270,7 +270,7 @@ class KalshiPhoneTradingService : Service() {
                 if(lastInsideHours!=inHours) {
                     lastInsideHours=inHours
                     ledger.log(if(inHours) "WATCH_ACTIVE" else "WAITING_FOR_WINDOW",
-                        if(inHours) "Watching BTC YES/NO" else "Waiting for next selected quarter-hour market (ET)")
+                        if(inHours) "Watching BTC YES/NO" else "Trading windows: 10am-1pm, 5pm-7pm ET")
                 }
                 // Finish outstanding settlement checks before preparing another order.
                 // No account polling while idle outside the trading windows.
