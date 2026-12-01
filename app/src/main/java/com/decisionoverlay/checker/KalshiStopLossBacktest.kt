@@ -62,11 +62,14 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
         }while(cursor.isNotBlank())
         return result.values.toList()
     }
-    internal fun quote(c:JSONObject,field:String,key:String):Double?{
+    internal fun quote(c:JSONObject,field:String,key:String,archived:Boolean=false):Double?{
         val obj=c.optJSONObject(field)?:return null
         // Explicit units: dollars in modern schema, integer cents in legacy schema.
         val p=obj.optString(key+"_dollars").toBigDecimalOrNull()?.movePointRight(2)
-            ?:obj.optString(key).toBigDecimalOrNull()
+            ?:obj.optString(key).toBigDecimalOrNull()?.let{v->
+                // Archived API documents unsuffixed fixed-point dollar strings; legacy numeric fields are cents.
+                if(archived && obj.opt(key) is String && obj.optString(key).contains("."))v.movePointRight(2) else v
+            }
         return p?.toDouble()?.takeIf{it.isFinite()&&it in 0.0..100.0}
     }
     private data class Parsed(val quotes:List<Kalshi40Research.Quote>,val reason:String,val ohlcMissing:Int,val opening:Boolean,val expiry:Boolean)
@@ -81,14 +84,14 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             if(t==m.close-900){opening=true;continue}
             if(t==m.close){expiry=true;continue}
             if(t !in (m.close-840)..(m.close-60)||(m.close-t)%60!=0L){invalidTime++;continue}
-            val bid=quote(c,"yes_bid","close");val ask=quote(c,"yes_ask","close")
+            val bid=quote(c,"yes_bid","close",m.archived);val ask=quote(c,"yes_ask","close",m.archived)
             if(bid==null||ask==null||bid>ask){invalidBidAsk++;continue}
-            val bidOpen=quote(c,"yes_bid","open")
-            val bidHigh=quote(c,"yes_bid","high")
-            val bidLow=quote(c,"yes_bid","low")
-            val askOpen=quote(c,"yes_ask","open")
-            val askHigh=quote(c,"yes_ask","high")
-            val askLow=quote(c,"yes_ask","low")
+            val bidOpen=quote(c,"yes_bid","open",m.archived)
+            val bidHigh=quote(c,"yes_bid","high",m.archived)
+            val bidLow=quote(c,"yes_bid","low",m.archived)
+            val askOpen=quote(c,"yes_ask","open",m.archived)
+            val askHigh=quote(c,"yes_ask","high",m.archived)
+            val askLow=quote(c,"yes_ask","low",m.archived)
             if(bidOpen==null||bidHigh==null||bidLow==null||askOpen==null||askHigh==null||askLow==null||
                 bidLow>minOf(bid,bidOpen)||bidHigh<maxOf(bid,bidOpen)||
                 askLow>minOf(ask,askOpen)||askHigh<maxOf(ask,askOpen)){
@@ -120,14 +123,15 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             "/series/$series/markets/${m.ticker}/candlesticks"
         return get("$path?start_ts=${m.close-900}&end_ts=${m.close}&period_interval=1",cancel,progress)
     }
-    fun run(cancel:()->Boolean,progress:(String)->Unit):String = runSeries(null,cancel,progress,null)
-    fun runSeries(fixedEnd:Long?,cancel:()->Boolean,progress:(String)->Unit,collect:((List<Kalshi40Research.Market>)->Unit)?):String{
+    fun run(cancel:()->Boolean,progress:(String)->Unit):String = runSeries(null,cancel,progress,collect=null)
+    fun runSeries(fixedEnd:Long?,cancel:()->Boolean,progress:(String)->Unit,slotCount:Int=1000,collect:((List<Kalshi40Research.Market>)->Unit)?):String{
+        require(slotCount>0 && (collect!=null || slotCount==1000))
         // Leave one full interval for official settlement. Freeze exactly 1000 scheduled slots,
         // 24 hours/day, with no cherry-picking replacements for failed data.
         val snapshot=File(cache,"sample-end.txt")
         val end=fixedEnd?:runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0&&it%900==0L}
             ?:((Instant.now().epochSecond/900)*900-900).also{cache.mkdirs();snapshot.writeText(it.toString())}
-        val expected=(0 until 1000).map{end-(999-it)*900L}
+        val expected=(0 until slotCount).map{end-(slotCount-1-it)*900L}
         val indexes=expected.withIndex().associate{it.value to it.index}
         val valid=mutableListOf<Kalshi40Research.Market>()
         val audit=linkedMapOf<Long,String>()
@@ -158,7 +162,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             while(idx<chosen.size){
                 if(cancel())error("BACKTEST_CANCELLED")
                 val first=chosen[idx]
-                val group=chosen.drop(idx).take(if(first.archived)1 else 12)
+                val group=chosen.subList(idx,minOf(chosen.size,idx+(if(first.archived)1 else 12)))
                     .takeWhile{it.archived==first.archived&&it.close-first.close<=165*60}
                 idx+=group.size
                 val parsed=linkedMapOf<String,Parsed>()
@@ -197,7 +201,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                     }
                     audit[m.close]="ticker=${m.ticker} official_open=${m.open} episode_open=${Instant.ofEpochSecond(m.close-900)} close=${Instant.ofEpochSecond(m.close)} target=${m.target} result=${m.result} valid_minutes=${p?.quotes?.size?:0} ohlc_missing=${p?.ohlcMissing?:0} opening_candle=${p?.opening?:false} expiry_candle=${p?.expiry?:false} status=$reason$singleError"
                 }
-                progress("Kalshi history • $attempted/$found • ${valid.size}/1000 complete • $recovered recovered")
+                progress("Kalshi history • $attempted/$found • ${valid.size}/$slotCount complete • $recovered recovered")
             }
         }catch(e:Exception){errors.add(e.message?:e.javaClass.simpleName)}
         if(cancel())error("BACKTEST_CANCELLED")
@@ -205,13 +209,13 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
         val research=if(collect==null)KalshiPathResearch.report(valid,cancel,progress) else ""
         return buildString{
             appendLine("KALSHI $series 15-MIN — HISTORICAL DATA AUDIT")
-            appendLine("1000 consecutive scheduled markets • 24 hours • ${Instant.ofEpochSecond(expected.first()-900)} through ${Instant.ofEpochSecond(end)} UTC")
-            appendLine("Expected=1000 found=$found attempted=$attempted complete=${valid.size} | single-market retries=$fallback recovered=$recovered | missing target=$missingTargets | valid close rows missing OHLC=$missingOhlc")
-            if(valid.size!=1000||errors.isNotEmpty())appendLine("PARTIAL COVERAGE: no invented prices; incomplete markets excluded. Reopen BACKTEST to retry missing data.")
+            appendLine("$slotCount consecutive scheduled markets • 24 hours • ${Instant.ofEpochSecond(expected.first()-900)} through ${Instant.ofEpochSecond(end)} UTC")
+            appendLine("Expected=$slotCount found=$found attempted=$attempted complete=${valid.size} | single-market retries=$fallback recovered=$recovered | missing target=$missingTargets | valid close rows missing OHLC=$missingOhlc")
+            if(valid.size!=slotCount||errors.isNotEmpty())appendLine("PARTIAL COVERAGE: no invented prices; incomplete markets excluded. Reopen BACKTEST to retry missing data.")
             appendLine("Target uses official floor_strike when present; official settlement result used even when target unavailable. Open/close timestamps, quotes and OHLC audited separately.")
             appendLine(research)
-            appendLine("\nMARKET DATA AUDIT (every scheduled slot; missing data is not a losing trade)")
-            for(t in expected)appendLine("${indexes.getValue(t)+1} ${Instant.ofEpochSecond(t).atZone(zone)} ${audit[t]?:"NOT_ATTEMPTED"}")
+            appendLine("\nMARKET DATA AUDIT (all slots for 1000-market run; missing or failed slots only for extended run; missing data is not a losing trade)")
+            for(t in expected)if(slotCount==1000 || audit[t]?.endsWith("status=OK")!=true)appendLine("${indexes.getValue(t)+1} ${Instant.ofEpochSecond(t).atZone(zone)} ${audit[t]?:"NOT_ATTEMPTED"}")
             if(errors.isNotEmpty()){appendLine("\nREQUEST ERRORS");errors.forEach{appendLine(it)}}
         }
     }
