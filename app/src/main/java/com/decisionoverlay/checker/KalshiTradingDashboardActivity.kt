@@ -419,10 +419,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         lossBar.progress=if(total>0)(t.loss*100/total).toInt() else 0
         logs.text=ledger.recentEvents()
     }
-    override fun onStop(){
-        if(unlocked)locked()
-        super.onStop()
-    }
+    // The dashboard remains unlocked for this Activity instance only.
+    // A new Activity starts locked; backgrounding does not re-prompt.
     override fun onDestroy(){
         handler.removeCallbacks(refreshTimer)
         super.onDestroy()
