@@ -100,6 +100,9 @@ internal class KalshiStopLossBacktest(private val cache:File){
                 expected.add(day.atTime(h,q*15).atZone(zone).toEpochSecond()+900)
         }
         val stats=KalshiStopLossMath.thresholds.map{KalshiStopLossMath.Stats(it)}
+        val older=KalshiStopLossMath.thresholds.map{KalshiStopLossMath.Stats(it)}
+        val newer=KalshiStopLossMath.thresholds.map{KalshiStopLossMath.Stats(it)}
+        val split=first.plusDays(70).atStartOfDay(zone).toEpochSecond()
         val errors=mutableListOf<String>()
         var found=0;var scanned=0;var attempted=0;var wins=0
         try{
@@ -151,6 +154,7 @@ internal class KalshiStopLossBacktest(private val cache:File){
                     val trade=KalshiStopLossMath.trade(m.close,samples,m.result=="yes")?:continue
                     if(trade.won)wins++
                     for(s in stats)s.add(trade)
+                    for(s in if(m.close<split)older else newer)s.add(trade)
                 }
                 progress("Stop-loss backtest • $attempted/$found markets • $scanned complete • ${stats.first().trades} signals")
             }
@@ -159,12 +163,16 @@ internal class KalshiStopLossBacktest(private val cache:File){
             appendLine("KALSHI BTC 15-MIN STOP-LOSS COMPARISON")
             appendLine("$first through $last | 100 completed ET days | 10 AM–1 PM and 5 PM–7 PM")
             appendLine("Exact 50c observed -> 60–69c within 120 seconds | entry minutes 12, 10, 9, 8, 7, 5 | first qualifying side per market.")
-            appendLine("Official market settlement and 1-minute YES bid/ask closes; NO ask=1−YES bid, NO bid=1−YES ask. Entry at observed ask; exit at first subsequent positive bid at/below entry × (1−stop%). No expiry quote used. Zero bid is not fillable. Missing quote markets excluded equally.")
+            appendLine("Official market settlement and 1-minute YES bid/ask closes; NO ask=1−YES bid, NO bid=1−YES ask. Entry at observed ask; exit at first subsequent positive bid at/below entry × (1−stop%). No opening or expiry quote used; 14 complete pre-expiry minute closes required. Zero bid is not fillable. Missing quote markets excluded equally.")
             appendLine("Fixed 100 contracts per trade; gross excludes fees; stressed net assumes 2c/contract per entry and per stop exit (not actual fees). No position compounding, order size/depth, live fill or intra-minute replay.")
             appendLine("Markets expected=${expected.size} found=$found attempted=$attempted complete=$scanned | entries=${stats.first().trades} | settlement wins=$wins")
             if(scanned!=expected.size||errors.isNotEmpty())appendLine("PARTIAL COVERAGE: do not treat missing data as losses or complete results.")
             appendLine("Compare all thresholds on the same chronological trades. Drawdown is peak-to-trough cumulative stressed P&L.")
             stats.forEach{appendLine(it.line())}
+            appendLine("\nOLDER 70 DAYS: threshold comparison")
+            older.forEach{appendLine(it.line())}
+            appendLine("\nNEWER 30 DAYS: chronological holdout comparison")
+            newer.forEach{appendLine(it.line())}
             if(errors.isNotEmpty()){appendLine("DATA ERRORS:");errors.take(100).forEach{appendLine(it)};appendLine("Total errors=${errors.size}")}
         }
     }
