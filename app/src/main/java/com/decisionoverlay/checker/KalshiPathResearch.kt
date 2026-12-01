@@ -98,7 +98,7 @@ internal object KalshiPathResearch {
     private fun mean(n:Long,d:Int)=if(d==0)"NA" else num(n/100.0/d)
     private fun Result.line()="end=${money(end)} net=${money(end-10000)} gross=${money(gross)} fees=${money(fees)} trades=$trades profitable=$profitable profitable_pct=${pct(profitable,trades)} avg_net_per_trade=${mean(end-10000,trades)} avg_fee_per_trade=${mean(fees,trades)} stops=$stops stopped_winners=$stoppedWinners unresolved=$unresolved drawdown_pct=${num(maxDD)} skipped=$skipped"
     private data class Row(val stop:Int,val train:Result,val test:Result,val full:Result,val unitNet:Double){
-        fun line()="stop=${if(stop==0)"NONE" else "$stop%"} | avg_net_cents_per_contract_before_rounding=${num(unitNet)} | TRAIN ${train.line()} | HOLDOUT ${test.line()} | ALL ${full.line()}"
+        fun line()="stop=${if(stop==0)"NONE" else "$stop%"} | avg_net_cents_per_contract_before_rounding=${if(unitNet.isFinite())num(unitNet) else "NA"} | TRAIN ${train.line()} | HOLDOUT ${test.line()} | ALL ${full.line()}"
     }
     private fun rows(entries:List<Trade>):List<Row> = stops.map{s->
         val a=entries.map{Sample(it,exit(it,s))}
@@ -119,7 +119,7 @@ internal object KalshiPathResearch {
         val ordered=markets.sortedBy{it.index}
         return buildString{
             appendLine("30c -> 40c vs 50c -> 40c | $100 initial | fixed 10% CURRENT balance incl entry fee")
-            appendLine("All 24 hours, one first qualifying entry per pattern per market. Anchor in an earlier completed minute; entry at 40c later in the SAME market. No inferred order within a candle. Main test no maximum elapsed time; separate <=2 minute test. Ambiguous YES/NO first entry omitted.")
+            appendLine("All 24 hours, one first qualifying entry per pattern per market. Anchor in an earlier completed minute; entry at 40c later in the SAME market. Each path is tested independently, so the same market can qualify for both separate simulations. These are ordered level touches, not necessarily monotonic moves. No inferred order within a candle. Main test no maximum elapsed time; separate <=2 minute test. Ambiguous YES/NO first entry omitted.")
             appendLine("OHLC range proxy and exact OHLC observation model reported separately. Both may miss real ticks. Stop=1..99% or NONE; first later positive bid close at/below threshold. No same-candle stop fills invented; unresolved touches counted. Actual fills, depth and settlement delay not modeled.")
             appendLine("Standard taker fee formula 0.07*C*P*(1-P), multiplier 1, conservatively rounded up to cents per execution. No settlement fee modeled. Whole contracts, max 1000 per trade; separate $100 for train 700, holdout 300, and all 1000 slots.")
             appendLine("Signals/day uses scheduled elapsed time (96 markets/day), not executed trades. Unweighted per-contract expectancy uses all signals and theoretical fee before rounding. Actual compounded averages use executed trades after rounding. Missing slots excluded; coverage=${ordered.size}/1000.")
