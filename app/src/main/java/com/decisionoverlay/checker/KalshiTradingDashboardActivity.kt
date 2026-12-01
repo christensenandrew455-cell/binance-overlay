@@ -230,7 +230,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Kalshi-stop-loss-100-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Kalshi-40c-1000-markets-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -278,7 +278,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("100 days • Original hours and minutes • 5–95% stops vs no stop",16f))
+        panel.addView(label("1,000 markets • 40¢ limit • $100 simulated bankroll • All entry windows",16f))
         val report=label(existing?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -287,7 +287,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("STOP-LOSS BACKTEST")
+        val dialog=AlertDialog.Builder(this).setTitle("40¢ ENTRY RESEARCH")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
