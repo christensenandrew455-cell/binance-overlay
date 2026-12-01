@@ -83,18 +83,25 @@ internal class KalshiStopLossBacktest(private val cache:File){
             if(t !in (m.close-840)..(m.close-60)||(m.close-t)%60!=0L){invalidTime++;continue}
             val bid=quote(c,"yes_bid","close");val ask=quote(c,"yes_ask","close")
             if(bid==null||ask==null||bid>ask){invalidBidAsk++;continue}
-            val keys=listOf("open","high","low")
-            if(keys.any{quote(c,"yes_bid",it)==null||quote(c,"yes_ask",it)==null})ohlcMissing++
-            val bidLow=quote(c,"yes_bid","low")?.takeIf{it<=bid}
-            val askHigh=quote(c,"yes_ask","high")?.takeIf{it>=ask}
+            val bidOpen=quote(c,"yes_bid","open")
+            val bidHigh=quote(c,"yes_bid","high")
+            val bidLow=quote(c,"yes_bid","low")
+            val askOpen=quote(c,"yes_ask","open")
+            val askHigh=quote(c,"yes_ask","high")
+            val askLow=quote(c,"yes_ask","low")
+            if(bidOpen==null||bidHigh==null||bidLow==null||askOpen==null||askHigh==null||askLow==null||
+                bidLow>minOf(bid,bidOpen)||bidHigh<maxOf(bid,bidOpen)||
+                askLow>minOf(ask,askOpen)||askHigh<maxOf(ask,askOpen)){
+                ohlcMissing++;continue
+            }
             val left=((m.close-t)/60).toInt()
-            val q=Kalshi40Research.Quote(left,bid,ask,bidLow,askHigh)
+            val q=Kalshi40Research.Quote(left,bid,ask,bidLow,askHigh,bidOpen,bidHigh,askOpen,askLow)
             if(map[left]?.let{it!=q}==true)conflicts++
             map[left]=q
         }
         val missing=(1..14).filter{it !in map}
         val reason=if(missing.isEmpty()&&conflicts==0)"OK" else
-            "MISSING_MINUTES=${missing.joinToString(",")} INVALID_TIMESTAMP=$invalidTime INVALID_BID_ASK=$invalidBidAsk CONFLICTS=$conflicts"
+            "MISSING_MINUTES=${missing.joinToString(",")} INVALID_TIMESTAMP=$invalidTime INVALID_BID_ASK=$invalidBidAsk INVALID_OHLC=$ohlcMissing CONFLICTS=$conflicts"
         return Parsed(map.values.toList(),reason,ohlcMissing,opening,expiry)
     }
     private fun cached(m:Market):Parsed?=runCatching{
@@ -194,7 +201,7 @@ internal class KalshiStopLossBacktest(private val cache:File){
         }catch(e:Exception){errors.add(e.message?:e.javaClass.simpleName)}
         val research=if(cancel())"Simulation cancelled." else Kalshi40Research.report(valid,cancel,progress)
         return buildString{
-            appendLine("KALSHI BTC 15-MIN — 40c ENTRY RESEARCH")
+            appendLine("KALSHI BTC 15-MIN — 40c FIRST-TOUCH FIXED 10% RESEARCH")
             appendLine("1000 consecutive scheduled markets • 24 hours • ${Instant.ofEpochSecond(expected.first()-900)} through ${Instant.ofEpochSecond(end)} UTC")
             appendLine("Expected=1000 found=$found attempted=$attempted complete=${valid.size} | single-market retries=$fallback recovered=$recovered | missing target=$missingTargets | valid close rows missing OHLC=$missingOhlc")
             if(valid.size!=1000||errors.isNotEmpty())appendLine("PARTIAL COVERAGE: no invented prices; incomplete markets excluded. Reopen BACKTEST to retry missing data.")
