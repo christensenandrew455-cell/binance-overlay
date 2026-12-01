@@ -199,9 +199,9 @@ internal class KalshiStopLossBacktest(private val cache:File){
                 progress("Kalshi history • $attempted/$found • ${valid.size}/1000 complete • $recovered recovered")
             }
         }catch(e:Exception){errors.add(e.message?:e.javaClass.simpleName)}
-        val research=if(cancel())"Simulation cancelled." else Kalshi40Research.report(valid,cancel,progress)
+        val research=if(cancel())"Simulation cancelled." else KalshiPathResearch.report(valid,cancel,progress)
         return buildString{
-            appendLine("KALSHI BTC 15-MIN — 40c FIRST-TOUCH FIXED 10% RESEARCH")
+            appendLine("KALSHI BTC 15-MIN — 30c/50c TO 40c PATH RESEARCH")
             appendLine("1000 consecutive scheduled markets • 24 hours • ${Instant.ofEpochSecond(expected.first()-900)} through ${Instant.ofEpochSecond(end)} UTC")
             appendLine("Expected=1000 found=$found attempted=$attempted complete=${valid.size} | single-market retries=$fallback recovered=$recovered | missing target=$missingTargets | valid close rows missing OHLC=$missingOhlc")
             if(valid.size!=1000||errors.isNotEmpty())appendLine("PARTIAL COVERAGE: no invented prices; incomplete markets excluded. Reopen BACKTEST to retry missing data.")
