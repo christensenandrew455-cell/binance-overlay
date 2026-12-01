@@ -12,7 +12,7 @@ internal object KalshiHourlyResearch {
     const val TRAIN=70*96
     const val MIN_SIGNALS=10
     private val zone=ZoneId.of("America/New_York")
-    private val variants=KalshiMultiCoinResearch.variants
+    private val variants=KalshiMultiCoinResearch.variants.filter{!it.exact}
     private fun fmt(v:Double)=String.format(Locale.US,"%.2f",v)
     private fun pct(w:Int,n:Int)=if(n==0)"NA" else fmt(w*100.0/n)
     fun hour(end:Long,index:Int,left:Int):Int=
@@ -27,7 +27,7 @@ internal object KalshiHourlyResearch {
     }
     private fun qualifies(t:List<KalshiPathResearch.Trade>)=
         t.size>=MIN_SIGNALS&&t.count{it.won}*100>=60*t.size
-    private fun label(k:Key)="${k.coin} | ${variants[k.variant].label} | ${k.hour.toString().padStart(2,'0')}:00 ET | ${k.minute} min left"
+    private fun label(k:Key)="${k.coin} | ${variants[k.variant].label.replace("RANGE","PROXY CLOSE CROSSING")} | ${k.hour.toString().padStart(2,'0')}:00 ET | ${k.minute} min left"
     private fun result(t:List<KalshiPathResearch.Trade>,stop:Int)=
         KalshiPathResearch.simulate(t.sortedBy{it.index}.map{KalshiPathResearch.Sample(it,KalshiPathResearch.exit(it,stop))})
     private fun compact(r:KalshiPathResearch.Result)=listOf(fmt(r.end/100.0),fmt((r.end-10000)/100.0),r.trades,r.profitable,fmt(r.fees/100.0),r.stops,r.unresolved,fmt(r.maxDD)).joinToString(",")
@@ -45,7 +45,7 @@ internal object KalshiHourlyResearch {
         return "ALL ${line(selected,100)} | TRAIN ${line(a,70)} | HOLDOUT ${line(b,30)} | conflicting_ties=$conflicts"
     }
     fun run(cache:File,cancel:()->Boolean,progress:(String)->Unit):String{
-        val snapshot=File(cache,"hourly-100-day-sample-end-v1.txt")
+        val snapshot=File(cache,"binance-hourly-100-day-sample-end-v1.txt")
         val end=runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0&&it%900==0L}
             ?:((Instant.now().epochSecond/900)*900-900).also{cache.mkdirs();snapshot.writeText(it.toString())}
         val descriptive=mutableListOf<Event>()
@@ -62,10 +62,10 @@ internal object KalshiHourlyResearch {
         }
         for((ci,coin) in KalshiMultiCoinResearch.coins.withIndex()){
             if(cancel())error("BACKTEST_CANCELLED")
-            var markets=emptyList<Kalshi40Research.Market>()
             val status="Coin ${ci+1}/9 $coin"
-            val audit=KalshiStopLossBacktest(cache,"KX${coin}15M").runSeries(end,cancel,{progress("$status • $it")},SLOTS){markets=it}
-            audits.appendLine(audit)
+            val loaded=BinanceHourlyHistory.load(cache,coin,end,SLOTS,cancel){progress("$status • $it")}
+            val markets=loaded.markets
+            audits.appendLine(loaded.audit)
             coverage+=markets.size
             val covered=IntArray(24);val coveredTrain=IntArray(24)
             for(m in markets){
@@ -82,7 +82,7 @@ internal object KalshiHourlyResearch {
                 val grouped=t.groupBy{hour(end,it.index,it.left) to it.left}
                 val byHour=t.groupBy{hour(end,it.index,it.left)}
                 val byMinute=t.groupBy{it.left}
-                details.appendLine("\n=== $coin | ${v.label} ===")
+                details.appendLine("\n=== $coin | ${v.label.replace("RANGE","PROXY CLOSE CROSSING")} ===")
                 details.appendLine("hour_ET (-1=all hours),minute_left (0=all minutes),signals,wins,win_pct,signals_per_day,train_signals,train_wins,train_win_pct,train_per_day,holdout_signals,holdout_wins,holdout_win_pct,holdout_per_day")
                 details.appendLine("-1,0,${counts(t)}")
                 for(m in 14 downTo 1)details.appendLine("-1,$m,${counts(byMinute[m].orEmpty())}")
@@ -91,7 +91,7 @@ internal object KalshiHourlyResearch {
                     for(m in 14 downTo 1){
                         val s=grouped[h to m].orEmpty()
                         details.appendLine("$h,$m,${counts(s)}")
-                        if(!v.exact||v.pattern==KalshiPathResearch.Pattern.ANY)continue
+                        if(v.pattern==KalshiPathResearch.Pattern.ANY)continue
                         val train=s.filter{it.index<TRAIN}
                         val fullOK=qualifies(s);val trainOK=qualifies(train)
                         if(!fullOK&&!trainOK)continue
@@ -120,16 +120,16 @@ internal object KalshiHourlyResearch {
         }
         if(cancel())error("BACKTEST_CANCELLED")
         return buildString{
-            appendLine("NINE-COIN 100-DAY EASTERN HOURLY PATH RESEARCH")
+            appendLine("BINANCE.US NINE-COIN 100-DAY EASTERN HOURLY PROXY RESEARCH")
             appendLine("UTC sample: ${Instant.ofEpochSecond(end-SLOTS*900L)} through ${Instant.ofEpochSecond(end)}; 9600 scheduled slots per coin, oldest 70 days / newest 30 days. Hours are entry-candle end timestamps in America/New_York including DST. Daily frequency uses elapsed days, not number of populated hours.")
-            appendLine("Coverage=$coverage/86400; missing or unlisted slots excluded, not losses.")
-            if(coverage<86400)appendLine("PARTIAL COVERAGE: check per-coin hourly coverage and request audits; some coins may not have 100 days of history.")
-            appendLine("Same BTC engine: exact and range OHLC, unfiltered 40c, 30c→40c and 50c→40c anytime/<=2 minute candles, every minute 14..1, first qualifying entry for each path independently. Exact path shortlist only. No same-candle sequence inferred.")
-            appendLine("Selection: at least $MIN_SIGNALS signals and >=60% settlement wins. Full-sample selection is retrospective; training selection is frozen before holdout. Both are research, not independently confirmed edges. Overlapping variants deduplicated per coin/market at earliest qualifying minute; simultaneous coins can be correlated.")
+            appendLine("Coverage=$coverage/86400; missing, tied or unlisted slots excluded, not losses.")
+            if(coverage<86400)appendLine("PARTIAL COVERAGE: check per-coin hourly coverage and request audits; some coins may not have 100 days of USD candle history. Tied proxy outcomes omitted.")
+            appendLine("Binance.US spot candles ONLY; previous-minute high/low midpoint target and existing ACM60 chart proxy, YES score 10..90, NO=100-YES. Adjacent completed close crossings of proxy 30→40 and 50→40 anytime/<=2 minute candles, unfiltered 40 baseline, every minute 14..1. First qualifying entry per path. Anchor and entry must be in separate completed observations; crossed levels are not actual contract quotes or executable prices. Proxy win = final spot close strictly on selected side of target. No actual Kalshi odds or settlement.")
+            appendLine("Selection: at least $MIN_SIGNALS signals and >=60% proxy direction wins. Full-sample selection is retrospective; training selection is frozen before holdout. Both are research, not independently confirmed edges. Overlapping variants deduplicated per coin/market at earliest qualifying minute; simultaneous coins can be correlated.")
             appendLine("RETROSPECTIVE HOURLY SHORTLIST (not validation): ${pooled(descriptive)}")
             appendLine("TRAINING-SELECTED HOURLY SHORTLIST (holdout not used to choose): ${pooled(training)}")
-            appendLine("Stop-loss tests: each shortlisted bucket independently starts $100, 10% current balance including modeled taker fees. Test all 100 stop settings on training; report no stop, 33%, and training-best stop on all three samples. Other buckets report settlement rates only. STOP result fields: ending USD,net USD,trades,profitable,fees USD,stops,unresolved,max drawdown %. No pooled bankroll; OHLC fills and depth unverified.")
-            appendLine("\n=== QUALIFYING EXACT HOURLY BUCKETS ===")
+            appendLine("Hypothetical proxy payout/stop tests (NOT measured Kalshi returns): each shortlisted bucket independently starts $100, 10% current balance including modeled taker fees. Test all 100 stop settings on training; report no stop, 33%, and training-best stop on all three samples. Other buckets report settlement rates only. STOP result fields: ending USD,net USD,trades,profitable,fees USD,stops,unresolved,max drawdown %. No pooled bankroll; OHLC fills and depth unverified.")
+            appendLine("\n=== QUALIFYING PROXY HOURLY BUCKETS ===")
             appendLine("Counts columns: signals,wins,win_pct,signals/day,train_signals,train_wins,train_win_pct,train/day,holdout_signals,holdout_wins,holdout_win_pct,holdout/day")
             append(shortlist)
             append(details)
