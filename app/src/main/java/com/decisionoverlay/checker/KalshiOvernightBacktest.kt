@@ -13,7 +13,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /** Read-only BTCUSD candle scan through the Vercel Binance bridge. */
-internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
+internal class KalshiOvernightBacktest(private val checkpointDir:File?=null,private val symbol:String="BTCUSD") {
     private val zone=ZoneId.of("America/New_York")
     private val slots=0 until 96
     private val minute=60_000L
@@ -42,7 +42,7 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
     private fun slotName(slot:Int):String=String.format(Locale.US,"%02d:%02d",slot/4,(slot%4)*15)
     private fun parse(body:String,from:Long,to:Long):Map<Long,BtcAcmMath.Candle>{
         val j=JSONObject(body)
-        require(j.getString("source")=="Binance.US"&&j.getString("symbol")=="BTCUSD"&&j.getString("interval")=="1m")
+        require(j.getString("source")=="Binance.US"&&j.getString("symbol")==symbol&&j.getString("interval")=="1m")
         val rows=j.getJSONArray("candles")
         val map=linkedMapOf<Long,BtcAcmMath.Candle>()
         for(i in 0 until rows.length()){
@@ -58,13 +58,13 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null) {
         }
         return map
     }
-    private fun load(from:Long,to:Long,cancel:()->Boolean,progress:(String)->Unit):Map<Long,BtcAcmMath.Candle>{
-        val saved=checkpointDir?.let{AtomicFile(File(it,"btc-usd-$from-$to.json"))}
+    internal fun load(from:Long,to:Long,cancel:()->Boolean,progress:(String)->Unit):Map<Long,BtcAcmMath.Candle>{
+        val saved=checkpointDir?.let{AtomicFile(File(it,"${if(symbol=="BTCUSD")"btc-usd" else symbol.lowercase(Locale.US)}-$from-$to.json"))}
         if(saved!=null){
             val cached=runCatching{parse(String(saved.readFully(),Charsets.UTF_8),from,to)}.getOrNull()
             if(cached!=null&&cached.size.toLong()==(to-from)/minute)return cached
         }
-        val request=Request.Builder().url("https://binance-overlay.vercel.app/api/binance-candles?start=$from&end=$to").build()
+        val request=Request.Builder().url("https://binance-overlay.vercel.app/api/binance-candles?start=$from&end=$to&symbol=$symbol").build()
         repeat(4){attempt->
             if(cancel())error("BACKTEST_CANCELLED")
             var delay=2L shl attempt
