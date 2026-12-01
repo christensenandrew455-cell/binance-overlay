@@ -230,7 +230,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Binance-nine-coin-hourly-100-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Binance-nine-coin-hourly-1000-markets-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -279,7 +279,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("Binance.US • 9 coins • 100 days • All hours ET",16f))
+        panel.addView(label("Binance.US • 9 coins • 1,000 markets each • All hours ET",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}

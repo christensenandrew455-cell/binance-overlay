@@ -47,7 +47,7 @@ internal object BinanceHourlyHistory {
             val count=min(MARKETS_PER_BATCH,slots-i)
             val from=first+i*15*M;val to=from+count*15*M
             batches++
-            progress("Binance $coin • batch $batches/${(slots+MARKETS_PER_BATCH-1)/MARKETS_PER_BATCH} • $i/$slots markets • requesting ${count*15+60} candles")
+            progress("$i/$slots markets checked • ${result.size} analyzed")
             val candles=try{loader.load(from-60*M,to,cancel,progress)}catch(e:Exception){
                 if(cancel())throw e
                 val reason=e.message.orEmpty()
@@ -59,6 +59,7 @@ internal object BinanceHourlyHistory {
                 if(cancel())error("BACKTEST_CANCELLED")
                 market(candles,from+j*15*M,i+j)?.let{result.add(it)}
             }
+            progress("${i+count}/$slots markets checked • ${result.size} analyzed")
         }
         return Loaded(result,buildString{
             appendLine("$coin Binance.US ${coin}USD: complete=${result.size}/$slots | batch_requests=$batches | missing_or_tied=${slots-result.size}")
