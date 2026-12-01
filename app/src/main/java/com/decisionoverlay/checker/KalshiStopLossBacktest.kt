@@ -12,30 +12,50 @@ import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
 
 /** Public Kalshi GET endpoints only. No credentials, order calls or live changes. */
 internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M"){
     private val zone=ZoneId.of("America/New_York")
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
+    private val requestLock=Any()
     private var nextRequest=0L
+    private var requestSpacing=500L
+    private fun reserveRequest(cancel:()->Boolean){
+        while(true){
+            if(cancel()||Thread.currentThread().isInterrupted)error("BACKTEST_CANCELLED")
+            val wait=synchronized(requestLock){
+                val now=SystemClock.elapsedRealtime()
+                if(now>=nextRequest){nextRequest=now+requestSpacing;0L} else nextRequest-now
+            }
+            if(wait==0L)return
+            SystemClock.sleep(minOf(wait,200L))
+        }
+    }
+    private fun cooldown(ms:Long,limited:Boolean=false)=synchronized(requestLock){
+        if(limited)requestSpacing=(requestSpacing*2).coerceAtMost(4000L)
+        nextRequest=maxOf(nextRequest,SystemClock.elapsedRealtime()+ms)
+    }
+    companion object {
+        // 25 consecutive quarter-hour markets = 9,375 requested 1m periods.
+        // API also permits max 100 tickers, but 10,000 total requested periods.
+        internal fun batchFits(count:Int,firstClose:Long,lastClose:Long):Boolean =
+            count in 1..100 && lastClose>=firstClose && ((lastClose-firstClose)/60+16)*count<=10000
+    }
     private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean,val open:String,val target:String)
     private fun get(path:String,cancel:()->Boolean,progress:(String)->Unit):JSONObject{
         repeat(4){attempt->
-            while(SystemClock.elapsedRealtime()<nextRequest){
-                if(cancel())error("BACKTEST_CANCELLED")
-                SystemClock.sleep(200)
-            }
-            if(cancel())error("BACKTEST_CANCELLED")
-            nextRequest=SystemClock.elapsedRealtime()+1100
+            reserveRequest(cancel)
             try{
                 http.newCall(Request.Builder().url("https://external-api.kalshi.com/trade-api/v2"+path).build()).execute().use{r->
                     if(r.isSuccessful)return JSONObject(r.body?.string().orEmpty())
-                    if(r.code!=429&&r.code !in 500..599&&r.code!=408||attempt==3)error("Kalshi HTTP "+r.code)
+                    if(r.code!=429&&r.code !in 500..599&&r.code!=408)error("Kalshi HTTP "+r.code)
                     val retry=if(r.code==429)(r.header("Retry-After")?.toLongOrNull()?:60L).coerceIn(2,3600) else (2L shl attempt)
-                    nextRequest=SystemClock.elapsedRealtime()+retry*1000
+                    cooldown(retry*1000,r.code==429)
+                    if(attempt==3)error("Kalshi HTTP "+r.code)
                     progress("Kalshi retry ${attempt+2}/4 in ${retry}s")
                 }
-            }catch(e:IOException){if(attempt==3)throw e;nextRequest=SystemClock.elapsedRealtime()+(2L shl attempt)*1000}
+            }catch(e:IOException){if(attempt==3)throw e;cooldown((2L shl attempt)*1000)}
         }
         error("Kalshi request failed")
     }
@@ -137,6 +157,8 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
         val audit=linkedMapOf<Long,String>()
         val errors=mutableListOf<String>()
         var found=0;var attempted=0;var fallback=0;var recovered=0;var missingTargets=0;var missingOhlc=0
+        var cachedCount=0;var batchRequests=0;var archivedRequests=0;var recentSingles=0
+        val workers=Executors.newFixedThreadPool(4)
         try{
             val cutoff=runCatching{Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond}.getOrElse{
                 if(cancel())throw it
@@ -162,55 +184,85 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             while(idx<chosen.size){
                 if(cancel())error("BACKTEST_CANCELLED")
                 val first=chosen[idx]
-                val group=chosen.subList(idx,minOf(chosen.size,idx+(if(first.archived)1 else 12)))
-                    .takeWhile{it.archived==first.archived&&it.close-first.close<=165*60}
+                val group=mutableListOf<Market>()
+                for(j in idx until minOf(chosen.size,idx+25)){
+                    val m=chosen[j]
+                    if(m.archived!=first.archived||(!first.archived&&!batchFits(group.size+1,first.close,m.close)))break
+                    group.add(m)
+                }
                 idx+=group.size
                 val parsed=linkedMapOf<String,Parsed>()
-                for(m in group)cached(m)?.let{parsed[m.ticker]=it}
+                for(m in group)cached(m)?.let{parsed[m.ticker]=it;cachedCount++}
                 val missing=group.filter{it.ticker !in parsed}
-                if(missing.isNotEmpty()&&!first.archived){
+                // Split rejected multi-market requests before falling back to individual markets.
+                fun batch(ms:List<Market>){
+                    if(ms.size<2)return
+                    if(cancel())error("BACKTEST_CANCELLED")
+                    batchRequests++
+                    progress("Kalshi batch • ${ms.size} markets • $attempted/$found")
                     try{
-                        val tickers=missing.joinToString(","){it.ticker}
-                        val from=missing.first().close-900;val to=missing.last().close
+                        val tickers=ms.joinToString(","){it.ticker}
+                        val from=ms.first().close-900;val to=ms.last().close
                         val a=get("/markets/candlesticks?market_tickers=$tickers&start_ts=$from&end_ts=$to&period_interval=1",cancel,progress).getJSONArray("markets")
                         val rows=(0 until a.length()).map{a.getJSONObject(it)}.associateBy{it.optString("market_ticker",it.optString("ticker"))}
-                        for(m in missing){
+                        for(m in ms){
                             val row=rows[m.ticker]?:continue
                             val p=parse(row,m);parsed[m.ticker]=p
                             if(p.reason=="OK")save(m,row)
                         }
-                    }catch(e:Exception){if(cancel())throw e;errors.add("Batch ${first.ticker}: "+e.message)}
+                    }catch(e:Exception){
+                        if(cancel())throw e
+                        errors.add("Batch ${ms.first().ticker} (${ms.size}): "+e.message)
+                        if(ms.size>2 && e.message in setOf("Kalshi HTTP 400","Kalshi HTTP 404","Kalshi HTTP 413","Kalshi HTTP 414")){
+                            val mid=ms.size/2
+                            batch(ms.take(mid));batch(ms.drop(mid))
+                        }
+                    }
                 }
+                if(!first.archived)batch(missing)
+                val retry=group.filter{parsed[it.ticker]?.reason!="OK"}
+                fallback+=retry.size
+                if(first.archived)archivedRequests+=retry.size else recentSingles+=retry.size
+                if(retry.isNotEmpty())progress("Kalshi ${if(first.archived)"archive" else "single fallback"} • ${retry.size} markets • up to 4 concurrent, paced • $attempted/$found")
+                val futures=retry.associate{m->m.ticker to workers.submit(java.util.concurrent.Callable{
+                    try{
+                        val row=single(m,cancel,progress);val p=parse(row,m)
+                        if(p.reason=="OK")save(m,row)
+                        Pair(p,"")
+                    }catch(e:Exception){
+                        if(cancel()||Thread.currentThread().isInterrupted)throw e
+                        Pair(null," SINGLE_HTTP="+e.message)
+                    }
+                })}
                 for(m in group){
                     if(cancel())error("BACKTEST_CANCELLED")
                     attempted++
                     var p=parsed[m.ticker]
                     var singleError=""
-                    if(p?.reason!="OK"){
-                        fallback++
-                        try{
-                            val row=single(m,cancel,progress);p=parse(row,m)
-                            if(p.reason=="OK"){recovered++;save(m,row)}
-                        }catch(e:Exception){if(cancel())throw e;singleError=" SINGLE_HTTP="+e.message}
+                    futures[m.ticker]?.let{future->
+                        val response=future.get()
+                        p=response.first?:p;singleError=response.second
+                        if(response.first?.reason=="OK")recovered++
                     }
                     val reason=p?.reason?:"NO_MARKET_CANDLE_RESPONSE"
                     if(m.target=="MISSING")missingTargets++
                     missingOhlc+=p?.ohlcMissing?:0
-                    if(reason=="OK"&&p!=null){
-                        valid.add(Kalshi40Research.Market(indexes.getValue(m.close),m.result=="yes",p.quotes))
+                    val accepted=p
+                    if(reason=="OK"&&accepted!=null){
+                        valid.add(Kalshi40Research.Market(indexes.getValue(m.close),m.result=="yes",accepted.quotes))
                     }
                     audit[m.close]="ticker=${m.ticker} official_open=${m.open} episode_open=${Instant.ofEpochSecond(m.close-900)} close=${Instant.ofEpochSecond(m.close)} target=${m.target} result=${m.result} valid_minutes=${p?.quotes?.size?:0} ohlc_missing=${p?.ohlcMissing?:0} opening_candle=${p?.opening?:false} expiry_candle=${p?.expiry?:false} status=$reason$singleError"
                 }
-                progress("Kalshi history • $attempted/$found • ${valid.size}/$slotCount complete • $recovered recovered")
+                progress("Kalshi history • $attempted/$found • ${valid.size}/$slotCount complete • cached=$cachedCount batches=$batchRequests archive=$archivedRequests fallback=$recentSingles")
             }
-        }catch(e:Exception){errors.add(e.message?:e.javaClass.simpleName)}
+        }catch(e:Exception){errors.add(e.message?:e.javaClass.simpleName)}finally{workers.shutdownNow()}
         if(cancel())error("BACKTEST_CANCELLED")
         collect?.invoke(valid.toList())
         val research=if(collect==null)KalshiPathResearch.report(valid,cancel,progress) else ""
         return buildString{
             appendLine("KALSHI $series 15-MIN — HISTORICAL DATA AUDIT")
             appendLine("$slotCount consecutive scheduled markets • 24 hours • ${Instant.ofEpochSecond(expected.first()-900)} through ${Instant.ofEpochSecond(end)} UTC")
-            appendLine("Expected=$slotCount found=$found attempted=$attempted complete=${valid.size} | single-market retries=$fallback recovered=$recovered | missing target=$missingTargets | valid close rows missing OHLC=$missingOhlc")
+            appendLine("Expected=$slotCount found=$found attempted=$attempted complete=${valid.size} | cached=$cachedCount batch_requests=$batchRequests archive_market_requests=$archivedRequests recent_single_fallback=$recentSingles | single-market requests=$fallback recovered=$recovered | missing target=$missingTargets | valid close rows missing OHLC=$missingOhlc")
             if(valid.size!=slotCount||errors.isNotEmpty())appendLine("PARTIAL COVERAGE: no invented prices; incomplete markets excluded. Reopen BACKTEST to retry missing data.")
             appendLine("Target uses official floor_strike when present; official settlement result used even when target unavailable. Open/close timestamps, quotes and OHLC audited separately.")
             appendLine(research)
