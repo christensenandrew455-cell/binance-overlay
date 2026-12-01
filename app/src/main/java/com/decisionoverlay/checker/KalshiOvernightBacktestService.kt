@@ -21,7 +21,7 @@ class KalshiOvernightBacktestService:Service(){
         private const val CHANNEL="kalshi_overnight_backtest"
         private const val NOTIFICATION=4191
         private const val PREFS="overnight_backtest"
-        private const val REPORT="kalshi-nine-coin-hourly-100-days-v7.txt"
+        private const val REPORT="binance-nine-coin-hourly-100-days-v8.txt"
         private val busy=AtomicBoolean(false)
         fun running()=busy.get()
         fun progress(context:Context):String =
@@ -43,7 +43,7 @@ class KalshiOvernightBacktestService:Service(){
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Kalshi hourly research")
+            .setContentTitle("Binance hourly research")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open).setOnlyAlertOnce(true)
@@ -70,7 +70,7 @@ class KalshiOvernightBacktestService:Service(){
             var finalStatus="Backtest interrupted; open the app to run again."
             try{
                 val report=if(ledger.status().active) "PARTIAL COVERAGE: Backtest stopped: live trader is active."
-                    else KalshiHourlyResearch.run(File(filesDir,"kalshi-40c-quotes-v1"),{cancelled.get()||ledger.status().active}){text->
+                    else KalshiHourlyResearch.run(File(filesDir,"binance-hourly-candles-v1"),{cancelled.get()||ledger.status().active}){text->
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
                     }
