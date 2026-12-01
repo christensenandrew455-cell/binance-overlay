@@ -5,30 +5,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class KalshiRangeScheduleTest {
-    @Test fun exactQuarterAndInclusiveRemainingBuckets(){
-        val close=Instant.parse("2026-11-30T04:30:00Z") // 11:15 PM ET, 10–1
-        assertTrue(KalshiRangeSchedule.selectedMarket(close.minusSeconds(900)))
-        assertFalse(KalshiRangeSchedule.allowed(close.minusSeconds(900),close))
-        assertFalse(KalshiRangeSchedule.allowed(close.minusSeconds(660),close))
-        assertTrue(KalshiRangeSchedule.allowed(close.minusSeconds(659),close))
-        assertTrue(KalshiRangeSchedule.allowed(close.minusSeconds(60),close))
-        assertFalse(KalshiRangeSchedule.allowed(close.minusSeconds(59),close))
-        assertFalse(KalshiRangeSchedule.allowed(close,close))
-    }
-    @Test fun excludedSlotCannotTrade(){
-        val close=Instant.parse("2026-11-30T06:15:00Z") // 1:00 AM ET omitted
-        assertFalse(KalshiRangeSchedule.selectedMarket(close.minusSeconds(900)))
-        assertFalse(KalshiRangeSchedule.allowed(close.minusSeconds(300),close))
-    }
-    @Test fun all74SlotsAndDaylightSaving(){
-        val winter=Instant.parse("2026-11-30T05:00:00Z")
-        val summer=Instant.parse("2026-08-22T04:00:00Z")
-        for(day in listOf(winter,summer)){
-            assertEquals(74,(0 until 96).count{KalshiRangeSchedule.selectedMarket(day.plusSeconds(it*900L))})
+    @Test fun originalHoursAndMinuteBuckets(){
+        for(day in listOf("2026-11-30T05:00:00Z","2026-08-22T04:00:00Z")){
+            val start=Instant.parse(day)
+            var count=0
+            for(i in 0 until 96){
+                val open=start.plusSeconds(i*900L)
+                val close=open.plusSeconds(900)
+                val selected=i in 40..51 || i in 68..75
+                assertEquals(selected,KalshiRangeSchedule.selectedMarket(open))
+                if(selected)count++
+                for(left in 0..15){
+                    assertEquals(selected && left in setOf(12,10,9,8,7,5),
+                        KalshiRangeSchedule.allowed(close.minusSeconds(left*60L),close))
+                }
+            }
+            assertEquals(20,count)
         }
-        val repeated1=Instant.parse("2026-11-01T05:30:00Z")
-        val repeated2=Instant.parse("2026-11-01T06:30:00Z")
-        assertTrue(KalshiRangeSchedule.allowed(repeated1.plusSeconds(60),repeated1.plusSeconds(900)))
-        assertTrue(KalshiRangeSchedule.allowed(repeated2.plusSeconds(60),repeated2.plusSeconds(900)))
+    }
+    @Test fun exactMinuteBoundaries(){
+        val close=Instant.parse("2026-11-30T15:15:00Z")
+        for((seconds,expected) in listOf(900L to false,780L to false,779L to true,
+            720L to true,719L to false,660L to false,659L to true,300L to true,299L to false,0L to false)){
+            assertEquals(expected,KalshiRangeSchedule.allowed(close.minusSeconds(seconds),close))
+        }
     }
 }
