@@ -62,7 +62,7 @@ internal class KalshiStopLossBacktest(private val cache:File){
         }while(cursor.isNotBlank())
         return result.values.toList()
     }
-    private fun quote(c:JSONObject,field:String,key:String):Double?{
+    internal fun quote(c:JSONObject,field:String,key:String):Double?{
         val obj=c.optJSONObject(field)?:return null
         // Explicit units: dollars in modern schema, integer cents in legacy schema.
         val p=obj.optString(key+"_dollars").toBigDecimalOrNull()?.movePointRight(2)
@@ -116,7 +116,9 @@ internal class KalshiStopLossBacktest(private val cache:File){
     fun run(cancel:()->Boolean,progress:(String)->Unit):String{
         // Leave one full interval for official settlement. Freeze exactly 1000 scheduled slots,
         // 24 hours/day, with no cherry-picking replacements for failed data.
-        val end=(Instant.now().epochSecond/900)*900-900
+        val snapshot=File(cache,"sample-end.txt")
+        val end=runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0&&it%900==0L}
+            ?:((Instant.now().epochSecond/900)*900-900).also{cache.mkdirs();snapshot.writeText(it.toString())}
         val expected=(0 until 1000).map{end-(999-it)*900L}
         val indexes=expected.withIndex().associate{it.value to it.index}
         val valid=mutableListOf<Kalshi40Research.Market>()
