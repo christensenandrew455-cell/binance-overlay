@@ -21,7 +21,7 @@ class KalshiOvernightBacktestService:Service(){
         private const val CHANNEL="kalshi_overnight_backtest"
         private const val NOTIFICATION=4191
         private const val PREFS="overnight_backtest"
-        private const val REPORT="kalshi-nine-coin-all-minutes-v5.txt"
+        private const val REPORT="kalshi-nine-coin-full-path-v6.txt"
         private val busy=AtomicBoolean(false)
         fun running()=busy.get()
         fun progress(context:Context):String =
