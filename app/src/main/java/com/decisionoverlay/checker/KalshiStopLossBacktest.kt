@@ -162,8 +162,8 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             while(idx<chosen.size){
                 if(cancel())error("BACKTEST_CANCELLED")
                 val first=chosen[idx]
-                val group=chosen.subList(idx,minOf(chosen.size,idx+(if(first.archived)1 else 12)))
-                    .takeWhile{it.archived==first.archived&&it.close-first.close<=165*60}
+                val group=chosen.subList(idx,minOf(chosen.size,idx+(if(first.archived)1 else 25)))
+                    .takeWhile{it.archived==first.archived&&it.close-first.close<=360*60}
                 idx+=group.size
                 val parsed=linkedMapOf<String,Parsed>()
                 for(m in group)cached(m)?.let{parsed[m.ticker]=it}
