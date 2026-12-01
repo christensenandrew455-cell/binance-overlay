@@ -64,7 +64,7 @@ internal object KalshiHourlyResearch {
             if(cancel())error("BACKTEST_CANCELLED")
             var markets=emptyList<Kalshi40Research.Market>()
             val status="Coin ${ci+1}/9 $coin"
-            val audit=KalshiStopLossBacktest(cache,"KX${coin}15M").runSeries(end,cancel,{progress("$status • $it")},{markets=it},SLOTS)
+            val audit=KalshiStopLossBacktest(cache,"KX${coin}15M").runSeries(end,cancel,{progress("$status • $it")},SLOTS){markets=it}
             audits.appendLine(audit)
             coverage+=markets.size
             val covered=IntArray(24);val coveredTrain=IntArray(24)
