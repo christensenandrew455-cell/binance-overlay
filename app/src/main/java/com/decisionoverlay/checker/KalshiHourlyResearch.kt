@@ -7,9 +7,10 @@ import java.util.Locale
 
 /** Research only. Chronological 70/30 split; hourly labels use actual Eastern entry timestamps. */
 internal object KalshiHourlyResearch {
-    const val SLOTS=1000
-    const val TRAIN=700
-    const val MIN_SIGNALS=3
+    const val DAYS=100
+    const val SLOTS=DAYS*96
+    const val TRAIN=70*96
+    const val MIN_SIGNALS=10
     private val zone=ZoneId.of("America/New_York")
     private val variants=KalshiMultiCoinResearch.variants.filter{!it.exact}
     private fun fmt(v:Double)=String.format(Locale.US,"%.2f",v)
@@ -22,7 +23,7 @@ internal object KalshiHourlyResearch {
     private fun counts(t:List<KalshiPathResearch.Trade>):String{
         val a=t.filter{it.index<TRAIN};val b=t.filter{it.index>=TRAIN}
         val w=t.count{it.won};val aw=a.count{it.won};val bw=b.count{it.won}
-        return "${t.size},$w,${pct(w,t.size)},${fmt(t.size*96.0/SLOTS)},${a.size},$aw,${pct(aw,a.size)},${fmt(a.size*96.0/TRAIN)},${b.size},$bw,${pct(bw,b.size)},${fmt(b.size*96.0/(SLOTS-TRAIN))}"
+        return "${t.size},$w,${pct(w,t.size)},${fmt(t.size/100.0)},${a.size},$aw,${pct(aw,a.size)},${fmt(a.size/70.0)},${b.size},$bw,${pct(bw,b.size)},${fmt(b.size/30.0)}"
     }
     private fun qualifies(t:List<KalshiPathResearch.Trade>)=
         t.size>=MIN_SIGNALS&&t.count{it.won}*100>=60*t.size
@@ -37,14 +38,14 @@ internal object KalshiHourlyResearch {
             if(tied.map{it.won}.distinct().size>1){conflicts++;null}else tied.first()
         }
         val a=selected.filter{it.index<TRAIN};val b=selected.filter{it.index>=TRAIN}
-        fun line(x:List<Event>,slots:Int):String{
+        fun line(x:List<Event>,days:Int):String{
             val wins=x.count{it.won}
-            return "signals=${x.size} wins=$wins losses=${x.size-wins} win_pct=${pct(wins,x.size)} signals_per_day=${fmt(x.size*96.0/slots)} distinct_intervals_per_day=${fmt(x.map{it.index}.distinct().size*96.0/slots)}"
+            return "signals=${x.size} wins=$wins losses=${x.size-wins} win_pct=${pct(wins,x.size)} signals_per_day=${fmt(x.size.toDouble()/days)} distinct_intervals_per_day=${fmt(x.map{it.index}.distinct().size.toDouble()/days)}"
         }
-        return "ALL ${line(selected,SLOTS)} | TRAIN ${line(a,TRAIN)} | HOLDOUT ${line(b,SLOTS-TRAIN)} | conflicting_ties=$conflicts"
+        return "ALL ${line(selected,100)} | TRAIN ${line(a,70)} | HOLDOUT ${line(b,30)} | conflicting_ties=$conflicts"
     }
     fun run(cache:File,cancel:()->Boolean,progress:(String)->Unit):String{
-        val snapshot=File(cache,"binance-hourly-1000-market-sample-end-v1.txt")
+        val snapshot=File(cache,"binance-hourly-100-day-sample-end-v1.txt")
         val end=runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0&&it%900==0L}
             ?:((Instant.now().epochSecond/900)*900-900).also{cache.mkdirs();snapshot.writeText(it.toString())}
         val descriptive=mutableListOf<Event>()
@@ -119,12 +120,12 @@ internal object KalshiHourlyResearch {
         }
         if(cancel())error("BACKTEST_CANCELLED")
         return buildString{
-            appendLine("BINANCE.US NINE-COIN 1000-MARKET EASTERN HOURLY PROXY RESEARCH")
-            appendLine("UTC sample: ${Instant.ofEpochSecond(end-SLOTS*900L)} through ${Instant.ofEpochSecond(end)}; 1000 scheduled slots per coin, oldest 700 markets / newest 300 markets. Hours are entry-candle end timestamps in America/New_York including DST. Daily frequency uses elapsed days, not number of populated hours.")
-            appendLine("Coverage=$coverage/9000; missing, tied or unlisted slots excluded, not losses.")
-            if(coverage<9000)appendLine("PARTIAL COVERAGE: check per-coin hourly coverage and request audits; some coins may have incomplete USD candle history. Tied proxy outcomes omitted.")
+            appendLine("BINANCE.US NINE-COIN 100-DAY EASTERN HOURLY PROXY RESEARCH")
+            appendLine("UTC sample: ${Instant.ofEpochSecond(end-SLOTS*900L)} through ${Instant.ofEpochSecond(end)}; 9600 scheduled slots per coin, oldest 70 days / newest 30 days. Hours are entry-candle end timestamps in America/New_York including DST. Daily frequency uses elapsed days, not number of populated hours.")
+            appendLine("Coverage=$coverage/86400; missing, tied or unlisted slots excluded, not losses.")
+            if(coverage<86400)appendLine("PARTIAL COVERAGE: check per-coin hourly coverage and request audits; some coins may not have 100 days of USD candle history. Tied proxy outcomes omitted.")
             appendLine("Binance.US spot candles ONLY; previous-minute high/low midpoint target and existing ACM60 chart proxy, YES score 10..90, NO=100-YES. Adjacent completed close crossings of proxy 30→40 and 50→40 anytime/<=2 minute candles, unfiltered 40 baseline, every minute 14..1. First qualifying entry per path. Anchor and entry must be in separate completed observations; crossed levels are not actual contract quotes or executable prices. Proxy win = final spot close strictly on selected side of target. No actual Kalshi odds or settlement.")
-            appendLine("Selection: at least $MIN_SIGNALS signals and >=60% proxy direction wins; small hourly samples are exploratory. Full-sample selection is retrospective; training selection is frozen before holdout. Both are research, not independently confirmed edges. Overlapping variants deduplicated per coin/market at earliest qualifying minute; simultaneous coins can be correlated.")
+            appendLine("Selection: at least $MIN_SIGNALS signals and >=60% proxy direction wins. Full-sample selection is retrospective; training selection is frozen before holdout. Both are research, not independently confirmed edges. Overlapping variants deduplicated per coin/market at earliest qualifying minute; simultaneous coins can be correlated.")
             appendLine("RETROSPECTIVE HOURLY SHORTLIST (not validation): ${pooled(descriptive)}")
             appendLine("TRAINING-SELECTED HOURLY SHORTLIST (holdout not used to choose): ${pooled(training)}")
             appendLine("Hypothetical proxy payout/stop tests (NOT measured Kalshi returns): each shortlisted bucket independently starts $100, 10% current balance including modeled taker fees. Test all 100 stop settings on training; report no stop, 33%, and training-best stop on all three samples. Other buckets report settlement rates only. STOP result fields: ending USD,net USD,trades,profitable,fees USD,stops,unresolved,max drawdown %. No pooled bankroll; OHLC fills and depth unverified.")
