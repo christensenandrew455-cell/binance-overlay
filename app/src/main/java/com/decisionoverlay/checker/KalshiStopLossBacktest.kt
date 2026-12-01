@@ -123,8 +123,8 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             "/series/$series/markets/${m.ticker}/candlesticks"
         return get("$path?start_ts=${m.close-900}&end_ts=${m.close}&period_interval=1",cancel,progress)
     }
-    fun run(cancel:()->Boolean,progress:(String)->Unit):String = runSeries(null,cancel,progress,null)
-    fun runSeries(fixedEnd:Long?,cancel:()->Boolean,progress:(String)->Unit,collect:((List<Kalshi40Research.Market>)->Unit)?,slotCount:Int=1000):String{
+    fun run(cancel:()->Boolean,progress:(String)->Unit):String = runSeries(null,cancel,progress,collect=null)
+    fun runSeries(fixedEnd:Long?,cancel:()->Boolean,progress:(String)->Unit,slotCount:Int=1000,collect:((List<Kalshi40Research.Market>)->Unit)?):String{
         require(slotCount>0 && (collect!=null || slotCount==1000))
         // Leave one full interval for official settlement. Freeze exactly 1000 scheduled slots,
         // 24 hours/day, with no cherry-picking replacements for failed data.
