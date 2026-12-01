@@ -21,7 +21,7 @@ class KalshiOvernightBacktestService:Service(){
         private const val CHANNEL="kalshi_overnight_backtest"
         private const val NOTIFICATION=4191
         private const val PREFS="overnight_backtest"
-        private const val REPORT="binance-100-days-market-ranges-v7.txt"
+        private const val REPORT="kalshi-stop-loss-100-days-v1.txt"
         private val busy=AtomicBoolean(false)
         fun running()=busy.get()
         fun progress(context:Context):String =
@@ -43,7 +43,7 @@ class KalshiOvernightBacktestService:Service(){
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Binance 100-day backtest")
+            .setContentTitle("Kalshi stop-loss backtest")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open).setOnlyAlertOnce(true)
@@ -54,7 +54,7 @@ class KalshiOvernightBacktestService:Service(){
         if(!busy.compareAndSet(false,true))return START_NOT_STICKY
         cancelled.set(false)
         if(Build.VERSION.SDK_INT>=26)
-            manager.createNotificationChannel(NotificationChannel(CHANNEL,"Binance historical backtest",NotificationManager.IMPORTANCE_LOW))
+            manager.createNotificationChannel(NotificationChannel(CHANNEL,"Kalshi historical backtest",NotificationManager.IMPORTANCE_LOW))
         val initial=note("Preparing historical data…",true)
         if(Build.VERSION.SDK_INT>=34)startForeground(NOTIFICATION,initial,ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(NOTIFICATION,initial)
@@ -69,8 +69,8 @@ class KalshiOvernightBacktestService:Service(){
         Thread({
             var finalStatus="Backtest interrupted; open the app to run again."
             try{
-                val report=if(ledger.status().active) "Backtest stopped: live trader is active."
-                    else KalshiOvernightBacktest(File(filesDir,"binance-btcusd-night-candles-v1")).run({cancelled.get()||ledger.status().active}){text->
+                val report=if(ledger.status().active) "PARTIAL COVERAGE: Backtest stopped: live trader is active."
+                    else KalshiStopLossBacktest(File(filesDir,"kalshi-stop-loss-quotes-v1")).run({cancelled.get()||ledger.status().active}){text->
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
                     }
@@ -78,7 +78,7 @@ class KalshiOvernightBacktestService:Service(){
                     val tmp=File(filesDir,REPORT+".tmp")
                     tmp.writeText(report,Charsets.UTF_8)
                     if(!tmp.renameTo(File(filesDir,REPORT)))error("Could not save report")
-                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial report saved; some historical data is missing." else "Quarter-minute report saved. Open the app and tap BACKTEST, then DOWNLOAD."
+                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial report saved; some historical data is missing." else "Stop-loss report saved. Open the app and tap BACKTEST, then DOWNLOAD."
                 }
             }catch(e:Exception){
                 finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)
