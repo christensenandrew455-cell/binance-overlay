@@ -21,7 +21,7 @@ class KalshiOvernightBacktestService:Service(){
         private const val CHANNEL="kalshi_overnight_backtest"
         private const val NOTIFICATION=4191
         private const val PREFS="overnight_backtest"
-        private const val REPORT="binance-nine-coin-hourly-100-days-v8.txt"
+        private const val REPORT="kalshi-six-coin-timing-stop-100-days-v1.txt"
         private val busy=AtomicBoolean(false)
         fun running()=busy.get()
         fun progress(context:Context):String =
@@ -43,7 +43,7 @@ class KalshiOvernightBacktestService:Service(){
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Binance hourly research")
+            .setContentTitle("Kalshi six-coin research")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open).setOnlyAlertOnce(true)
@@ -70,7 +70,7 @@ class KalshiOvernightBacktestService:Service(){
             var finalStatus="Backtest interrupted; open the app to run again."
             try{
                 val report=if(ledger.status().active) "PARTIAL COVERAGE: Backtest stopped: live trader is active."
-                    else KalshiHourlyResearch.run(File(filesDir,"binance-hourly-candles-v1"),{cancelled.get()||ledger.status().active}){text->
+                    else KalshiSixCoinResearch.run(File(filesDir,"kalshi-six-coin-history-v1"),{cancelled.get()||ledger.status().active}){text->
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
                     }
@@ -78,7 +78,7 @@ class KalshiOvernightBacktestService:Service(){
                     val tmp=File(filesDir,REPORT+".tmp")
                     tmp.writeText(report,Charsets.UTF_8)
                     if(!tmp.renameTo(File(filesDir,REPORT)))error("Could not save report")
-                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial report saved; some historical data is missing." else "100-day hourly research report saved. Open the app and tap BACKTEST, then DOWNLOAD."
+                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial report saved; some historical data is missing." else "100-day Kalshi timing and stop report saved. Open the app and tap BACKTEST, then DOWNLOAD."
                 }
             }catch(e:Exception){
                 finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)
