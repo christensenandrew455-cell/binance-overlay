@@ -230,7 +230,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Kalshi-40c-1000-markets-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Kalshi-40c-first-touch-fixed10-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -257,6 +257,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
+    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes the entire minute/stop matrix and both models.]"
     private fun showOvernightBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val existing=service.result(this)
@@ -278,8 +279,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("1,000 markets • 40¢ limit • $100 simulated bankroll • All entry windows",16f))
-        val report=label(existing?:"Preparing historical data…",12f)
+        panel.addView(label("1,000 markets • First 40¢ touch • $100 start • Fixed 10% • Every stop and minute",16f))
+        val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
         panel.addView(scroll,LinearLayout.LayoutParams(-1,dp(300)))
@@ -295,7 +296,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 if(!service.running()){
                     val saved=service.result(this@KalshiTradingDashboardActivity)
                     if(saved!=null){
-                        resultText=saved;report.text=saved;download.isEnabled=true
+                        resultText=saved;report.text=backtestPreview(saved);download.isEnabled=true
                         scroll.scrollTo(0,0)
                         return
                     }
