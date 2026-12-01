@@ -46,8 +46,8 @@ internal object Kalshi40Research {
         var gross=0L;var fees=0L
         for(o in outcomes){
             // Entry assumption: fixed 40c, plus 2c/contract fee stress.
-            // Whole contracts, no borrowing, no unsettled proceeds recycled within market.
-            val count=(balance*size/100)/42
+            // Whole contracts, max 1000 per trade, no borrowing, no unsettled proceeds recycled within market.
+            val count=minOf(1000L,(balance*size/100)/42)
             if(count<1){skipped++;continue}
             val g=count*(o.proceeds-40)
             // Exit fee is capped by exit proceeds, so cash cannot go below zero.
@@ -95,7 +95,7 @@ internal object Kalshi40Research {
         return buildString{
             appendLine("RESEARCH ONLY: $100 starting balance in each independent scenario. Not a live recommendation.")
             appendLine("40c limit proxy: first observed minute-close ask at or below 40c, charged 40c even if quote is cheaper. YES/NO both eligible; one entry per market. No 50->60 rule or time-of-day restriction.")
-            appendLine("Test 105 continuous remaining-minute ranges (14..1, no opening/expiry fill), 20 stops (none, 5..95%), 22 bankroll sizes (1%, 2%, 5..100% by 5). Wager includes illustrative 2c/contract entry cost; 2c/contract exit fee capped by proceeds. No depth/fill or intraminute ordering available.")
+            appendLine("Test 105 continuous remaining-minute ranges (14..1, no opening/expiry fill), 20 stops (none, 5..95%), 22 bankroll sizes (1%, 2%, 5..100% by 5). Max 1000 whole contracts per trade (research cap); wager includes illustrative 2c/contract entry cost; 2c/contract exit fee capped by proceeds. No depth/fill or intraminute ordering available.")
             appendLine("Stop price = 40c × (1−stop%). Exit first later positive closing bid at/below stop, rounded DOWN to cents; otherwise official settlement. OHLC lows that touch a stop without closing below it are flagged but not invented as fills.")
             appendLine("Training=oldest 700 scheduled markets, holdout=newest 300; both start at $100. ALL compounds chronological available markets. Select only on training ending balance, tie-break lower training drawdown, minimum 30 executed training trades. Holdout may be negative; no guarantee.")
             appendLine("Eligible complete markets: ${ordered.size}; training ${ordered.count{it.index<700}} /700; holdout ${ordered.count{it.index>=700}} /300")
