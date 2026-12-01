@@ -18,7 +18,7 @@ class KalshiHourlyResearchTest {
         assertEquals(1,KalshiHourlyResearch.hour(ts("2026-11-01T06:15:00Z"),last,13))
     }
     @Test fun fixedChronologicalSplit(){
-        assertEquals(1000,KalshiHourlyResearch.SLOTS)
-        assertEquals(700,KalshiHourlyResearch.TRAIN)
+        assertEquals(9600,KalshiHourlyResearch.SLOTS)
+        assertEquals(6720,KalshiHourlyResearch.TRAIN)
     }
 }
