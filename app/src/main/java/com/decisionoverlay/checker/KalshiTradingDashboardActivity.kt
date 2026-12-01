@@ -288,7 +288,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("BINANCE NINE-COIN HOURLY PROXY")
+        val dialog=AlertDialog.Builder(this).setTitle("KALSHI SIX-COIN TIMING & STOPS")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
