@@ -14,7 +14,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /** Public Kalshi GET endpoints only. No credentials, order calls or live changes. */
-internal class KalshiStopLossBacktest(private val cache:File){
+internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M"){
     private val zone=ZoneId.of("America/New_York")
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
     private var nextRequest=0L
@@ -51,7 +51,7 @@ internal class KalshiStopLossBacktest(private val cache:File){
                 val m=a.getJSONObject(i);val ticker=m.optString("ticker")
                 val close=runCatching{Instant.parse(m.getString("close_time")).epochSecond}.getOrNull()?:continue
                 val side=m.optString("result").lowercase(Locale.US)
-                if(close in expected&&ticker.matches(Regex("KXBTC15M-[A-Z0-9-]+"))&&side in setOf("yes","no")){
+                if(close in expected&&ticker.matches(Regex(Regex.escape(series)+"-[A-Z0-9-]+"))&&side in setOf("yes","no")){
                     val target=m.optString("floor_strike","").takeIf{it.toBigDecimalOrNull()!=null} ?: "MISSING"
                     result[ticker]=Market(ticker,close,side,archived,m.optString("open_time","MISSING"),target)
                 }
@@ -117,14 +117,15 @@ internal class KalshiStopLossBacktest(private val cache:File){
     }
     private fun single(m:Market,cancel:()->Boolean,progress:(String)->Unit):JSONObject{
         val path=if(m.archived)"/historical/markets/${m.ticker}/candlesticks" else
-            "/series/KXBTC15M/markets/${m.ticker}/candlesticks"
+            "/series/$series/markets/${m.ticker}/candlesticks"
         return get("$path?start_ts=${m.close-900}&end_ts=${m.close}&period_interval=1",cancel,progress)
     }
-    fun run(cancel:()->Boolean,progress:(String)->Unit):String{
+    fun run(cancel:()->Boolean,progress:(String)->Unit):String = runSeries(null,cancel,progress,null)
+    fun runSeries(fixedEnd:Long?,cancel:()->Boolean,progress:(String)->Unit,collect:((List<Kalshi40Research.Market>)->Unit)?):String{
         // Leave one full interval for official settlement. Freeze exactly 1000 scheduled slots,
         // 24 hours/day, with no cherry-picking replacements for failed data.
         val snapshot=File(cache,"sample-end.txt")
-        val end=runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0&&it%900==0L}
+        val end=fixedEnd?:runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0&&it%900==0L}
             ?:((Instant.now().epochSecond/900)*900-900).also{cache.mkdirs();snapshot.writeText(it.toString())}
         val expected=(0 until 1000).map{end-(999-it)*900L}
         val indexes=expected.withIndex().associate{it.value to it.index}
@@ -139,10 +140,10 @@ internal class KalshiStopLossBacktest(private val cache:File){
             }
             val markets=mutableListOf<Market>()
             try{
-                markets+=list("/markets?series_ticker=KXBTC15M&limit=1000&min_close_ts=${expected.first()-1}&max_close_ts=${expected.last()+1}",false,indexes.keys,cancel,progress)
+                markets+=list("/markets?series_ticker=$series&limit=1000&min_close_ts=${expected.first()-1}&max_close_ts=${expected.last()+1}",false,indexes.keys,cancel,progress)
             }catch(e:Exception){if(cancel())throw e;errors.add("Recent index: "+e.message)}
             if(expected.first()<cutoff){
-                try{markets+=list("/historical/markets?series_ticker=KXBTC15M&limit=1000",true,indexes.keys,cancel,progress)}
+                try{markets+=list("/historical/markets?series_ticker=$series&limit=1000",true,indexes.keys,cancel,progress)}
                 catch(e:Exception){if(cancel())throw e;errors.add("Archive index: "+e.message)}
             }
             val grouped=markets.distinctBy{it.ticker}.groupBy{it.close}
@@ -199,9 +200,11 @@ internal class KalshiStopLossBacktest(private val cache:File){
                 progress("Kalshi history • $attempted/$found • ${valid.size}/1000 complete • $recovered recovered")
             }
         }catch(e:Exception){errors.add(e.message?:e.javaClass.simpleName)}
-        val research=if(cancel())"Simulation cancelled." else KalshiPathResearch.report(valid,cancel,progress)
+        if(cancel())error("BACKTEST_CANCELLED")
+        collect?.invoke(valid.toList())
+        val research=if(collect==null)KalshiPathResearch.report(valid,cancel,progress) else ""
         return buildString{
-            appendLine("KALSHI BTC 15-MIN — 30c/50c TO 40c PATH RESEARCH")
+            appendLine("KALSHI $series 15-MIN — HISTORICAL DATA AUDIT")
             appendLine("1000 consecutive scheduled markets • 24 hours • ${Instant.ofEpochSecond(expected.first()-900)} through ${Instant.ofEpochSecond(end)} UTC")
             appendLine("Expected=1000 found=$found attempted=$attempted complete=${valid.size} | single-market retries=$fallback recovered=$recovered | missing target=$missingTargets | valid close rows missing OHLC=$missingOhlc")
             if(valid.size!=1000||errors.isNotEmpty())appendLine("PARTIAL COVERAGE: no invented prices; incomplete markets excluded. Reopen BACKTEST to retry missing data.")
