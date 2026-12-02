@@ -101,6 +101,14 @@ internal object KalshiPairedResearch {
                 if(cancel())error("BACKTEST_CANCELLED")
                 val t=grouped[h to m].orEmpty()
                 appendLine("$h,$m | "+counts(t))
+                val train=t.filter{it.index<TRAIN}
+                if(train.size>=10 && train.count{it.officialWon}*100>=60*train.size){
+                    val pricedBucket=t.filter{it.entry!=null && it.entry<=40}
+                    if(pricedBucket.count{it.index<TRAIN}>=10){
+                        appendLine("TIMING BUCKET STOP TABLE hour=$h minute_left=$m | descriptive; no approved stop")
+                        pairedStops(pricedBucket,this,cancel)
+                    }
+                }
             }
             val priced=matched.filter{it.entry!=null}
             for(cap in listOf(false,true)){
