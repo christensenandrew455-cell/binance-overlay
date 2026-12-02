@@ -21,11 +21,11 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
     private val zone=ZoneId.of("America/New_York")
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
     // One shared public-API pacing gate across all workers and all coin scans.
-    // Ramp from 4 to at most 16 requests/sec on successful responses.
+    // Ramp from 4 to at most 50 requests/sec on successful responses.
     // Public limits are not published; honor backoff rather than bypass it.
     private companion object {
-        const val WORKERS=16
-        const val MIN_SPACING=63L
+        const val WORKERS=50
+        const val MIN_SPACING=20L
         const val MAX_SPACING=4000L
         val gate=Any()
         var nextRequest=0L
