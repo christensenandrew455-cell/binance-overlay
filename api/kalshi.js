@@ -3,7 +3,7 @@
 // Real-money orders and fill history require a password-authorized Start session.
 const crypto = require("node:crypto");
 const {validEntryWindow}=require("../lib/kalshi-range-schedule");
-const {startSession,authenticate} = require("./device-auth");
+const {startSession,startHistorySession,authenticate} = require("./device-auth");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
 // Hard maximum below 70 cents, enforced at matching with an IOC limit order.
@@ -190,11 +190,6 @@ async function kalshi(method,path,body,history=false) {
     }
     throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:history?response.status:502});
   }
-  // The documented upgrade response is HTTP 201 with no JSON body.
-  if(method==="POST"&&path==="/account/api_usage_level/upgrade"){
-    if(response.status!==201)throw Object.assign(new Error("KALSHI_UPGRADE_UNEXPECTED_STATUS"),{status:502});
-    return {granted:true};
-  }
   return response.json();
 }
 function validateTicker(s) {
@@ -245,11 +240,11 @@ function historyPath(raw){
   if(extra.length)return null;
   const p=new URLSearchParams(query);
   if([...p.keys()].some(k=>p.getAll(k).length!==1))return null;
-  const series=/^KX(?:BTC|ETH|XRP|SOL|HYPE|DOGE|BNB|ZEC|NEAR)15M$/;
-  const ticker=/^KX(?:BTC|ETH|XRP|SOL|HYPE|DOGE|BNB|ZEC|NEAR)15M-[A-Z0-9-]{1,80}$/;
+  const series=/^KX[A-Z0-9]{1,16}15M$/;
+  const ticker=/^KX[A-Z0-9]{1,16}15M-[A-Z0-9-]{1,80}$/;
   const only=(keys)=>[...p.keys()].every(k=>keys.includes(k));
   const integer=(k)=>/^\d{1,12}$/.test(p.get(k)||"");
-  if(path==="/historical/cutoff"||path==="/account/limits")return query===""?path:null;
+  if(path==="/historical/cutoff")return query===""?path:null;
   if(path==="/markets"||path==="/historical/markets"){
     if(!only(["series_ticker","limit","min_close_ts","max_close_ts","cursor"])||
       !series.test(p.get("series_ticker")||"")||!integer("limit")||+p.get("limit")<1||+p.get("limit")>1000)return null;
@@ -292,27 +287,7 @@ module.exports=async function handler(req,res){
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json(startSession(body));
-    if(action==="history_session") return res.status(200).json(startSession(body,"kalshi-history-v1"));
-    if(action==="upgrade_api_tier"){
-      // Require fresh password authorization. Never expose or accept arbitrary write paths.
-      startSession(body,"kalshi-history-v1");
-      let granted=false, outcome="NOT_CONFIRMED";
-      try{
-        await kalshi("POST","/account/api_usage_level/upgrade",undefined,true);
-        granted=true;outcome="GRANTED";
-      }catch(e){
-        if(e.status===403)outcome="NOT_ELIGIBLE_OR_FORBIDDEN";
-        else throw e;
-      }
-      // Report the effective tier, including any existing higher grants.
-      // The upgrade is not retried automatically if this verification fails.
-      try{
-        const limits=await kalshi("GET","/account/limits",undefined,true);
-        return res.status(200).json({granted,outcome,limits});
-      }catch{
-        return res.status(200).json({granted,outcome,limits:null});
-      }
-    }
+    if(action==="history_session") return res.status(200).json(startHistorySession());
     if(action==="history_get"){
       authenticate(req,"kalshi-history-v1");
       const path=historyPath(body.path);
