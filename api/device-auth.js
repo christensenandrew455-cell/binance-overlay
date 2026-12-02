@@ -27,6 +27,9 @@ function startSession(body,scope="kalshi-orders-v1") {
     console.warn("KALSHI_START_PASSWORD_MISMATCH");
     fail("PASSWORD_INCORRECT",401);
   }
+  return issueSession(scope);
+}
+function issueSession(scope) {
   const expiresAt=Date.now()+LIFETIME_MS;
   const data=Buffer.from(JSON.stringify({
     scope,issuedAt:Date.now(),expiresAt,
@@ -61,4 +64,4 @@ function authenticate(req,scope="kalshi-orders-v1") {
       session.expiresAt<=now)
     fail("TRADING_SESSION_EXPIRED");
 }
-module.exports={startSession,authenticate};
+module.exports={startSession,authenticate,startHistorySession:()=>issueSession("kalshi-history-v1")};

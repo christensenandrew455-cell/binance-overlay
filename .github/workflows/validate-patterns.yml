@@ -1,4 +1,4 @@
-name: Legacy Kalshi research (manual only)
+name: Kalshi trading rule validation (manual only)
 
 on:
   workflow_dispatch:
@@ -12,15 +12,8 @@ jobs:
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: '3.12'
-      - name: Fetch settled Kalshi minute candles and compute 27 patterns
-        run: python -u research/validate_27_patterns.py
-      - name: Upload complete pattern and timeframe reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: kalshi-27-pattern-1000-market-results
-          path: research/out/
-          if-no-files-found: warn
+          node-version: '22'
+      - name: Validate retained Kalshi trading rules
+        run: node --test test/kalshi-range-schedule.test.js

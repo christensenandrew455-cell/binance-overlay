@@ -1,112 +1,193 @@
 package com.decisionoverlay.checker
 
-import java.io.File
-import java.io.Writer
-import java.time.Instant
+import android.os.SystemClock
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.time.Instant
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 
-/** Export observations, not trades. The same UTC window is used for all series. */
-internal object KalshiRawHistoryExport {
-    val series=listOf("KXBTC15M","KXETH15M","KXXRP15M","KXSOL15M","KXHYPE15M","KXDOGE15M","KXBNB15M","KXZEC15M","KXNEAR15M")
-    const val SLOTS=960
-    val fields=listOf("open","high","low","close")
-    val priceFields=fields+listOf("mean","previous")
-    val header=(listOf("series","market_ticker","market_close_epoch","official_open_utc","settlement_epoch","floor_strike","official_result","minute_end_epoch","minutes_left","status","source")+
-        fields.map{"yes_bid_${it}_c"}+fields.map{"yes_ask_${it}_c"}+
-        fields.map{"no_bid_${it}_c"}+fields.map{"no_ask_${it}_c"}+
-        priceFields.map{"trade_price_${it}_c"}+listOf("volume_contracts","open_interest_contracts")).joinToString(",")
-    internal fun csv(values:List<Any?>)=values.joinToString(","){v->
-        val s=v?.toString().orEmpty()
-        if(s.any{it==','||it=='"'||it=='\n'||it=='\r'}) "\""+s.replace("\"","\"\"")+"\"" else s
+internal object KalshiHistoryAuth {
+    private const val URL="https://binance-overlay.vercel.app/api/kalshi"
+    private val client=OkHttpClient.Builder().callTimeout(35,TimeUnit.SECONDS).followRedirects(false).build()
+    @Volatile private var token:String?=null
+    fun clear(){token=null}
+    private fun post(payload:JSONObject,bearer:String?=null):Request {
+        val b=Request.Builder().url(URL).post(payload.toString().toRequestBody("text/plain; charset=utf-8".toMediaType()))
+        if(bearer!=null)b.header("Authorization","Bearer $bearer")
+        return b.build()
     }
-    internal fun row(series:String,ticker:String,close:Long,open:String?,settlement:Long?,target:String?,result:String?,
-        candle:JSONObject?,status:String,source:String,price:(JSONObject,String,String)->Double?):String{
-        val at=candle?.optLong("end_period_ts",Long.MIN_VALUE)?.takeIf{it!=Long.MIN_VALUE}
-        fun prices(field:String,keys:List<String>)=keys.map{key->candle?.let{price(it,field,key)}}
-        val bid=prices("yes_bid",fields);val ask=prices("yes_ask",fields)
-        // Complement the opposing YES quote. Reverse high/low for NO.
-        fun complement(p:List<Double?>)=listOf(p[0],p[2],p[1],p[3]).map{it?.let{v->java.math.BigDecimal.valueOf(100).subtract(java.math.BigDecimal.valueOf(v)).stripTrailingZeros().toPlainString()}}
-        fun count(key:String):String?=candle?.let{c->listOf(key+"_fp",key).firstNotNullOfOrNull{k->c.optString(k).takeIf{it.toBigDecimalOrNull()!=null}}}
-        return csv(listOf(series,ticker,close,open,settlement,target,result,at,at?.let{(close-it)/60},status,source)+
-            bid+ask+complement(ask)+complement(bid)+prices("price",priceFields)+listOf(count("volume"),count("open_interest")))
-    }
-    fun run(cache:File,destination:File,cancel:()->Boolean,progress:(String)->Unit):String{
-        cache.mkdirs()
-        // Keep the same ten-day sample on retry; reuse the old per-ticker candle cache.
-        val snapshot=File(cache,"raw-nine-coin-export-end-v1.txt")
-        val end=runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0L&&it%900L==0L}
-            ?:((Instant.now().epochSecond/900)*900-900).also{snapshot.writeText(it.toString())}
-        val summaries=mutableListOf<String>()
-        var total=0
-        destination.bufferedWriter(Charsets.UTF_8).use{out->
-            val lock=Any()
-            out.appendLine(header)
-            for((i,s) in series.withIndex()){
-                if(cancel())error("BACKTEST_CANCELLED")
-                progress("Raw Kalshi history • ${i+1}/${series.size} • $s")
-                var complete=0
-                val audit=KalshiStopLossBacktest(cache,s,true,true,rawRows={line->
-                    synchronized(lock){out.appendLine(line)}
-                }).runSeries(end,cancel,{msg->progress("${i+1}/${series.size} • $msg")},SLOTS){complete=it.size}
-                synchronized(lock){out.flush()}
-                total+=complete
-                summaries.add("$s: $complete/$SLOTS complete"+if(audit.contains("PARTIAL COVERAGE"))" (partial)" else "")
-            }
+    fun authorize(){
+        clear()
+        val t=client.newCall(post(JSONObject().put("action","history_session"))).execute().use{r->
+            if(!r.isSuccessful)error("HISTORY_AUTH_HTTP_"+r.code)
+            JSONObject(r.body?.string().orEmpty()).getString("sessionToken")
         }
-        if(cancel())error("BACKTEST_CANCELLED")
-        return buildString{
-            appendLine("KALSHI RAW 10-DAY EXPORT — NO STRATEGY TESTS")
-            appendLine("UTC ${Instant.ofEpochSecond(end-SLOTS*900L)} to ${Instant.ofEpochSecond(end)}")
-            appendLine("Complete market coverage=$total/${SLOTS*series.size}")
-            if(total!=SLOTS*series.size||summaries.any{it.contains("(partial)")})appendLine("PARTIAL COVERAGE: available observations retained; missing slots/minutes are not invented.")
-            summaries.forEach{appendLine(it)}
-            appendLine("CSV contains one-minute observations, original timestamps, YES and derived NO bid/ask OHLC in cents, trade OHLC/mean/previous, volume, open interest, official market result, target and settlement timestamp when available. Missing fields are blank. Missing or conflicting observations are labeled; opening/expiry observations retained if returned. No inferred fills.")
-            appendLine("Download the CSV and upload it for offline research. No live orders or strategy calculations were run.")
-        }
+        require(t.length in 60..2048){"INVALID_HISTORY_SESSION"}
+        token=t
     }
+    fun request(path:String):Request {
+        val t=token?:error("HISTORY_AUTH_REQUIRED")
+        return post(JSONObject().put("action","history_get").put("path",path),t)
+    }
+}
 
-    // Independent validation period: the 100 days immediately before the 10-day discovery sample.
-    internal val validationSeries=listOf("KXBTC15M","KXBNB15M","KXETH15M","KXDOGE15M")
-    internal const val VALIDATION_SLOTS=9600
-    internal val validationHeader=(listOf("series","market_close_epoch","settlement_epoch","official_result","status")+
-        (14 downTo 1).flatMap{left->listOf("yes_bid_${left}_c","yes_ask_${left}_c")}).joinToString(",")
-    internal fun validationRow(series:String,close:Long,m:Kalshi40Research.Market?):String{
-        val quotes=m?.quotes?.associateBy{it.left}.orEmpty()
-        return csv(listOf(series,close,m?.settlementEpoch,m?.let{if(it.yesWon)"yes" else "no"},
-            if(m==null)"MISSING_OR_INCOMPLETE" else "COMPLETE")+
-            (14 downTo 1).flatMap{left->listOf(quotes[left]?.bid,quotes[left]?.ask)})
-    }
-    fun runValidation(cache:File,destination:File,cancel:()->Boolean,progress:(String)->Unit):String{
-        // Fixed to the uploaded discovery CSV: 2026-11-22 19:15 UTC to Dec 2 19:15 UTC.
-        val end=Instant.parse("2026-11-22T19:15:00Z").epochSecond
-        val summaries=mutableListOf<String>()
-        var total=0
-        destination.bufferedWriter(Charsets.UTF_8).use{out->
-            out.appendLine(validationHeader)
-            for((i,s) in validationSeries.withIndex()){
-                if(cancel())error("BACKTEST_CANCELLED")
-                progress("100-day validation data • ${i+1}/4 • $s")
-                var complete=emptyList<Kalshi40Research.Market>()
-                val audit=KalshiStopLossBacktest(cache,s,true,true).runSeries(end,cancel,{msg->progress("${i+1}/4 • $msg")},VALIDATION_SLOTS){complete=it}
-                val indexed=complete.associateBy{it.index}
-                for(idx in 0 until VALIDATION_SLOTS){
-                    if(cancel())error("BACKTEST_CANCELLED")
-                    val close=end-(VALIDATION_SLOTS-1-idx)*900L
-                    out.appendLine(validationRow(s,close,indexed[idx]))
+internal class KalshiRawHistoryExport(private val series:String) {
+    private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
+    private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean,val settlementEpoch:Long?)
+    private companion object {
+        const val MIN_SPACING=100L
+        const val MAX_SPACING=4000L
+        val gate=Any()
+        var nextRequest=0L
+        var spacing=250L
+        var successes=0
+        var blockedUntil=0L
+        fun acquire(cancel:()->Boolean){
+            while(true){
+                if(cancel()||Thread.currentThread().isInterrupted)error("BACKTEST_CANCELLED")
+                val wait=synchronized(gate){
+                    val now=SystemClock.elapsedRealtime()
+                    if(now>=nextRequest){nextRequest=now+spacing;0L}
+                    else nextRequest-now
                 }
-                out.flush()
-                total+=complete.size
-                summaries.add("$s: ${complete.size}/$VALIDATION_SLOTS complete"+if(audit.contains("PARTIAL COVERAGE"))" (partial)" else "")
+                if(wait==0L)return
+                Thread.sleep(minOf(wait,50L))
             }
         }
-        return buildString{
-            appendLine("KALSHI FOUR-COIN RAW VALIDATION — 100 DAYS")
-            appendLine("UTC ${Instant.ofEpochSecond(end-VALIDATION_SLOTS*900L)} to ${Instant.ofEpochSecond(end)}")
-            appendLine("Independent period; excludes the ten-day discovery sample.")
-            appendLine("Complete market coverage=$total/${VALIDATION_SLOTS*validationSeries.size}")
-            if(total!=VALIDATION_SLOTS*validationSeries.size||summaries.any{it.contains("(partial)")})appendLine("PARTIAL COVERAGE: incomplete or absent markets explicitly marked.")
-            summaries.forEach{appendLine(it)}
-            appendLine("Compact CSV: one row per market with 14 minute-end YES bid/ask pairs in cents, official outcome and settlement timestamp. NO ask=100-YES bid; NO bid=100-YES ask. No strategy tests or live orders.")
+        fun success(){
+            synchronized(gate){
+                if(SystemClock.elapsedRealtime()<blockedUntil)return
+                successes++
+                if(successes>=32){
+                    spacing=(spacing*4/5).coerceAtLeast(MIN_SPACING)
+                    successes=0
+                }
+            }
         }
+        fun defer(ms:Long,rateLimited:Boolean){
+            synchronized(gate){
+                val now=SystemClock.elapsedRealtime()
+                if(rateLimited){
+                    // In-flight requests can all get 429 together. Reduce once per cooldown.
+                    if(now>=blockedUntil)spacing=(spacing*2).coerceAtMost(MAX_SPACING)
+                    successes=0
+                    blockedUntil=maxOf(blockedUntil,now+ms)
+                }
+                nextRequest=maxOf(nextRequest,now+ms)
+            }
+        }
+    }
+    private fun get(path:String,cancel:()->Boolean,progress:(String)->Unit):JSONObject{
+        repeat(4){attempt->
+            acquire(cancel)
+            try{
+                val request=KalshiHistoryAuth.request(path)
+                http.newCall(request).execute().use{r->
+                    if(r.isSuccessful){
+                        val data=JSONObject(r.body?.string().orEmpty())
+                        success()
+                        return data
+                    }
+                    if(r.code in listOf(401,403))error("HISTORY_AUTH_EXPIRED")
+                    if(r.code!=429&&r.code !in 500..599&&r.code!=408)error("Kalshi HTTP "+r.code)
+                    val retry=if(r.code==429){
+                        val header=r.header("Retry-After")
+                        val delay=header?.toLongOrNull() ?: header?.let{
+                            runCatching{java.time.ZonedDateTime.parse(it,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()-Instant.now().epochSecond}.getOrNull()
+                        }
+                        (delay ?: (2L shl attempt)).coerceAtLeast(2L)
+                    } else (2L shl attempt)
+                    defer(retry.coerceAtMost(Long.MAX_VALUE/2000)*1000,r.code==429)
+                    if(attempt==3)error("Kalshi HTTP "+r.code)
+                    progress("Kalshi retry ${attempt+2}/4 in ${retry}s")
+                }
+            }catch(e:IOException){if(attempt==3)throw e;defer((2L shl attempt)*1000,false)}
+        }
+        error("Kalshi request failed")
+    }
+    private fun list(path:String,archived:Boolean,first:Long,last:Long,cancel:()->Boolean,progress:(String)->Unit):List<Market>{
+        val result=linkedMapOf<String,Market>()
+        val seen=hashSetOf<String>()
+        var cursor=""
+        do{
+            val suffix=if(cursor.isBlank())"" else "&cursor="+java.net.URLEncoder.encode(cursor,"UTF-8")
+            val r=get(path+suffix,cancel,progress)
+            val a=r.getJSONArray("markets")
+            for(i in 0 until a.length()){
+                val m=a.getJSONObject(i);val ticker=m.optString("ticker")
+                val close=runCatching{Instant.parse(m.getString("close_time")).epochSecond}.getOrNull()?:continue
+                val side=m.optString("result").lowercase(Locale.US)
+                if(close in first..last&&ticker.matches(Regex(Regex.escape(series)+"-[A-Z0-9-]+"))&&side in setOf("yes","no")){
+                    result[ticker]=Market(ticker,close,side,archived,runCatching{Instant.parse(m.getString("settlement_ts")).epochSecond}.getOrNull()?.takeIf{it>=close})
+                }
+            }
+            cursor=r.optString("cursor")
+            if(cursor.isNotBlank()&&!seen.add(cursor))error("Repeated market cursor")
+            progress("Reading Kalshi market index • ${result.size} matching markets")
+        }while(cursor.isNotBlank())
+        return result.values.toList()
+    }
+    internal fun quote(c:JSONObject,field:String,key:String,archived:Boolean=false):Double?{
+        val obj=c.optJSONObject(field)?:return null
+        // Explicit units: dollars in modern schema, integer cents in legacy schema.
+        val p=obj.optString(key+"_dollars").toBigDecimalOrNull()?.movePointRight(2)
+            ?:obj.optString(key).toBigDecimalOrNull()?.let{v->
+                // Archived API documents unsuffixed fixed-point dollar strings; legacy numeric fields are cents.
+                if(archived && obj.opt(key) is String && obj.optString(key).contains("."))v.movePointRight(2) else v
+            }
+        return p?.toDouble()?.takeIf{it.isFinite()&&it in 0.0..100.0}
+    }
+
+    internal fun minuteQuotes(candles:org.json.JSONArray,close:Long,archived:Boolean):Map<Int,Pair<Double,Double>> {
+        val quotes=mutableMapOf<Int,Pair<Double,Double>>()
+        val conflicts=mutableSetOf<Int>()
+        for(i in 0 until candles.length()){
+            val candle=candles.getJSONObject(i)
+            val delta=close-candle.optLong("end_period_ts",-1)
+            if(delta !in 60L..840L || delta%60!=0L)continue
+            val left=(delta/60).toInt()
+            val bid=quote(candle,"yes_bid","close",archived)?:continue
+            val ask=quote(candle,"yes_ask","close",archived)?:continue
+            if(bid>ask)continue
+            val pair=bid to ask
+            val previous=quotes.put(left,pair)
+            if(previous!=null && previous!=pair)conflicts.add(left)
+        }
+        conflicts.forEach{quotes.remove(it)}
+        return quotes
+    }
+
+    fun export(first:Long,last:Long,destination:File,cancel:()->Boolean,progress:(String)->Unit):String {
+        val cutoff=Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond
+        val query="series_ticker=$series&limit=1000"
+        val markets=mutableListOf<Market>()
+        markets+=list("/markets?$query&min_close_ts=${first-1}&max_close_ts=${last+1}",false,first,last,cancel,progress)
+        if(first<=cutoff) markets+=list("/historical/markets?$query",true,first,last,cancel,progress)
+        val selected=markets.distinctBy{it.ticker}.sortedBy{it.close}
+        var complete=0
+        destination.bufferedWriter().use { out ->
+            val minutes=14 downTo 1
+            out.appendLine((listOf("series","market_close_epoch","settlement_epoch","official_result","status")+
+                minutes.flatMap{listOf("yes_bid_${it}_c","yes_ask_${it}_c")}).joinToString(","))
+            for((index,market) in selected.withIndex()){
+                if(cancel())error("BACKTEST_CANCELLED")
+                progress("$series • market ${index+1} of ${selected.size}")
+                val path=if(market.archived) "/historical/markets/${market.ticker}/candlesticks"
+                    else "/series/$series/markets/${market.ticker}/candlesticks"
+                val candles=get("$path?start_ts=${market.close-900}&end_ts=${market.close}&period_interval=1",cancel,progress).getJSONArray("candlesticks")
+                val quotes=minuteQuotes(candles,market.close,market.archived)
+                val status=if(quotes.size==14){complete++;"COMPLETE"}else "MISSING_OR_INCOMPLETE"
+                val row=listOf(series,market.close,market.settlementEpoch,market.result,status)+
+                    minutes.flatMap{listOf(quotes[it]?.first,quotes[it]?.second)}
+                out.appendLine(row.joinToString(","){it?.toString().orEmpty()})
+            }
+        }
+        return "$series • ${Instant.ofEpochSecond(first)} to ${Instant.ofEpochSecond(last)}\n$complete of ${selected.size} returned settled markets have all 14 minute quotes."
     }
 }

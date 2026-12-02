@@ -20,9 +20,9 @@ jobs:
         with:
           node-version: '22'
       - run: npm install --ignore-scripts
-      - run: node --test tools/test_vercel_bridge.js tools/test_kalshi_quote_stream.js
+      - run: node --test tools/test_vercel_bridge.js tools/test_kalshi_quote_stream.js test/*.test.js
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - run: chmod +x ./gradlew && ./gradlew testDebugUnitTest --stacktrace
+      - run: chmod +x ./gradlew && ./gradlew testDebugUnitTest assembleDebug --stacktrace
