@@ -127,10 +127,10 @@ internal object KalshiBtcEntryTimingResearch {
                 val outcomes=daily[day].orEmpty()
                 val net=outcomes.sum();running+=net
                 appendLine(listOf(day+1,Instant.ofEpochSecond(start+day*86400L),completeByDay[day.toInt()]?:0,eligibleByDay[day.toInt()]?:0,
-                    outcomes.size,outcomes.count{it>0},outcomes.count{it<0},outcomes.count{it==0},money(net),money(running)).joinToString(","))
+                    outcomes.size,outcomes.count{it>0},outcomes.count{it<0},outcomes.count{it==0L},money(net),money(running)).joinToString(","))
             }
             val dayNets=(0L until VALIDATION_DAYS.toLong()).map{daily[it].orEmpty().sum()}
-            appendLine("profitable_sample_days=${dayNets.count{it>0}} losing_sample_days=${dayNets.count{it<0}} flat_sample_days=${dayNets.count{it==0}} late_release_net_USD=${money(daily.filterKeys{it>=VALIDATION_DAYS}.values.sumOf{it.sum()})}")
+            appendLine("profitable_sample_days=${dayNets.count{it>0}} losing_sample_days=${dayNets.count{it<0}} flat_sample_days=${dayNets.count{it==0L}} late_release_net_USD=${money(daily.filterKeys{it>=VALIDATION_DAYS}.values.sumOf{it.sum()})}")
             appendLine("=== QUALIFYING ENTRY / EXIT LEDGER (opportunities, not guaranteed executed trades) ===")
             appendLine("market_close_UTC,entry_UTC,minutes_left,side,entry_c,exit_UTC,exit_c,exit_reason,official_won")
             for(t in selected){
