@@ -231,7 +231,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Kalshi-BTC-100-day-validation-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Kalshi-BTC-100-day-profit-drivers-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -258,7 +258,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
-    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes daily profit, entry/exit ledger and coverage audit.]"
+    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes all timing and stop comparisons, daily profit, ledger and coverage audit.]"
     private fun upgradeApiTier(){
         if(!unlocked||authorizingHistory||authorizingStart||ledger.status().active||KalshiOvernightBacktestService.running()){
             Toast.makeText(this,"Stop the trader and backtest before upgrading.",Toast.LENGTH_LONG).show()
@@ -309,7 +309,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 hint="Vercel password";isSingleLine=true
             }
             AlertDialog.Builder(this).setTitle("Authorize read-only Kalshi history")
-                .setMessage("100 days of Bitcoin Kalshi quotes and official outcomes, excluding the original selection day. No live orders.")
+                .setMessage("100 days of Kalshi Bitcoin quotes, independent daily profit analysis, timing and stop comparisons, plus a separate original-day control. No live orders.")
                 .setView(field).setNegativeButton("Cancel",null)
                 .setPositiveButton("Run"){_,_->
                     val password=field.text.toString();field.text.clear()
@@ -343,7 +343,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("Kalshi • BTC • 100 days • All hours",16f))
+        panel.addView(label("Kalshi • BTC • 100 days • Profit drivers",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -352,7 +352,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("KALSHI BTC • 100-DAY VALIDATION")
+        val dialog=AlertDialog.Builder(this).setTitle("KALSHI BTC • 100-DAY PROFIT DRIVERS")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
