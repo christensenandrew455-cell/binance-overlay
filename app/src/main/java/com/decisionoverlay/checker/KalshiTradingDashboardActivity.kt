@@ -152,7 +152,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Start Kalshi trading")
-            .setMessage("Enter the password you set in Vercel.")
+            .setMessage("30→40 Binance score signal. Buy at 40¢ or less, hold to settlement. Stake = 10% of current equity, up to $50 including fee reserve. Real money is at risk. Enter your Vercel trading password.")
             .setView(field)
             .setNegativeButton("Cancel",null)
             .setPositiveButton("Start") { _,_ ->
@@ -194,7 +194,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun inTradingWindow():Boolean {
-        return KalshiRangeSchedule.selectedMarket(java.time.Instant.now())
+        return KalshiHourlyLiveStrategy.coinsAt(System.currentTimeMillis()).isNotEmpty()
     }
     private fun refreshKalshi(showToast:Boolean=true) {
         if(!unlocked || checkingBalance || authorizingStart) return
@@ -360,7 +360,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state=label("CHECKING SECURE CONNECTION",13f,muted).also{content.addView(it)}
         content.addView(label("ACCOUNT BALANCE",12f,muted))
         balance=label("—",39f).also{content.addView(it)}
-        wager=label("FIXED WAGER —",14f,muted).also{content.addView(it)}
+        wager=label("MAX CURRENT WAGER —",14f,muted).also{content.addView(it)}
         val row=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL}
         startButton=button("START") { startDirect() }
         stopButton=button("STOP") {
@@ -445,7 +445,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
         balance.text=if(recent) s.equity?.let{money(it)}?:"—" else "—"
-        wager.text="FIXED WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
+        wager.text="MAX CURRENT WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
         startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!authorizingHistory&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
         val t=ledger.today()

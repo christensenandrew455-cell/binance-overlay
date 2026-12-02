@@ -2,13 +2,9 @@
 // Public compatibility bridge: read-only actions are available without a password.
 // Real-money orders and fill history require a password-authorized Start session.
 const crypto = require("node:crypto");
-const {validEntryWindow}=require("../lib/kalshi-range-schedule");
+const hourly=require("../lib/kalshi-hourly-strategy");
 const {startSession,authenticate} = require("./device-auth");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
-const SERIES = "KXBTC15M";
-// Hard maximum below 70 cents, enforced at matching with an IOC limit order.
-const MAX_ENTRY_CENTS = 69;
-const FEE_RESERVE_CENTS = 10;
 const PREPARED_TTL_MS = 30000;
 function permitMac(data,req) {
   // Bind the short-lived permit to the authenticated Start session.
@@ -198,7 +194,7 @@ async function kalshi(method,path,body,history=false) {
   return response.json();
 }
 function validateTicker(s) {
-  return typeof s==="string" && /^KXBTC15M-[A-Za-z0-9-]+$/.test(s);
+  return hourly.tickerCoin(s)!==null;
 }
 function quote(book,outcome) {
   const levels=book.orderbook_fp?.[outcome==="YES"?"no_dollars":"yes_dollars"];
@@ -234,8 +230,8 @@ async function marketFunds(market){
   const total=await funds();
   await new Promise(resolve=>setTimeout(resolve,1100));
   const local=await funds(exchangeIndex);
-  const budgetCents=Math.min(60000,Math.floor(total.equityCents*.30),total.cashCents,local.cashCents);
-  const maxCount=Math.min(1000,Math.floor(budgetCents/(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)));
+  const budgetCents=hourly.budget(total.equityCents,total.cashCents,local.cashCents);
+  const maxCount=Math.floor(budgetCents/hourly.COST_CEILING_CENTS);
   return {...total,exchangeIndex,exchangeCashCents:local.cashCents,budgetCents,maxCount};
 }
 // Only fixed read-only paths are accepted; no arbitrary account/order endpoint proxy.
@@ -287,7 +283,7 @@ module.exports=async function handler(req,res){
     const action=body.action;
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
-      scheduleVersion:"original-hours-v1",
+      scheduleVersion:hourly.VERSION,
       tradingEnabled:typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
@@ -321,9 +317,12 @@ module.exports=async function handler(req,res){
     }
     if(action==="balance") return res.status(200).json(await funds());
     if(action==="current_market") {
-      const r=await kalshi("GET","/markets?series_ticker=KXBTC15M&status=open&limit=100");
+      const coin=body.coin??"BTC";
+      if(typeof coin!=="string"||!Object.hasOwn(hourly.hours,coin))return reject(res,400,"INVALID_COIN");
+      const series="KX"+coin+"15M";
+      const r=await kalshi("GET","/markets?series_ticker="+series+"&status=open&limit=100");
       const now=Date.now();
-      const matches=(r.markets||[]).filter(m=>validateTicker(m.ticker) &&
+      const matches=(r.markets||[]).filter(m=>validateTicker(m.ticker) && m.ticker.startsWith(series+"-") &&
         ["active","open"].includes(m.status) && Number.isFinite(Date.parse(m.close_time)) &&
         Date.parse(m.close_time)-900000<=now && Date.parse(m.close_time)>now);
       return res.status(200).json({market:matches.length===1?parseMarket(matches[0]):null});
@@ -366,67 +365,35 @@ module.exports=async function handler(req,res){
       const r=await kalshi("GET","/markets/"+body.ticker+"/orderbook");
       return res.status(200).json({ask:quote(r,body.outcome)});
     }
-    if(action==="prepare_order"){
+    if(action==="prepare_hourly"){
       authenticate(req);
+      if(!["YES","NO"].includes(body.outcome))return reject(res,400,"INVALID_OUTCOME");
       const current=await kalshi("GET","/markets/"+body.ticker);
       const market=current.market;
-      const close=Date.parse(market?.close_time);
-      if(!["active","open"].includes(market?.status)||!Number.isFinite(close)||close<=Date.now()||close>Date.now()+900000)
-        return reject(res,409,"OUTSIDE_TRADE_WINDOW");
+      if(!["active","open"].includes(market?.status)||!hourly.validEntry(body.ticker,market?.close_time,body.signalEnd))return reject(res,409,"OUTSIDE_TRADE_WINDOW");
       const f=await marketFunds(market);
-      if(f.equityCents<10000)return reject(res,409,"BELOW_100_MINIMUM");
-      const expiresAt=Math.min(close,Date.now()+PREPARED_TTL_MS);
-      if(f.maxCount===0)console.info("KALSHI_EXCHANGE_FUNDS_UNAVAILABLE",JSON.stringify({exchangeIndex:f.exchangeIndex,hasExchangeCash:f.exchangeCashCents>0}));
-      return res.status(200).json({...f,expiresAt,permit:issuePermit(req,{ticker:body.ticker,closeTime:market.close_time,maxCount:f.maxCount,exchangeIndex:f.exchangeIndex,expiresAt})});
+      if(!hourly.validEntry(body.ticker,market.close_time,body.signalEnd))return reject(res,409,"OUTSIDE_TRADE_WINDOW");
+      const expiresAt=Math.min(Date.parse(market.close_time),body.signalEnd+30000,Date.now()+PREPARED_TTL_MS);
+      return res.status(200).json({...f,expiresAt,permit:issuePermit(req,{strategy:hourly.VERSION,ticker:body.ticker,outcome:body.outcome,signalEnd:body.signalEnd,closeTime:market.close_time,maxCount:f.maxCount,exchangeIndex:f.exchangeIndex,expiresAt})});
     }
-    if(action==="order"){
+    if(action==="order_hourly"){
       const receivedAt=Date.now();
       authenticate(req);
-      if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||
-        body.count<1||body.count>1000)return reject(res,400,"INVALID_ORDER");
-      let exchangeIndex;
-      if(body.permit!==undefined){
-        const p=readPermit(req,body.permit,body.ticker,body.count);
-        if(!p)return reject(res,409,"PREPARED_ORDER_INVALID");
-        if(!validEntryWindow(p.closeTime))return reject(res,409,"OUTSIDE_TRADE_WINDOW");
-        exchangeIndex=p.exchangeIndex;
-      }else{
-        // Existing APKs retain the original just-in-time checks.
-        const current=await kalshi("GET","/markets/"+body.ticker);
-        const market=current.market;
-        if(!["active","open"].includes(market?.status)||!validEntryWindow(market.close_time))
-          return reject(res,409,"OUTSIDE_TRADE_WINDOW");
-        const f=await marketFunds(market);
-        if(f.equityCents<10000)return reject(res,409,"BELOW_100_MINIMUM");
-        if(body.count>f.maxCount)
-          return reject(res,409,"BUDGET_EXCEEDED");
-        exchangeIndex=f.exchangeIndex;
-        if(!validEntryWindow(market.close_time))return reject(res,409,"OUTSIDE_TRADE_WINDOW");
-      }
-      // NO second price check. Submit an immediate-or-cancel limit order.
-      // The V2 YES-scale ask of 31c buys NO for at most 69c.
-      const order={
-        ticker:body.ticker,
-        client_order_id:clientOrderId(body.ticker),
-        side:body.outcome==="YES"?"bid":"ask",
-        count:body.count.toFixed(2),
-        price:body.outcome==="YES"?"0.6900":"0.3100",
-        time_in_force:"immediate_or_cancel",
-        self_trade_prevention_type:"taker_at_cross",
-        cancel_order_on_pause:true,
-        exchange_index:exchangeIndex
-      };
+      if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||body.count<1||body.count>Math.floor(5000/hourly.COST_CEILING_CENTS))return reject(res,400,"INVALID_ORDER");
+      const p=readPermit(req,body.permit,body.ticker,body.count);
+      if(!p||p.strategy!==hourly.VERSION||p.outcome!==body.outcome)return reject(res,409,"PREPARED_ORDER_INVALID");
+      if(!hourly.validEntry(body.ticker,p.closeTime,p.signalEnd))return reject(res,409,"OUTSIDE_TRADE_WINDOW");
+      const order={ticker:body.ticker,client_order_id:clientOrderId(body.ticker),side:body.outcome==="YES"?"bid":"ask",count:body.count.toFixed(2),price:body.outcome==="YES"?"0.4000":"0.6000",time_in_force:"immediate_or_cancel",self_trade_prevention_type:"taker_at_cross",cancel_order_on_pause:true,exchange_index:p.exchangeIndex};
       const sendAt=Date.now();
       const r=await kalshi("POST","/portfolio/events/orders",order);
-      const responseAt=Date.now();
-      const o=r.order||r;
-      return res.status(200).json({
-        clientId:o.client_order_id??order.client_order_id,
-        orderId:o.order_id||null,
-        fillCount:o.fill_count??null,
-        remainingCount:o.remaining_count??null,
-        timing:{receivedAt,sendAt,responseAt,bridgePrepMs:sendAt-receivedAt,exchangeRoundTripMs:responseAt-sendAt}
-      });
+      const responseAt=Date.now();const o=r.order||r;
+      return res.status(200).json({clientId:o.client_order_id??order.client_order_id,orderId:o.order_id||null,fillCount:o.fill_count??null,remainingCount:o.remaining_count??null,timing:{receivedAt,sendAt,responseAt,bridgePrepMs:sendAt-receivedAt,exchangeRoundTripMs:responseAt-sendAt}});
+    }
+    // An old APK or outstanding legacy permit must never restore the prior
+    // 69c / $600 strategy after the bridge is upgraded.
+    if(action==="prepare_order"||action==="order"){
+      authenticate(req);
+      return reject(res,409,"LEGACY_STRATEGY_DISABLED");
     }
     return reject(res,400,"UNSUPPORTED_ACTION");
   }catch(e){

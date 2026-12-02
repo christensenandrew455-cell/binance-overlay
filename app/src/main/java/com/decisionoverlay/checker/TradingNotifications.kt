@@ -48,7 +48,7 @@ object TradingNotifications {
         return NotificationCompat.Builder(context, STATUS_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("Trading active")
-            .setContentText("Kalshi BTC 15-minute trading is running")
+            .setContentText("Kalshi 30→40 hourly strategy is running")
             .setContentIntent(openApp(context))
             .setOnlyAlertOnce(true)
             .setOngoing(true)

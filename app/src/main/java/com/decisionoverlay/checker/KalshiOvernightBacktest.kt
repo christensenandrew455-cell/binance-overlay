@@ -58,6 +58,18 @@ internal class KalshiOvernightBacktest(private val checkpointDir:File?=null,priv
         }
         return map
     }
+    // Live reads are bounded, never retry a stale signal or use history checkpoints.
+    internal fun loadLive(from:Long,to:Long):Map<Long,BtcAcmMath.Candle>{
+        require(to>from && to-from<=75*minute)
+        val request=Request.Builder().url("https://binance-overlay.vercel.app/api/binance-candles?start=$from&end=$to&symbol=$symbol").build()
+        val liveHttp=http.newBuilder().callTimeout(10,TimeUnit.SECONDS).retryOnConnectionFailure(false).build()
+        return liveHttp.newCall(request).execute().use{r->
+            if(!r.isSuccessful)error("BINANCE_LIVE_HTTP_"+r.code)
+            val candles=parse(r.body?.string().orEmpty(),from,to)
+            if(candles.size.toLong()!=(to-from)/minute)error("BINANCE_LIVE_INCOMPLETE")
+            candles
+        }
+    }
     internal fun load(from:Long,to:Long,cancel:()->Boolean,progress:(String)->Unit):Map<Long,BtcAcmMath.Candle>{
         val saved=checkpointDir?.let{AtomicFile(File(it,"${if(symbol=="BTCUSD")"btc-usd" else symbol.lowercase(Locale.US)}-$from-$to.json"))}
         if(saved!=null){

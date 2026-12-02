@@ -51,7 +51,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         val builder=Request.Builder().url(API_URL)
             .header("Accept","application/json")
             .post(raw.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-        if(payload.optString("action") in setOf("order","fills","prepare_order")) {
+        if(payload.optString("action") in setOf("order","fills","prepare_order","prepare_hourly","order_hourly")) {
             val session=activeSession ?: error("TRADING_PASSWORD_REQUIRED")
             builder.header("Authorization","Bearer $session")
         }
@@ -103,7 +103,7 @@ internal class KalshiPhoneApi(private val context: Context) {
 
     fun tradingEnabled():Boolean {
         val result=call(JSONObject().put("action","capabilities"))
-        if(result.optString("scheduleVersion")!="original-hours-v1") error("VERCEL_SERVER_UPDATE_PENDING")
+        if(result.optString("scheduleVersion")!="hourly-30-40-v1") error("VERCEL_SERVER_UPDATE_PENDING")
         return result.optBoolean("tradingEnabled",false)
     }
     fun balance():Funds {
@@ -114,17 +114,18 @@ internal class KalshiPhoneApi(private val context: Context) {
         return Funds(equity,cash)
     }
     data class Market(val ticker:String,val closeTime:Instant,val status:String)
-    fun currentMarket(now:Instant):Market? {
-        val j=call(JSONObject().put("action","current_market"))
+    fun currentMarket(now:Instant,coin:String="BTC"):Market? {
+        require(coin in BinanceFullTimingResearch.hourlySchedule.keys && BinanceFullTimingResearch.hourlySchedule[coin].orEmpty().isNotEmpty())
+        val j=call(JSONObject().put("action","current_market").put("coin",coin))
         val m=j.optJSONObject("market") ?: return null
         val ticker=m.getString("ticker")
         val close=Instant.parse(m.getString("close_time"))
-        if(!ticker.startsWith("KXBTC15M-")||now.isBefore(close.minusSeconds(900))||
+        if(!ticker.startsWith("KX"+coin+"15M-")||now.isBefore(close.minusSeconds(900))||
             !now.isBefore(close))return null
         return Market(ticker,close,m.optString("status"))
     }
     fun market(ticker:String):JSONObject {
-        require(Regex("^KXBTC15M-[A-Za-z0-9-]+$").matches(ticker))
+        require(Regex("^KX(BTC|ETH|SOL|XRP|DOGE|BNB|HYPE)15M-[A-Za-z0-9-]+$").matches(ticker))
         return call(JSONObject().put("action","market").put("ticker",ticker))
             .getJSONObject("market")
     }
@@ -169,6 +170,30 @@ internal class KalshiPhoneApi(private val context: Context) {
             result.optString("remainingCount").toBigDecimalOrNull(),
             result.optJSONObject("timing")
         )
+    }
+    fun prepareHourly(ticker:String,signalEnd:Long,outcome:String):Prepared {
+        val j=call(JSONObject().put("action","prepare_hourly").put("ticker",ticker).put("signalEnd",signalEnd).put("outcome",outcome))
+        val funds=Funds(j.getLong("equityCents"),j.getLong("cashCents"))
+        require(funds.cashCents>=0 && funds.equityCents>=funds.cashCents)
+        val count=j.getInt("maxCount")
+        val permit=j.getString("permit")
+        val exchangeIndex=j.getInt("exchangeIndex")
+        val exchangeCash=j.getLong("exchangeCashCents")
+        require(exchangeIndex>=0 && exchangeCash>=0 && permit.length in 40..2048)
+        require(count in 0..KalshiHourlyLiveStrategy.count(KalshiHourlyLiveStrategy.budget(funds.equityCents,minOf(funds.cashCents,exchangeCash)))) {"INVALID_EXCHANGE_BUDGET"}
+        return Prepared(ticker,funds,count,permit,j.getLong("expiresAt"),exchangeIndex,exchangeCash)
+    }
+    fun submitHourly(ticker:String,outcome:String,count:Int,permit:String):Submitted {
+        require(outcome=="YES"||outcome=="NO")
+        require(Regex("^KX(BTC|ETH|SOL|XRP|DOGE|BNB|HYPE)15M-[A-Za-z0-9-]+$").matches(ticker))
+        require(count in 1..KalshiHourlyLiveStrategy.count(KalshiHourlyLiveStrategy.MAX_BUDGET_CENTS))
+        if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
+        val result=callSerial(JSONObject().put("action","order_hourly").put("ticker",ticker)
+            .put("outcome",outcome).put("count",count).put("permit",permit),urgent=true)
+        return Submitted(result.optString("clientId"),
+            result.optString("orderId").takeIf { it.isNotBlank() && it!="null" },
+            result.optString("fillCount").toBigDecimalOrNull(),
+            result.optString("remainingCount").toBigDecimalOrNull(),result.optJSONObject("timing"))
     }
     fun fills(orderId:String):List<JSONObject> {
         val result=call(JSONObject().put("action","fills")

@@ -115,7 +115,7 @@ test("Password verified on Start creates a token; bad passwords cannot trade",()
   assert.equal(bad.statusCode,403);
   assert.equal(bad.body.error,"TRADING_SESSION_INVALID");
   assert.equal(requests,0);
-  const authorized=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",count:3},
+  const authorized=await call({action:"prepare_hourly",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",signalEnd:Math.floor(Date.now()/60000)*60000},
     "POST",{authorization:"Bearer "+login.body.sessionToken});
   assert.equal(authorized.statusCode,409);
   assert.equal(authorized.body.error,"OUTSIDE_TRADE_WINDOW");
@@ -139,13 +139,13 @@ test("Active BTC fifteen-minute market discovery works without owner code",()=>w
 }));
 
 
-test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(async()=>{
+test("40c IOC ceiling for YES and NO, with fresh hourly permit",()=>withCreds(async()=>{
   const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
   process.env.KALSHI_API_ID="test-id";
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
   process.env.PASSWORD="x";
   const RealDate=global.Date;
-  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  const fixed=RealDate.parse("2026-11-28T18:07:00-05:00");
   global.Date=class extends RealDate {
     constructor(...args){if(args.length)super(...args);else super(fixed);}
     static now(){return fixed;}
@@ -155,7 +155,7 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
     assert.equal(login.statusCode,200);
     const captured=[];
     global.fetch=async(url,opts)=>{
-      if(url.endsWith("/markets/KXBTC15M-26NOV281715-15"))
+      if(url.endsWith("/markets/KXBTC15M-26NOV281815-15"))
         return {ok:true,json:async()=>({market:{status:"active",exchange_index:2,close_time:new RealDate(fixed+8*60000).toISOString()}})};
       if(url.endsWith("/portfolio/balance")||url.endsWith("/portfolio/balance?exchange_index=2"))
         return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
@@ -167,19 +167,25 @@ test("69c IOC ceiling for YES and NO, with no second price check",()=>withCreds(
     };
     const auth={authorization:"Bearer "+login.body.sessionToken};
     for(const outcome of ["YES","NO"]){
-      const r=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome,count:10},"POST",auth);
+      const p=await call({action:"prepare_hourly",ticker:"KXBTC15M-26NOV281815-15",outcome,signalEnd:fixed},"POST",auth);
+      assert.equal(p.statusCode,200,JSON.stringify(p.body));
+      assert.equal(p.body.maxCount,50);
+      const r=await call({action:"order_hourly",ticker:"KXBTC15M-26NOV281815-15",outcome,count:10,permit:p.body.permit},"POST",auth);
       assert.equal(r.statusCode,200,JSON.stringify(r.body));
       assert.equal(r.body.fillCount,"0.00");
       assert.equal(r.body.remainingCount,"0.00");
     }
     assert.deepEqual(captured.map(o=>({side:o.side,price:o.price})),[
-      {side:"bid",price:"0.6900"},{side:"ask",price:"0.3100"}
+      {side:"bid",price:"0.4000"},{side:"ask",price:"0.6000"}
     ]);
     assert.ok(captured.every(o=>o.time_in_force==="immediate_or_cancel"&&o.exchange_index===2));
     assert.ok(captured.every(o=>!Object.hasOwn(o,"post_only")));
-    const over=await call({action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome:"YES",count:80},"POST",auth);
+    const p=await call({action:"prepare_hourly",ticker:"KXBTC15M-26NOV281815-15",outcome:"YES",signalEnd:fixed},"POST",auth);
+    const over=await call({action:"order_hourly",ticker:"KXBTC15M-26NOV281815-15",outcome:"YES",count:51,permit:p.body.permit},"POST",auth);
     assert.equal(over.statusCode,409);
-    assert.equal(over.body.error,"BUDGET_EXCEEDED");
+    assert.equal(over.body.error,"PREPARED_ORDER_INVALID");
+    const legacy=await call({action:"order",ticker:"KXBTC15M-26NOV281815-15",outcome:"YES",count:1},"POST",auth);
+    assert.equal(legacy.body.error,"LEGACY_STRATEGY_DISABLED");
     assert.equal(captured.length,2);
   }finally {global.Date=RealDate;}
 }));
@@ -201,7 +207,7 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
   process.env.PASSWORD="x";
   const RealDate=global.Date;
-  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  const fixed=RealDate.parse("2026-11-28T18:07:00-05:00");
   global.Date=class extends RealDate {
     constructor(...args){if(args.length)super(...args);else super(fixed);}
     static now(){return fixed;}
@@ -210,7 +216,7 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
     const login=await call({action:"start_session",password:"x"});
     let upstream={status:400,body:{error:{code:"invalid_order",details:"post_only incompatible"}}};
     global.fetch=async(url,opts)=>{
-      if(url.endsWith("/markets/KXBTC15M-26NOV281715-15"))
+      if(url.endsWith("/markets/KXBTC15M-26NOV281815-15"))
         return {ok:true,json:async()=>({market:{status:"active",exchange_index:2,close_time:new RealDate(fixed+8*60000).toISOString()}})};
       if(url.endsWith("/portfolio/balance")||url.endsWith("/portfolio/balance?exchange_index=2"))
         return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
@@ -219,7 +225,9 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
       throw Error("unexpected API call");
     };
     const auth={authorization:"Bearer "+login.body.sessionToken};
-    const order={action:"order",ticker:"KXBTC15M-26NOV281715-15",outcome:"NO",count:10};
+    const p=await call({action:"prepare_hourly",ticker:"KXBTC15M-26NOV281815-15",outcome:"NO",signalEnd:fixed},"POST",auth);
+    assert.equal(p.statusCode,200,JSON.stringify(p.body));
+    const order={action:"order_hourly",ticker:"KXBTC15M-26NOV281815-15",outcome:"NO",count:10,permit:p.body.permit};
     const rejected=await call(order,"POST",auth);
     assert.equal(rejected.statusCode,400);
     assert.equal(rejected.body.error,"KALSHI_ORDER_REJECTED_400_INVALID_ORDER_DETAIL_POST_ONLY");
@@ -243,14 +251,14 @@ test("prepared execution makes only the order POST and rejects stale, altered or
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
   process.env.PASSWORD="x";
   const RealDate=global.Date;
-  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  const fixed=RealDate.parse("2026-11-28T18:07:00-05:00");
   let clock=fixed;
   global.Date=class extends RealDate {
     constructor(...args){if(args.length)super(...args);else super(clock);}
     static now(){return clock;}
   };
   try {
-    const ticker="KXBTC15M-26NOV281715-15";
+    const ticker="KXBTC15M-26NOV281815-15";
     const login=await call({action:"start_session",password:"x"});
     const auth={authorization:"Bearer "+login.body.sessionToken};
     const calls=[];
@@ -260,22 +268,22 @@ test("prepared execution makes only the order POST and rejects stale, altered or
       if(url.endsWith("/portfolio/balance")||url.endsWith("/portfolio/balance?exchange_index=2"))return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
       if(url.endsWith("/portfolio/events/orders")&&opts.method==="POST"){
         const o=JSON.parse(opts.body);
-        assert.equal(o.price,"0.6900");
+        assert.equal(o.price,"0.4000");
         assert.equal(o.exchange_index,2);
         assert.equal(o.time_in_force,"immediate_or_cancel");
         return {ok:true,json:async()=>({order_id:"id123456",fill_count:"0.00",remaining_count:"0.00"})};
       }
       throw Error("unexpected upstream call");
     };
-    const p=await call({action:"prepare_order",ticker},"POST",auth);
+    const p=await call({action:"prepare_hourly",ticker,outcome:"YES",signalEnd:fixed},"POST",auth);
     assert.equal(p.statusCode,200);
-    assert.equal(p.body.maxCount,79);
+    assert.equal(p.body.maxCount,50);
     assert.equal(calls.length,3);
     assert.equal(p.body.exchangeIndex,2);
     assert.equal(p.body.exchangeCashCents,21000);
     calls.length=0;
-    const order={action:"order",ticker,outcome:"YES",count:79,permit:p.body.permit};
-    for(const bad of [{...order,count:80},{...order,ticker:"KXBTC15M-other"},{...order,permit:"x."+p.body.permit.split(".")[1]}]){
+    const order={action:"order_hourly",ticker,outcome:"YES",count:50,permit:p.body.permit};
+    for(const bad of [{...order,count:51},{...order,outcome:"NO"},{...order,ticker:"KXBTC15M-other"},{...order,permit:"x."+p.body.permit.split(".")[1]}]){
       const r=await call(bad,"POST",auth);
       assert.equal(r.statusCode,409);
       assert.equal(r.body.error,"PREPARED_ORDER_INVALID");
@@ -389,19 +397,19 @@ test("Ed25519 balance requests use correct Kalshi signing algorithm and path",()
   assert.equal((await call({action:"balance"})).statusCode,200);
 }));
 
-test("Market shard cash, not aggregate cash, limits prepared and direct orders",()=>withCreds(async()=>{
+test("Market shard cash, not aggregate cash, limits hourly orders",()=>withCreds(async()=>{
   const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
   process.env.KALSHI_API_ID="test-id";
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
   process.env.PASSWORD="test";
   const RealDate=global.Date;
-  const fixed=RealDate.parse("2026-11-28T17:07:00-05:00");
+  const fixed=RealDate.parse("2026-11-28T18:07:00-05:00");
   global.Date=class extends RealDate {
     constructor(...args){if(args.length)super(...args);else super(fixed);}
     static now(){return fixed;}
   };
   try {
-    const ticker="KXBTC15M-26NOV281715-15";
+    const ticker="KXBTC15M-26NOV281815-15";
     const login=await call({action:"start_session",password:"test"});
     const auth={authorization:"Bearer "+login.body.sessionToken};
     let local=0,index=2,posts=0,aggregateReadAt=0;
@@ -420,31 +428,50 @@ test("Market shard cash, not aggregate cash, limits prepared and direct orders",
         posts++;
         const o=JSON.parse(opts.body);
         assert.equal(o.exchange_index,2);
-        assert.equal(o.count,"12.00");
+        assert.equal(o.count,"23.00");
         return {ok:true,json:async()=>({order_id:"id123456",fill_count:"0.00",remaining_count:"0.00"})};
       }
       throw Error("unexpected request");
     };
-    const request={action:"prepare_order",ticker};
+    const request={action:"prepare_hourly",ticker,outcome:"YES",signalEnd:fixed};
     const p=await call(request,"POST",auth);
     assert.equal(p.statusCode,200);
     assert.equal(p.body.equityCents,18500);
     assert.equal(p.body.exchangeCashCents,0);
     assert.equal(p.body.maxCount,0);
-    const order={action:"order",ticker,outcome:"YES",count:70};
+    const order={action:"order_hourly",ticker,outcome:"YES",count:70};
     assert.equal((await call({...order,permit:p.body.permit},"POST",auth)).body.error,"PREPARED_ORDER_INVALID");
-    assert.equal((await call(order,"POST",auth)).body.error,"BUDGET_EXCEEDED");
+    assert.equal((await call(order,"POST",auth)).body.error,"PREPARED_ORDER_INVALID");
     assert.equal(posts,0);
     local=1000;
     const q=await call(request,"POST",auth);
     assert.equal(q.statusCode,200);
-    assert.equal(q.body.maxCount,12);
+    assert.equal(q.body.maxCount,23);
     assert.equal(q.body.budgetCents,1000);
-    assert.equal((await call({...order,count:13,permit:q.body.permit},"POST",auth)).body.error,"PREPARED_ORDER_INVALID");
-    assert.equal((await call({...order,count:12,permit:q.body.permit},"POST",auth)).statusCode,200);
+    assert.equal((await call({...order,count:24,permit:q.body.permit},"POST",auth)).body.error,"PREPARED_ORDER_INVALID");
+    assert.equal((await call({...order,count:23,permit:q.body.permit},"POST",auth)).statusCode,200);
     assert.equal(posts,1);
     index=undefined;
     assert.equal((await call(request,"POST",auth)).body.error,"KALSHI_MARKET_EXCHANGE_UNKNOWN");
     assert.equal(posts,1);
   }finally{global.Date=RealDate;}
 }));
+
+test("Frozen coin hours and compounded budget are enforced",()=>{
+  const h=require("../lib/kalshi-hourly-strategy");
+  assert.equal(Object.values(h.hours).reduce((n,a)=>n+a.length,0),131);
+  assert.equal(h.budget(10000,10000,10000),1000);
+  assert.equal(h.budget(20000,20000,20000),2000);
+  assert.equal(h.budget(50000,50000,50000),5000);
+  assert.equal(h.budget(99999,99999,99999),5000);
+  assert.equal(h.budget(99999,300,99999),300);
+  assert.equal(h.budget(99999,99999,200),200);
+  const signal=Date.parse("2026-11-28T18:07:00-05:00");
+  const close="2026-11-28T18:15:00-05:00";
+  assert.ok(h.validEntry("KXBTC15M-test",close,signal,signal+5000));
+  assert.ok(!h.validEntry("KXBNB15M-test",close,signal,signal+5000));
+  assert.ok(!h.validEntry("KXBTC15M-test",close,signal,signal+30001));
+  assert.ok(!h.validEntry("KXBTC15M-test",close,signal-1,signal));
+  assert.ok(!h.validEntry("KXBTC15M-test",close,Date.parse("2026-11-28T18:01:00-05:00"),Date.parse("2026-11-28T18:01:00-05:00")));
+  assert.equal(h.tickerCoin("KXNEAR15M-test"),null);
+});
