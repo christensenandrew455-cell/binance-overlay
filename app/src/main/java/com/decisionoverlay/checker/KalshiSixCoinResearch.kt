@@ -146,8 +146,8 @@ internal object KalshiSixCoinResearch {
                 val et=eligible.count{it.index<TRAIN};val eh=eligible.size-et
                 val passes=qualifies(holdMetrics.wins,holdMetrics.n,MIN_HOLDOUT) &&
                     candidate.train.conservative>0 && holdMetrics.conservative>0
-                appendLine("FROZEN TRAINING RULE $rule | stop=${stopLabel(candidate.stop)}")
-                appendLine("HOLDOUT STATUS=${if(passes) "MEETS MINIMUMS (research only)" else "FAILED OR INSUFFICIENT"}")
+                appendLine("TRAINING CANDIDATE ONLY $rule | experimental stop=${stopLabel(candidate.stop)} (not a recommendation)")
+                appendLine("HOLDOUT STATUS=${if(passes) "MEETS MINIMUMS (research only)" else "FAILED OR INSUFFICIENT; NO VALIDATED STOP OR TIMING RULE"}")
                 appendLine("TRAIN ${candidate.train.line(70,et)}")
                 appendLine("HOLDOUT ${holdMetrics.line(30,eh)}")
                 appendLine("ALL ${metrics(candidate.trades,candidate.stop).line(100,eligible.size)}")
@@ -176,17 +176,20 @@ internal object KalshiSixCoinResearch {
             val audit=KalshiStopLossBacktest(cache,"KX${coin}15M",authenticated=true).runSeries(end,cancel,{progress("$status • $it")},SLOTS){rows=it}
             coverage+=rows.size
             details.append(reportCoin(coin,rows,end,cancel){progress("$status • $it")})
+            val proxy=BinanceHourlyHistory.load(cache,coin,end,SLOTS,cancel){progress("$status • original indicator: $it")}
+            audits.appendLine(proxy.audit)
+            details.append(KalshiPairedResearch.report(coin,proxy.markets,rows,end,cancel){progress("$status • $it")})
             audits.appendLine(audit)
         }
         return buildString{
-            appendLine("KALSHI SIX-COIN 100-DAY TIMING AND STOP RESEARCH")
+            appendLine("KALSHI SIX-COIN 100-DAY MATCHED SIGNAL AND OFFICIAL SETTLEMENT RESEARCH")
             appendLine("UTC ${Instant.ofEpochSecond(end-SLOTS*900L)} to ${Instant.ofEpochSecond(end)} | 70 days training / 30 days untouched selection holdout.")
             appendLine("Coverage=$coverage/${coins.size*SLOTS} scheduled markets; missing markets excluded; daily hits use elapsed days.")
             if(coverage<coins.size*SLOTS)appendLine("PARTIAL COVERAGE: missing Kalshi candles/markets; see audit.")
-            appendLine("Actual Kalshi API one-minute bid/ask OHLC and official settlement, not Binance proxy. Exact observed 30c then 40c ask in distinct candles; first qualifying entry per delay model, either side, ties omitted. Does not establish executable fill at 40c.")
+            appendLine("Legacy control: actual Kalshi API one-minute bid/ask OHLC and official settlement, not Binance proxy. Exact observed 30c then 40c ask in distinct candles; first qualifying entry per delay model, either side, ties omitted. Does not establish executable fill at 40c.")
             appendLine("Test 1..13 minute maximum delay or unrestricted; Eastern entry hours all day, 6h, 3h, 1h; entry minutes all, 1-4, 5-9, 10-14, and individual 1..14. Hit-rate denominator counts complete markets with at least one eligible entry minute.")
             appendLine("Training requires strictly >60% settlement wins, at least $MIN_TRAIN hits. Frozen rule requires >60% on holdout, at least $MIN_HOLDOUT hits and positive conservative net in both periods. Wilson lower bound reported, not a guarantee; many windows tested.")
-            appendLine("Every stop 1..99% and no stop tested on training candidates; choose on conservative net, then observed net. Stop uses later positive bid close, unresolved intraminute lows stressed at zero recovery. Entry/exit depth and actual fills unknown.")
+            appendLine("Legacy control tests every stop 1..99% and no stop on training candidates; rank on conservative net, then observed net. Failed candidates are not validated stops. Separate matched indicator and price-only control sections below. Stop uses later positive bid close, unresolved intraminute lows stressed at zero recovery. Entry/exit depth and actual fills unknown.")
             appendLine("Fee model: standard taker multiplier 1, whole-cent rounding, fixed $CONTRACTS contracts per signal (not a bankroll simulation). Settlement and profitable trade rates separate. No live trading changes.")
             append(details);appendLine("\n=== DATA AUDITS ===");append(audits)
         }
