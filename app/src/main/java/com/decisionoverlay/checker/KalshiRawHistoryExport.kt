@@ -64,4 +64,49 @@ internal object KalshiRawHistoryExport {
             appendLine("Download the CSV and upload it for offline research. No live orders or strategy calculations were run.")
         }
     }
+
+    // Independent validation period: the 100 days immediately before the 10-day discovery sample.
+    internal val validationSeries=listOf("KXBTC15M","KXBNB15M","KXETH15M","KXDOGE15M")
+    internal const val VALIDATION_SLOTS=9600
+    internal val validationHeader=(listOf("series","market_close_epoch","settlement_epoch","official_result","status")+
+        (14 downTo 1).flatMap{left->listOf("yes_bid_${left}_c","yes_ask_${left}_c")}).joinToString(",")
+    internal fun validationRow(series:String,close:Long,m:Kalshi40Research.Market?):String{
+        val quotes=m?.quotes?.associateBy{it.left}.orEmpty()
+        return csv(listOf(series,close,m?.settlementEpoch,m?.let{if(it.yesWon)"yes" else "no"},
+            if(m==null)"MISSING_OR_INCOMPLETE" else "COMPLETE")+
+            (14 downTo 1).flatMap{left->listOf(quotes[left]?.bid,quotes[left]?.ask)})
+    }
+    fun runValidation(cache:File,destination:File,cancel:()->Boolean,progress:(String)->Unit):String{
+        // Fixed to the uploaded discovery CSV: 2026-11-22 19:15 UTC to Dec 2 19:15 UTC.
+        val end=Instant.parse("2026-11-22T19:15:00Z").epochSecond
+        val summaries=mutableListOf<String>()
+        var total=0
+        destination.bufferedWriter(Charsets.UTF_8).use{out->
+            out.appendLine(validationHeader)
+            for((i,s) in validationSeries.withIndex()){
+                if(cancel())error("BACKTEST_CANCELLED")
+                progress("100-day validation data • ${i+1}/4 • $s")
+                var complete=emptyList<Kalshi40Research.Market>()
+                val audit=KalshiStopLossBacktest(cache,s,true,true).runSeries(end,cancel,{msg->progress("${i+1}/4 • $msg")},VALIDATION_SLOTS){complete=it}
+                val indexed=complete.associateBy{it.index}
+                for(idx in 0 until VALIDATION_SLOTS){
+                    if(cancel())error("BACKTEST_CANCELLED")
+                    val close=end-(VALIDATION_SLOTS-1-idx)*900L
+                    out.appendLine(validationRow(s,close,indexed[idx]))
+                }
+                out.flush()
+                total+=complete.size
+                summaries.add("$s: ${complete.size}/$VALIDATION_SLOTS complete"+if(audit.contains("PARTIAL COVERAGE"))" (partial)" else "")
+            }
+        }
+        return buildString{
+            appendLine("KALSHI FOUR-COIN RAW VALIDATION — 100 DAYS")
+            appendLine("UTC ${Instant.ofEpochSecond(end-VALIDATION_SLOTS*900L)} to ${Instant.ofEpochSecond(end)}")
+            appendLine("Independent period; excludes the ten-day discovery sample.")
+            appendLine("Complete market coverage=$total/${VALIDATION_SLOTS*validationSeries.size}")
+            if(total!=VALIDATION_SLOTS*validationSeries.size||summaries.any{it.contains("(partial)")})appendLine("PARTIAL COVERAGE: incomplete or absent markets explicitly marked.")
+            summaries.forEach{appendLine(it)}
+            appendLine("Compact CSV: one row per market with 14 minute-end YES bid/ask pairs in cents, official outcome and settlement timestamp. NO ask=100-YES bid; NO bid=100-YES ask. No strategy tests or live orders.")
+        }
+    }
 }
