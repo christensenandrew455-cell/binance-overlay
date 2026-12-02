@@ -21,13 +21,15 @@ class KalshiOvernightBacktestService:Service(){
         private const val CHANNEL="kalshi_overnight_backtest"
         private const val NOTIFICATION=4191
         private const val PREFS="overnight_backtest"
-        private const val REPORT="kalshi-btc-100-day-take-profit-v2.txt"
+        private const val REPORT="kalshi-nine-coin-10-day-raw-v1-summary.txt"
+        private const val EXPORT="kalshi-nine-coin-10-day-raw-v1.csv"
         private val busy=AtomicBoolean(false)
         fun running()=busy.get()
         fun progress(context:Context):String =
             context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("progress","Ready").orEmpty()
-        fun result(context:Context):String? =
-            runCatching{File(context.filesDir,REPORT).takeIf{it.exists()}?.readText(Charsets.UTF_8)}.getOrNull()
+        fun exportFile(context:Context):File? = File(context.filesDir,EXPORT).takeIf{it.isFile}
+        fun result(context:Context):String? = if(exportFile(context)==null)null else
+            runCatching{File(context.filesDir,REPORT).takeIf{it.exists()}?.readText(Charsets.UTF_8)}.getOrNull() ?: "Raw Kalshi CSV saved. Tap DOWNLOAD."
         private fun setProgress(context:Context,text:String){
             context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("progress",text).apply()
         }
@@ -43,7 +45,7 @@ class KalshiOvernightBacktestService:Service(){
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("BTC 100-day profit drivers")
+            .setContentTitle("Kalshi 10-day raw history")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open).setOnlyAlertOnce(true)
@@ -60,6 +62,7 @@ class KalshiOvernightBacktestService:Service(){
         else startForeground(NOTIFICATION,initial)
         setProgress(this,"Preparing historical data…")
         File(filesDir,REPORT).delete()
+        File(filesDir,EXPORT).delete()
         val ledger=KalshiPhoneLedger(this)
         try{
             wake=getSystemService(PowerManager::class.java)
@@ -69,16 +72,18 @@ class KalshiOvernightBacktestService:Service(){
         Thread({
             var finalStatus="Backtest interrupted; open the app to run again."
             try{
-                val report=if(ledger.status().active) "PARTIAL COVERAGE: Backtest stopped: live trader is active."
-                    else KalshiBtcEntryTimingResearch.run(File(filesDir,"kalshi-ten-day-quote-history-v1"),{cancelled.get()||ledger.status().active}){text->
+                if(ledger.status().active)error("Live trader is active")
+                val exportTmp=File(filesDir,EXPORT+".tmp")
+                val report=KalshiRawHistoryExport.run(File(filesDir,"kalshi-ten-day-quote-history-v1"),exportTmp,{cancelled.get()||ledger.status().active}){text->
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
                     }
                 if(!cancelled.get()){
                     val tmp=File(filesDir,REPORT+".tmp")
                     tmp.writeText(report,Charsets.UTF_8)
-                    if(!tmp.renameTo(File(filesDir,REPORT)))error("Could not save report")
-                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial report saved; some historical data is missing." else "BTC 100-day profit drivers report saved. Open the app and tap BACKTEST, then DOWNLOAD."
+                    if(!tmp.renameTo(File(filesDir,REPORT)))error("Could not save summary")
+                    if(!exportTmp.renameTo(File(filesDir,EXPORT)))error("Could not save CSV")
+                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial CSV saved; tap BACKTEST, then DOWNLOAD." else "Kalshi 10-day raw history report saved. Open the app and tap BACKTEST, then DOWNLOAD."
                 }
             }catch(e:Exception){
                 finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)

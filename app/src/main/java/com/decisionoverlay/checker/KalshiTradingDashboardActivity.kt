@@ -230,13 +230,14 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,"Logs copied",Toast.LENGTH_SHORT).show()
     }
 
-    private fun saveBacktestReport(report:String){
-        val filename="Kalshi-BTC-100-day-take-profit-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+    private fun saveBacktestReport(){
+        val source=KalshiOvernightBacktestService.exportFile(this)?:return
+        val filename="Kalshi-nine-coin-10-day-raw-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
                     put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
-                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/plain")
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
                     put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS)
                     put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
                 }
@@ -244,7 +245,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                     ?:error("Cannot create download")
                 try{
                     val output=contentResolver.openOutputStream(uri)?:error("Cannot open download")
-                    output.use{it.write(report.toByteArray(Charsets.UTF_8))}
+                    output.use{dest->source.inputStream().use{it.copyTo(dest)}}
                     val done=android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)}
                     contentResolver.update(uri,done,null,null)
                 }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
@@ -252,13 +253,13 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             }else{
                 val dir=getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir
                 val file=java.io.File(dir,filename)
-                file.writeText(report,Charsets.UTF_8)
+                source.copyTo(file,overwrite=true)
                 file.absolutePath
             }
         }
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
-    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes all take-profit, timing and stop comparisons, daily profit, ledger and coverage audit.]"
+    private fun backtestPreview(report:String):String = report
     private fun upgradeApiTier(){
         if(!unlocked||authorizingHistory||authorizingStart||ledger.status().active||KalshiOvernightBacktestService.running()){
             Toast.makeText(this,"Stop the trader and backtest before upgrading.",Toast.LENGTH_LONG).show()
@@ -296,8 +297,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun showOvernightBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val existing=service.result(this)
-        val resumePartial=existing?.contains("PARTIAL COVERAGE")==true
-        val starting=!service.running() && (existing==null || resumePartial)
+        val starting=!service.running() && existing==null
         if(starting){
             if(authorizingHistory)return
             if(ledger.status().active || authorizingStart){
@@ -309,7 +309,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 hint="Vercel password";isSingleLine=true
             }
             AlertDialog.Builder(this).setTitle("Authorize read-only Kalshi history")
-                .setMessage("100 days of Kalshi Bitcoin quotes, independent daily profit analysis, timing and stop comparisons, plus a separate original-day control. No live orders.")
+                .setMessage("10 days of one-minute Kalshi history for all nine crypto series. Raw CSV only; no strategy tests or live orders.")
                 .setView(field).setNegativeButton("Cancel",null)
                 .setPositiveButton("Run"){_,_->
                     val password=field.text.toString();field.text.clear()
@@ -343,16 +343,16 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("Kalshi • BTC • 100 days • Profit drivers",16f))
+        panel.addView(label("Kalshi • 9 coins • 10 days • Raw data",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
         panel.addView(scroll,LinearLayout.LayoutParams(-1,dp(300)))
         var resultText=existing
-        val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
+        val download=button("DOWNLOAD"){if(resultText!=null)saveBacktestReport()}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("KALSHI BTC • 100-DAY PROFIT DRIVERS")
+        val dialog=AlertDialog.Builder(this).setTitle("KALSHI • 10-DAY RAW HISTORY")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){

@@ -79,7 +79,7 @@ internal object KalshiHistoryAuth {
     }
 }
 /** Read-only historical GET endpoints; signed through the history bridge for six-coin research. */
-internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M",private val authenticated:Boolean=false,private val closeOnly:Boolean=false){
+internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M",private val authenticated:Boolean=false,private val closeOnly:Boolean=false,private val rawRows:((String)->Unit)?=null){
     private val zone=ZoneId.of("America/New_York")
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
     // One shared public-API pacing gate across all workers and all coin scans.
@@ -192,9 +192,9 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             }
         return p?.toDouble()?.takeIf{it.isFinite()&&it in 0.0..100.0}
     }
-    private data class Parsed(val quotes:List<Kalshi40Research.Quote>,val reason:String,val ohlcMissing:Int,val opening:Boolean,val expiry:Boolean)
+    private data class Parsed(val quotes:List<Kalshi40Research.Quote>,val reason:String,val ohlcMissing:Int,val opening:Boolean,val expiry:Boolean,val raw:JSONObject?=null)
     private fun parse(r:JSONObject,m:Market):Parsed{
-        val a=r.optJSONArray("candlesticks")?:return Parsed(emptyList(),"NO_CANDLE_ARRAY",0,false,false)
+        val a=r.optJSONArray("candlesticks")?:return Parsed(emptyList(),"NO_CANDLE_ARRAY",0,false,false,r)
         val map=sortedMapOf<Int,Kalshi40Research.Quote>()
         var invalidTime=0;var invalidBidAsk=0;var conflicts=0;var ohlcMissing=0
         var opening=false;var expiry=false
@@ -225,7 +225,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
         val missing=(1..14).filter{it !in map}
         val reason=if(missing.isEmpty()&&conflicts==0)"OK" else
             "MISSING_MINUTES=${missing.joinToString(",")} INVALID_TIMESTAMP=$invalidTime INVALID_BID_ASK=$invalidBidAsk INVALID_OHLC=$ohlcMissing CONFLICTS=$conflicts"
-        return Parsed(map.values.toList(),reason,ohlcMissing,opening,expiry)
+        return Parsed(map.values.toList(),reason,ohlcMissing,opening,expiry,r)
     }
     private fun cached(m:Market):Parsed?=runCatching{
         parse(JSONObject(String(AtomicFile(File(cache,m.ticker+".json")).readFully(),Charsets.UTF_8)),m).takeIf{it.reason=="OK"}
@@ -256,6 +256,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
         val valid=mutableListOf<Kalshi40Research.Market>()
         val audit=linkedMapOf<Long,String>()
         val errors=mutableListOf<String>()
+        val exported=java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
         var found=0;var attempted=0;var fallback=0;var recovered=0;var missingTargets=0;var missingOhlc=0
         try{
             val cutoff=runCatching{Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond}.getOrElse{
@@ -322,6 +323,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                         for(m in group){
                             if(cancel())error("BACKTEST_CANCELLED")
                             var p=parsed[m.ticker]
+                            val prior=p
                             var singleError=""
                             if(p?.reason!="OK"){
                                 groupFallback++
@@ -331,6 +333,36 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                                 }catch(e:Exception){if(cancel()||e.message=="HISTORY_AUTH_EXPIRED"||e.message=="HISTORY_AUTH_REQUIRED")throw e;singleError=" SINGLE_HTTP="+e.message}
                             }
                             val reason=p?.reason?:"NO_MARKET_CANDLE_RESPONSE"
+                            rawRows?.let{emit->
+                                val seen=hashSetOf<String>()
+                                val times=hashSetOf<Long>()
+                                var count=0
+                                fun emitResponse(response:JSONObject?,source:String){
+                                    val a=response?.optJSONArray("candlesticks")?:return
+                                    for(j in 0 until a.length()){
+                                        val candle=a.optJSONObject(j)?:continue
+                                        val at=candle.optLong("end_period_ts",Long.MIN_VALUE)
+                                        if(at !in (m.close-900)..m.close || (m.close-at)%60L!=0L)continue
+                                        if(!seen.add(candle.toString()))continue
+                                        val bid=quote(candle,"yes_bid","close",m.archived)
+                                        val ask=quote(candle,"yes_ask","close",m.archived)
+                                        val status=if(!times.add(at))"DUPLICATE_MINUTE_OBSERVATION" else if(bid==null||ask==null||bid>ask)"INVALID_OR_MISSING_CLOSE" else if(at==m.close)"EXPIRY" else if(at==m.close-900)"OPEN_BOUNDARY" else "OBSERVED"
+                                        emit(KalshiRawHistoryExport.row(series,m.ticker,m.close,m.open.takeUnless{it=="MISSING"},m.settlementEpoch,
+                                            m.target.takeUnless{it=="MISSING"},m.result,candle,status,source){c,f,k->quote(c,f,k,m.archived)})
+                                        count++
+                                    }
+                                }
+                                emitResponse(p?.raw,"PRIMARY")
+                                if(prior!==p)emitResponse(prior?.raw,"PRIOR_BATCH")
+                                if(count==0)emit(KalshiRawHistoryExport.row(series,m.ticker,m.close,m.open.takeUnless{it=="MISSING"},m.settlementEpoch,
+                                    m.target.takeUnless{it=="MISSING"},m.result,null,reason+singleError,"NO_CANDLE"){_,_,_->null})
+                                for(left in 14 downTo 1){
+                                    val at=m.close-left*60L
+                                    if(at !in times)emit(KalshiRawHistoryExport.row(series,m.ticker,m.close,m.open.takeUnless{it=="MISSING"},m.settlementEpoch,
+                                        m.target.takeUnless{it=="MISSING"},m.result,JSONObject().put("end_period_ts",at),"MISSING_MINUTE","NO_CANDLE"){_,_,_->null})
+                                }
+                                exported.add(m.close)
+                            }
                             if(m.target=="MISSING")groupMissingTargets++
                             groupMissingOhlc+=p?.ohlcMissing?:0
                             if(reason=="OK"&&p!=null){
@@ -370,6 +402,11 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             errors.add(e.message?:e.javaClass.simpleName)
         }
         if(cancel())error("BACKTEST_CANCELLED")
+        rawRows?.let{emit->
+            for(t in expected)if(t !in exported){
+                emit(KalshiRawHistoryExport.row(series,"",t,null,null,null,null,null,audit[t]?:"NOT_ATTEMPTED","MISSING_SLOT"){_,_,_->null})
+            }
+        }
         valid.sortBy{it.index}
         collect?.invoke(valid.toList())
         val research=if(collect==null)KalshiPathResearch.report(valid,cancel,progress) else ""
