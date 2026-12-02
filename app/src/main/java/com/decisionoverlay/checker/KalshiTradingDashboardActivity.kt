@@ -231,7 +231,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Kalshi-hourly-quote-10-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Kalshi-hourly-40-to-48-10-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -352,7 +352,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("KALSHI 10-DAY 30→40")
+        val dialog=AlertDialog.Builder(this).setTitle("KALSHI 10-DAY 30→40 • ENTRY <49¢")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
