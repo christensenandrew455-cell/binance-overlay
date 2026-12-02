@@ -232,7 +232,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
 
     private fun saveBacktestReport(){
         val source=KalshiOvernightBacktestService.exportFile(this)?:return
-        val filename="Kalshi-nine-coin-10-day-raw-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+        val filename="Kalshi-four-coin-100-day-validation-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -309,7 +309,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 hint="Vercel password";isSingleLine=true
             }
             AlertDialog.Builder(this).setTitle("Authorize read-only Kalshi history")
-                .setMessage("10 days of one-minute Kalshi history for all nine crypto series. Raw CSV only; no strategy tests or live orders.")
+                .setMessage("100 independent days of BTC, BNB, ETH and DOGE minute bid/ask data, excluding the discovery sample. Compact CSV only; no live orders.")
                 .setView(field).setNegativeButton("Cancel",null)
                 .setPositiveButton("Run"){_,_->
                     val password=field.text.toString();field.text.clear()
@@ -343,7 +343,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("Kalshi • 9 coins • 10 days • Raw data",16f))
+        panel.addView(label("Kalshi • 4 coins • 100 days • Validation data",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -352,7 +352,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){if(resultText!=null)saveBacktestReport()}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("KALSHI • 10-DAY RAW HISTORY")
+        val dialog=AlertDialog.Builder(this).setTitle("KALSHI • 100-DAY VALIDATION DATA")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){

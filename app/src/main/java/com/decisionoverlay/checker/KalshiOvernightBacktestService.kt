@@ -21,8 +21,8 @@ class KalshiOvernightBacktestService:Service(){
         private const val CHANNEL="kalshi_overnight_backtest"
         private const val NOTIFICATION=4191
         private const val PREFS="overnight_backtest"
-        private const val REPORT="kalshi-nine-coin-10-day-raw-v1-summary.txt"
-        private const val EXPORT="kalshi-nine-coin-10-day-raw-v1.csv"
+        private const val REPORT="kalshi-four-coin-100-day-validation-v1-summary.txt"
+        private const val EXPORT="kalshi-four-coin-100-day-validation-v1.csv"
         private val busy=AtomicBoolean(false)
         fun running()=busy.get()
         fun progress(context:Context):String =
@@ -45,7 +45,7 @@ class KalshiOvernightBacktestService:Service(){
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this,CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Kalshi 10-day raw history")
+            .setContentTitle("Kalshi 100-day validation")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open).setOnlyAlertOnce(true)
@@ -74,7 +74,7 @@ class KalshiOvernightBacktestService:Service(){
             try{
                 if(ledger.status().active)error("Live trader is active")
                 val exportTmp=File(filesDir,EXPORT+".tmp")
-                val report=KalshiRawHistoryExport.run(File(filesDir,"kalshi-ten-day-quote-history-v1"),exportTmp,{cancelled.get()||ledger.status().active}){text->
+                val report=KalshiRawHistoryExport.runValidation(File(filesDir,"kalshi-ten-day-quote-history-v1"),exportTmp,{cancelled.get()||ledger.status().active}){text->
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
                     }
@@ -83,7 +83,7 @@ class KalshiOvernightBacktestService:Service(){
                     tmp.writeText(report,Charsets.UTF_8)
                     if(!tmp.renameTo(File(filesDir,REPORT)))error("Could not save summary")
                     if(!exportTmp.renameTo(File(filesDir,EXPORT)))error("Could not save CSV")
-                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial CSV saved; tap BACKTEST, then DOWNLOAD." else "Kalshi 10-day raw history report saved. Open the app and tap BACKTEST, then DOWNLOAD."
+                    finalStatus=if(report.contains("PARTIAL COVERAGE")) "Partial CSV saved; tap BACKTEST, then DOWNLOAD." else "Kalshi 100-day validation report saved. Open the app and tap BACKTEST, then DOWNLOAD."
                 }
             }catch(e:Exception){
                 finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)
