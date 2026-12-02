@@ -231,7 +231,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Binance-nine-coin-full-timing-100-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Binance-nine-coin-hourly-stop-loss-100-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -258,7 +258,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
-    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes the entire coin, hour, entry minute, side and movement duration comparison.]"
+    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes all stop thresholds, coin results and sample splits.]"
     private fun upgradeApiTier(){
         if(!unlocked||authorizingHistory||authorizingStart||ledger.status().active||KalshiOvernightBacktestService.running()){
             Toast.makeText(this,"Stop the trader and backtest before upgrading.",Toast.LENGTH_LONG).show()
@@ -325,7 +325,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("BINANCE NINE-COIN FULL TIMING")
+        val dialog=AlertDialog.Builder(this).setTitle("BINANCE HOURLY STOP-LOSS")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
