@@ -14,7 +14,8 @@ class KalshiHourlyQuoteResearchTest {
         assertEquals(1,s.first.size)
         assertEquals(40.0,s.first.single().ask,0.0)
         assertTrue(KalshiHourlyQuoteResearch.atLimit(s.first.single()))
-        assertFalse(KalshiHourlyQuoteResearch.atLimit(s.all.last()))
+        assertTrue(KalshiHourlyQuoteResearch.atLimit(s.all.last()))
+        assertFalse(KalshiHourlyQuoteResearch.atLimit(s.all.last().copy(ask=49.0)))
         assertTrue(KalshiHourlyQuoteResearch.scan("BNB",listOf(market(30.0,40.0)),close).all.isEmpty())
         assertTrue(KalshiHourlyQuoteResearch.scan("BTC",listOf(market(25.0,45.0)),close).all.isEmpty())
     }
@@ -41,5 +42,41 @@ class KalshiHourlyQuoteResearchTest {
         val s=KalshiHourlyQuoteResearch.simulate(listOf(a,b))
         assertEquals(2,s.trades);assertEquals(1,s.peakOpen)
         assertEquals(12915L,s.balance)
+    }
+
+    @Test fun laterEligibleCrossingSurvivesMissedFirstEntry(){
+        val s=KalshiHourlyQuoteResearch.scan("BTC",listOf(market(30.0,52.0,25.0,46.0)),close)
+        assertEquals(2,s.all.size)
+        assertFalse(KalshiHourlyQuoteResearch.atLimit(s.first.single()))
+        assertEquals(46.0,KalshiHourlyQuoteResearch.firstEligible(s.all).single().ask,0.0)
+    }
+    @Test fun variablePriceAndFeeFitBudget(){
+        val s=KalshiHourlyQuoteResearch
+        val a=s.scan("BTC",listOf(market(30.0,48.99)),close).first.single()
+        assertTrue(s.atLimit(a))
+        assertFalse(s.atLimit(a.copy(ask=49.0)))
+        assertEquals(20,s.contracts(1000,4800))
+        assertEquals(35L,s.fee(20,4800))
+        assertEquals(995L,s.cost(20,4800))
+        assertTrue(s.cost(21,4800)>1000L)
+        for(p in 4000..4899){
+            val n=s.contracts(5000,p)
+            assertTrue(s.cost(n,p)<=5000L)
+            assertTrue(s.cost(n+1,p)>5000L)
+        }
+    }
+    @Test fun fullReplayDoesNotStopAtHalfBalance(){
+        val s=KalshiHourlyQuoteResearch
+        val losses=(0..19).map{i->
+            val at=close+i*900L-120L
+            KalshiHourlyQuoteResearch.Signal("BTC",i,at,at+120,at+124,true,false,48.0)
+        }
+        val full=s.simulate(losses)
+        val locked=s.simulate(losses,applyDrawdownLock=true)
+        assertEquals(20,full.trades)
+        assertFalse(full.locked)
+        assertTrue(locked.locked)
+        assertTrue(locked.trades<full.trades)
+        assertTrue(full.balance<locked.balance)
     }
 }

@@ -4,7 +4,7 @@ import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
-import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Actual Kalshi historical asks and official outcome; fill and fee simulation only. */
 internal object KalshiHourlyQuoteResearch {
@@ -45,26 +45,42 @@ internal object KalshiHourlyQuoteResearch {
         }
         return Scan(all,first,conflicts)
     }
-    internal fun atLimit(s:Signal)=abs(s.ask-40.0)<1e-7
+    internal fun priceUnits(s:Signal)=(s.ask*100.0).roundToInt()
+    internal fun atLimit(s:Signal)=s.ask.isFinite() && priceUnits(s) in 4000..4899
+    // All values are integer cents except priceUnits (hundredths of a cent).
+    private fun ceilDiv(n:Long,d:Long)=(n+d-1)/d
+    internal fun principal(count:Int,p:Int)=ceilDiv(count.toLong()*p,100L)
+    internal fun cost(count:Int,p:Int)=principal(count,p)+fee(count,p)
+    internal fun contracts(stake:Long,p:Int):Int{
+        require(p in 4000..4899)
+        var n=(stake.coerceIn(0,5000)*100/p).toInt()
+        while(n>0&&cost(n,p)>stake)n--
+        return n
+    }
+    internal fun firstEligible(signals:List<Signal>):List<Signal> =
+        signals.filter(::atLimit).groupBy{it.coin to it.index}.values.mapNotNull{group->
+            val at=group.minOf{it.at}
+            group.filter{it.at==at}.singleOrNull()
+        }
     internal fun budget(equity:Long,cash:Long)=minOf(5000L,equity.coerceAtLeast(0)/10,cash.coerceAtLeast(0))
-    internal fun fee(count:Int):Long=(168L*count+99L)/100L
+    internal fun fee(count:Int,p:Int=4000):Long=ceilDiv(7L*count*p*(10000L-p),100000000L)
     data class Result(val balance:Long,val trades:Int,val wins:Int,val skipped:Int,val fees:Long,
         val maxDrawdown:Double,val peakOpen:Int,val missingSettlement:Int,val locked:Boolean,val rows:List<String>)
-    private data class Position(val signal:Signal,val count:Int,val cost:Long,val settled:Long)
+    private data class Position(val signal:Signal,val count:Int,val cost:Long,val settled:Long,val principal:Long)
     /** Book equity = cash plus unreleased position principal; fees expensed at entry. No unsettled profits are spent.
      * Missing settlement timestamps use explicit sensitivity assumption, not fabricated official times.
      */
-    internal fun simulate(signals:List<Signal>,fallbackDelay:Long=900L):Result{
+    internal fun simulate(signals:List<Signal>,fallbackDelay:Long=900L,applyDrawdownLock:Boolean=false):Result{
         var cash=10000L;var anchor=10000L;var peak=10000L;var dd=0.0
         var trades=0;var wins=0;var skipped=0;var fees=0L;var peakOpen=0;var missing=0;var locked=false
         val rows=mutableListOf<String>()
         val positions=mutableListOf<Position>()
-        fun equity()=cash+positions.sumOf{it.count*40L}
+        fun equity()=cash+positions.sumOf{it.principal}
         fun track(){
             val e=equity()
             peak=maxOf(peak,e);dd=maxOf(dd,100.0*(peak-e)/peak)
             while(anchor<=Long.MAX_VALUE/2&&e>=anchor*2)anchor*=2
-            if(e<=anchor/2)locked=true
+            if(applyDrawdownLock&&e<=anchor/2)locked=true
         }
         fun release(at:Long){
             val due=positions.filter{it.settled<=at}.sortedBy{it.settled}
@@ -79,23 +95,25 @@ internal object KalshiHourlyQuoteResearch {
         // Deterministic alphabetical ordering of simultaneous signals, no future outcomes used.
         for(s in signals.sortedWith(compareBy<Signal>{it.at}.thenBy{it.coin}.thenBy{it.yes})){
             release(s.at);track()
-            if(locked){skipped++;continue}
+            if(locked||!atLimit(s)){skipped++;continue}
             val stake=budget(equity(),cash)
-            val n=(stake/42L).toInt()
+            val p=priceUnits(s)
+            val n=contracts(stake,p)
             if(n<=0){skipped++;continue}
-            val f=fee(n);val cost=n*40L+f
+            val principal=principal(n,p)
+            val f=fee(n,p);val cost=principal+f
             check(cost<=stake)
             val before=cash
             cash-=cost;fees+=f
             trades++;if(s.won)wins++
             if(s.settle==null)missing++
             val settled=s.settle?:s.close+fallbackDelay
-            positions.add(Position(s,n,cost,settled))
+            positions.add(Position(s,n,cost,settled,principal))
             peakOpen=maxOf(peakOpen,positions.size)
             track()
             rows.add(listOf(s.coin,Instant.ofEpochSecond(s.at),Instant.ofEpochSecond(s.close),
                 Instant.ofEpochSecond(settled),s.settle!=null,if(s.yes)"YES" else "NO",
-                n,money(stake),money(before),money(cost),money(f),s.won,money(if(s.won)n*100L-cost else -cost)).joinToString(","))
+                fmt(p/100.0),n,money(stake),money(before),money(cost),money(f),s.won,money(if(s.won)n*100L-cost else -cost)).joinToString(","))
         }
         release(Long.MAX_VALUE)
         return Result(cash,trades,wins,skipped,fees,dd,peakOpen,missing,locked,rows)
@@ -122,8 +140,11 @@ internal object KalshiHourlyQuoteResearch {
         }
         val all=scans.values.flatMap{it.all}
         val first=scans.values.flatMap{it.first}
-        val fill=first.filter(::atLimit)
+        val fill=all.filter(::atLimit)
+        val firstFill=firstEligible(all)
         val result=simulate(fill)
+        val firstResult=simulate(firstFill)
+        val lockedResult=simulate(fill,applyDrawdownLock=true)
         val fast=simulate(fill,0)
         return buildString{
             appendLine("KALSHI ACTUAL QUOTES — 10-DAY HOURLY 30->40 BACKTEST")
@@ -131,20 +152,26 @@ internal object KalshiHourlyQuoteResearch {
             appendLine("Coverage=${coverage.values.sum()}/${coins.size*SLOTS}; missing markets excluded; daily frequency divided by 10 calendar-day equivalents.")
             if(coverage.values.any{it!=SLOTS})appendLine("PARTIAL COVERAGE: see data audits; no invented quotes.")
             appendLine("SOURCE: Kalshi API only, YES ask close and NO ask = 100 minus YES bid close; official YES/NO outcomes. No Binance requests. This is a different signal source from the Binance chart score.")
-            appendLine("ENTRY: earlier completed minute touches/crosses 30c; upward crossing into 40c within 1..13 elapsed minutes. Use completed-minute samples only, no same-candle anchor/entry. First qualifying attempt per coin-market; tied first sides omitted. If observed ask exceeds 40c, count as missed, not a 40c fill. Exact 40c close is a hypothetical full fill, not verified depth or execution.")
-            appendLine("BANKROLL: one shared $100 starting cash; 10% current book equity (cash plus open position principal, fees expensed immediately) or available cash, capped $50 incl. fees. Whole contracts sized conservatively at 42c each; standard 1.68c fee per contract at 40c rounded UP per order to a cent; no settlement fee modeled. Hold to settlement, no trade stop. Existing 50% drawdown lock modeled using book equity and doubling anchor.")
+            appendLine("ENTRY: earlier completed minute touches/crosses 30c; upward crossing into 40c within 1..13 elapsed minutes. Use completed-minute samples only, no same-candle anchor/entry. Every qualifying upward crossing is counted, including repeated entries. Accept observed close ask from 40c to strictly below 49c at its actual recorded price; 49c and higher are skipped. Later qualifying entries can still be accepted. No unobserved 40c fill inferred from candle range; no actual execution or depth verified.")
+            appendLine("BANKROLL: one shared $100 starting cash; 10% current book equity (cash plus open position principal, fees expensed immediately) or available cash, capped $50 incl. fees. Whole contracts sized to actual observed ask plus standard taker fee 0.07*C*P*(1-P), rounded up to a cent per order; principal rounded up to a cent per order. Hold to settlement, no trade stop. Main replay continues all ten days while affordable; separate scenario preserves existing 50% drawdown lock with doubling anchor. Repeated entries may increase total exposure.")
             appendLine("Use reported settlement_ts when available, otherwise assume close +15 minutes; second scenario assumes immediate expiry settlement for missing timestamps only. Cash not reused before release. No mark-to-market, shard allocation, order depth or network delay modeled. All balances hypothetical.")
             appendLine("ALL SIGNALS: "+stats(all))
             appendLine("FIRST ATTEMPTS: "+stats(first)+" conflicting_first=${scans.values.sumOf{it.conflicts}}")
-            appendLine("AT 40c LIMIT: "+stats(fill)+" above_limit_missed=${first.size-fill.size}")
-            appendLine("SHARED BANKROLL: "+result.summary())
+            appendLine("AT 40c TO BELOW 49c: "+stats(fill)+" above_limit_missed=${all.size-fill.size}")
+            appendLine("FIRST ELIGIBLE PER MARKET: "+stats(firstFill))
+            appendLine("SHARED BANKROLL ALL ELIGIBLE NO DRAWDOWN LOCK: "+result.summary())
+            appendLine("SHARED BANKROLL FIRST ELIGIBLE PER MARKET: "+firstResult.summary())
+            appendLine("SHARED BANKROLL WITH EXISTING DRAWDOWN LOCK: "+lockedResult.summary())
+            appendLine("=== ENTRY PRICE BREAKDOWN ===")
+            for(p in 40..48)appendLine("$p to below ${p+1}c "+stats(fill.filter{priceUnits(it)/100==p}))
             appendLine("MISSING TIMESTAMP ZERO-DELAY SENSITIVITY: "+fast.summary())
             appendLine("=== PER COIN ===")
             for((coin,s) in scans){
                 appendLine("$coin complete=${coverage[coin]}/$SLOTS hours=${BinanceFullTimingResearch.hourlySchedule[coin].orEmpty().sorted()}")
                 appendLine("  ALL "+stats(s.all))
                 appendLine("  FIRST "+stats(s.first)+" conflicts=${s.conflicts}")
-                appendLine("  AT LIMIT "+stats(s.first.filter(::atLimit)))
+                appendLine("  AT LIMIT ALL "+stats(s.all.filter(::atLimit)))
+                appendLine("  AT LIMIT FIRST ELIGIBLE "+stats(firstEligible(s.all)))
             }
             appendLine("=== DAILY SIGNALS (24h windows from sample start, UTC) ===")
             for(day in 0..9){
@@ -153,7 +180,7 @@ internal object KalshiHourlyQuoteResearch {
                 appendLine("${Instant.ofEpochSecond(from)} hits=${group.size} wins=${group.count{it.won}} losses=${group.count{!it.won}}")
             }
             appendLine("=== SIMULATED ORDER LEDGER ===")
-            appendLine("coin,entry_utc,close_utc,release_utc,official_settlement_timestamp,side,contracts,budget_USD,cash_before_USD,cost_USD,fee_USD,won,net_USD")
+            appendLine("coin,entry_utc,close_utc,release_utc,official_settlement_timestamp,side,entry_cents,contracts,budget_USD,cash_before_USD,cost_USD,fee_USD,won,net_USD")
             result.rows.forEach{appendLine(it)}
             appendLine("=== DATA AUDITS ===");append(audits)
         }
