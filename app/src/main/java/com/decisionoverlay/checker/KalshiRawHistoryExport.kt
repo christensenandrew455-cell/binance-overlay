@@ -6,6 +6,8 @@ import okhttp3.Request
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.Writer
+import org.json.JSONArray
 import java.io.File
 import java.io.IOException
 import java.time.Instant
@@ -37,7 +39,21 @@ internal object KalshiHistoryAuth {
     }
 }
 
-internal class KalshiRawHistoryExport(private val series:String) {
+internal object TenDayCoins {
+    fun closes(now:Instant):LongRange {
+        val midnight=now.truncatedTo(java.time.temporal.ChronoUnit.DAYS).epochSecond
+        return (midnight-10*86400+900)..midnight
+    }
+
+    fun series(catalog:JSONArray):List<String> {
+        val contests=setOf("KXCRYPTOCOMP15M","KXCRYPTOLEAD15M")
+        return (0 until catalog.length()).map { catalog.getJSONObject(it).getString("ticker") }
+            .filter { it.matches(Regex("KX[A-Z0-9]{1,16}15M")) && it !in contests }
+            .distinct().sorted().also { require(it.isNotEmpty()) { "No 15-minute coin series returned" } }
+    }
+}
+
+internal class KalshiRawHistoryExport {
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
     private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean,val settlementEpoch:Long?)
     private companion object {
@@ -111,7 +127,7 @@ internal class KalshiRawHistoryExport(private val series:String) {
         }
         error("Kalshi request failed")
     }
-    private fun list(path:String,archived:Boolean,first:Long,last:Long,cancel:()->Boolean,progress:(String)->Unit):List<Market>{
+    private fun list(series:String,path:String,archived:Boolean,first:Long,last:Long,cancel:()->Boolean,progress:(String)->Unit):List<Market>{
         val result=linkedMapOf<String,Market>()
         val seen=hashSetOf<String>()
         var cursor=""
@@ -163,31 +179,64 @@ internal class KalshiRawHistoryExport(private val series:String) {
         return quotes
     }
 
-    fun export(first:Long,last:Long,destination:File,cancel:()->Boolean,progress:(String)->Unit):String {
+    fun export(series:String?,first:Long,last:Long,destination:File,cancel:()->Boolean,progress:(String)->Unit):String {
+        val coins=if(series==null) TenDayCoins.series(get("/series?category=Crypto",cancel,progress).getJSONArray("series")) else listOf(series)
         val cutoff=Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond
-        val query="series_ticker=$series&limit=1000"
-        val markets=mutableListOf<Market>()
-        markets+=list("/markets?$query&min_close_ts=${first-1}&max_close_ts=${last+1}",false,first,last,cancel,progress)
-        if(first<=cutoff) markets+=list("/historical/markets?$query",true,first,last,cancel,progress)
-        val selected=markets.distinctBy{it.ticker}.sortedBy{it.close}
-        var complete=0
+        val reports=mutableListOf<String>()
         destination.bufferedWriter().use { out ->
-            val minutes=14 downTo 1
             out.appendLine((listOf("series","market_close_epoch","settlement_epoch","official_result","status")+
-                minutes.flatMap{listOf("yes_bid_${it}_c","yes_ask_${it}_c")}).joinToString(","))
-            for((index,market) in selected.withIndex()){
-                if(cancel())error("BACKTEST_CANCELLED")
-                progress("$series • market ${index+1} of ${selected.size}")
-                val path=if(market.archived) "/historical/markets/${market.ticker}/candlesticks"
-                    else "/series/$series/markets/${market.ticker}/candlesticks"
-                val candles=get("$path?start_ts=${market.close-900}&end_ts=${market.close}&period_interval=1",cancel,progress).getJSONArray("candlesticks")
-                val quotes=minuteQuotes(candles,market.close,market.archived)
-                val status=if(quotes.size==14){complete++;"COMPLETE"}else "MISSING_OR_INCOMPLETE"
-                val row=listOf(series,market.close,market.settlementEpoch,market.result,status)+
-                    minutes.flatMap{listOf(quotes[it]?.first,quotes[it]?.second)}
-                out.appendLine(row.joinToString(","){it?.toString().orEmpty()})
+                (14 downTo 1).flatMap{listOf("yes_bid_${it}_c","yes_ask_${it}_c")}).joinToString(","))
+            for((i,coin) in coins.withIndex()){
+                reports+=writeSeries(coin,first,last,cutoff,series==null,out,cancel){ message ->
+                    progress("${i+1}/${coins.size} • $coin • $message")
+                }
             }
         }
-        return "$series • ${Instant.ofEpochSecond(first)} to ${Instant.ofEpochSecond(last)}\n$complete of ${selected.size} returned settled markets have all 14 minute quotes."
+        return "Market closes: ${Instant.ofEpochSecond(first)} through ${Instant.ofEpochSecond(last)}\n"+reports.joinToString("\n")
+    }
+
+    private fun writeSeries(series:String,first:Long,last:Long,cutoff:Long,allCoins:Boolean,out:Writer,
+                            cancel:()->Boolean,progress:(String)->Unit):String {
+        val query="series_ticker=$series&limit=1000"
+        val markets=list(series,"/markets?$query&min_close_ts=${first-1}&max_close_ts=${last+1}",false,first,last,cancel,progress).toMutableList()
+        if(first<=cutoff) markets+=list(series,"/historical/markets?$query",true,first,last,cancel,progress)
+        val selected=markets.distinctBy{it.ticker}.sortedBy{it.close}
+        val byClose=selected.groupBy{it.close}
+        if(allCoins) require(byClose.all{(close,rows)->close%900L==0L && rows.size==1}) { "Ambiguous 15-minute market schedule for $series" }
+        val closes=if(allCoins) (first..last step 900L).toList() else byClose.keys.toList()
+        var complete=0
+        var missing=0
+        // Sixteen adjacent slots stay within the bridge's batch candle limit.
+        for(group in closes.groupBy{it/(16*900L)}.values){
+            if(cancel())error("BACKTEST_CANCELLED")
+            val recent=group.flatMap{byClose[it].orEmpty()}.filterNot{it.archived}
+            val batch=mutableMapOf<String,JSONArray>()
+            for(chunk in recent.chunked(16)){
+                val ids=chunk.joinToString(","){it.ticker}
+                val path="/markets/candlesticks?market_tickers=$ids&start_ts=${chunk.first().close-900}&end_ts=${chunk.last().close}&period_interval=1"
+                val data=get(path,cancel,progress).getJSONArray("markets")
+                for(i in 0 until data.length()){
+                    val entry=data.getJSONObject(i)
+                    require(batch.put(entry.getString("market_ticker"),entry.getJSONArray("candlesticks"))==null) { "Duplicate candle response" }
+                }
+            }
+            for(close in group){
+                val matches=byClose[close].orEmpty()
+                if(matches.isEmpty()){
+                    missing++
+                    out.appendLine((listOf(series,close,"","","MISSING_MARKET")+List(28){""}).joinToString(","))
+                }
+                for(m in matches){
+                    val candles=if(m.archived) get("/historical/markets/${m.ticker}/candlesticks?start_ts=${close-900}&end_ts=$close&period_interval=1",cancel,progress).getJSONArray("candlesticks")
+                        else batch[m.ticker]?:JSONArray()
+                    val quotes=minuteQuotes(candles,close,m.archived)
+                    val status=if(quotes.size==14){complete++;"COMPLETE"}else "MISSING_OR_INCOMPLETE"
+                    val row=listOf(series,close,m.settlementEpoch,m.result,status)+(14 downTo 1).flatMap{listOf(quotes[it]?.first,quotes[it]?.second)}
+                    out.appendLine(row.joinToString(","){it?.toString().orEmpty()})
+                }
+            }
+            progress("Read through ${Instant.ofEpochSecond(group.last())}")
+        }
+        return "$series • $complete complete, ${selected.size-complete} incomplete, $missing missing"
     }
 }

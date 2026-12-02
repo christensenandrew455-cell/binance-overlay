@@ -280,9 +280,21 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             val from=input("First UTC date (YYYY-MM-DD)")
             val through=input("Last UTC date (YYYY-MM-DD)")
             val dialog=AlertDialog.Builder(this).setTitle("Export Kalshi history")
-                .setView(form).setNegativeButton("Cancel",null).setPositiveButton("Run",null).create()
+                .setMessage("Choose ALL COINS for the previous ten full UTC days, or enter a custom series and dates below.")
+                .setView(form).setNegativeButton("Cancel",null).setPositiveButton("ALL COINS",null)
+                .setNeutralButton("Custom run",null).create()
             dialog.setOnShowListener{
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+                    if(!unlocked || authorizingStart || ledger.status().active || service.running())return@setOnClickListener
+                    val closes=TenDayCoins.closes(java.time.Instant.now())
+                    try {
+                        service.launch(this,null,closes.first,closes.last)
+                        dialog.dismiss()
+                        showOvernightBacktest()
+                        refresh()
+                    } catch(e:Exception){Toast.makeText(this,"Could not start backtest",Toast.LENGTH_LONG).show()}
+                }
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener{
                     val series=ticker.text.toString().trim().uppercase(java.util.Locale.US)
                     if(!series.matches(Regex("KX[A-Z0-9]{1,16}15M"))){ticker.error="Enter a 15-minute series ticker";return@setOnClickListener}
                     val start=runCatching{java.time.LocalDate.parse(from.text.toString().trim())}.getOrNull()

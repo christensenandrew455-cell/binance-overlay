@@ -28,7 +28,7 @@ class KalshiOvernightBacktestService:Service(){
         @Volatile private var active:AtomicBoolean?=null
         fun running()=active!=null
         fun cancel()=synchronized(lock){active?.set(true)}
-        fun launch(context:Context,series:String,first:Long,last:Long){
+        fun launch(context:Context,series:String?,first:Long,last:Long){
             synchronized(lock){
                 if(active!=null)return
                 active=AtomicBoolean(false)
@@ -74,7 +74,7 @@ class KalshiOvernightBacktestService:Service(){
         if(intent==null || cancelled==null){stopSelf(startId);return START_NOT_STICKY}
         if(worker===cancelled)return START_NOT_STICKY
         worker=cancelled
-        val series=intent.getStringExtra("series").orEmpty()
+        val series=intent.getStringExtra("series")
         val first=intent.getLongExtra("first",0)
         val last=intent.getLongExtra("last",0)
         if(Build.VERSION.SDK_INT>=26)
@@ -101,7 +101,7 @@ class KalshiOvernightBacktestService:Service(){
                 if(ledger.status().active)error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
                 KalshiHistoryAuth.authorize()
-                val report=KalshiRawHistoryExport(series).export(first,last,exportTmp,{cancelled.get()||ledger.status().active}){text->
+                val report=KalshiRawHistoryExport().export(series,first,last,exportTmp,{cancelled.get()||ledger.status().active}){text->
                     setProgress(this,text)
                     runCatching{manager.notify(NOTIFICATION,note(text,true))}
                 }

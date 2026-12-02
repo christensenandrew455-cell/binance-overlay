@@ -244,6 +244,7 @@ function historyPath(raw){
   const ticker=/^KX[A-Z0-9]{1,16}15M-[A-Z0-9-]{1,80}$/;
   const only=(keys)=>[...p.keys()].every(k=>keys.includes(k));
   const integer=(k)=>/^\d{1,12}$/.test(p.get(k)||"");
+  if(path==="/series")return query==="category=Crypto"?raw:null;
   if(path==="/historical/cutoff")return query===""?path:null;
   if(path==="/markets"||path==="/historical/markets"){
     if(!only(["series_ticker","limit","min_close_ts","max_close_ts","cursor"])||
