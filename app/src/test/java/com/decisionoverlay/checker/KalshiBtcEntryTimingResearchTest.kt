@@ -77,4 +77,30 @@ class KalshiBtcEntryTimingResearchTest {
         assertTrue(lines.any{it.startsWith("BASELINE hold to settlement,0,TRAIN,70,2,2,")})
         assertTrue(report.contains("TOP 20 TRAINING-ONLY RANKING"))
     }
+
+    @Test fun takeProfitGridUsesSameFirstTouchAndActualLaterBid(){
+        fun q(left:Int,bid:Double,ask:Double)=Kalshi40Research.Quote(left,bid,ask,null,null)
+        val end=Instant.parse("2026-12-01T15:15:00Z").epochSecond
+        val slots=KalshiBtcEntryTimingResearch.VALIDATION_SLOTS
+        val markets=listOf(0,70*96).map{idx->
+            val close=end-(slots-1-idx)*900L
+            Kalshi40Research.Market(idx,false,listOf(q(6,49.0,50.0),q(5,29.0,30.0),q(4,65.0,66.0),q(3,10.0,11.0)),close+4)
+        }
+        val source=KalshiBtcTrailingResearch
+        val t=source.entries(markets,end,30,slots=slots).trades.first()
+        val cfg=KalshiBtcTrailingResearch.Config(30,40,60)
+        assertEquals(6500,source.exit(t,cfg).price)
+        assertEquals("TAKE",source.exit(t,cfg).reason)
+        val report=KalshiBtcEntryTimingResearch.takeProfitReport(markets,end,{false},{})
+        val lines=report.lines()
+        val train=lines.first{it.startsWith("FIRST_TOUCH_EXACTLY_5,40,60,TRAIN,")}
+        val holdout=lines.first{it.startsWith("FIRST_TOUCH_EXACTLY_5,40,60,HOLDOUT,")}
+        assertEquals("1",train.split(",")[10])
+        assertEquals("1",holdout.split(",")[10])
+        assertEquals(String.format(java.util.Locale.US,"%.2f",(source.simulate(listOf(t),cfg).end-10000L)/100.0),train.split(",")[13])
+        assertTrue(lines.any{it.startsWith("FIRST_TOUCH_EXACTLY_5,40,0,ALL,100,2,0,")})
+        assertTrue(lines.any{it.startsWith("ORIGINAL_FIRST_TOUCH_13_TO_7,40,60,ALL,100,0,0,")})
+        assertTrue(lines.any{it.startsWith("FIRST_TOUCH_EXACTLY_5,0,31,TRAIN,")})
+        assertTrue(lines.any{it.startsWith("FIRST_TOUCH_EXACTLY_5,40,99,HOLDOUT,")})
+    }
 }
