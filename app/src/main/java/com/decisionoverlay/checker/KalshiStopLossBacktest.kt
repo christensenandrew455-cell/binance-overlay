@@ -14,18 +14,24 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
 
 /** Public Kalshi GET endpoints only. No credentials, order calls or live changes. */
 internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M"){
     private val zone=ZoneId.of("America/New_York")
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
     // One shared public-API pacing gate across all workers and all coin scans.
-    // Start at 4 requests/sec, slow down on 429, honor the server cooldown.
+    // Ramp from 4 to at most 50 requests/sec on successful responses.
+    // Public limits are not published; honor backoff rather than bypass it.
     private companion object {
-        const val WORKERS=4
+        const val WORKERS=50
+        const val MIN_SPACING=20L
+        const val MAX_SPACING=4000L
         val gate=Any()
         var nextRequest=0L
         var spacing=250L
+        var successes=0
+        var blockedUntil=0L
         fun acquire(cancel:()->Boolean){
             while(true){
                 if(cancel()||Thread.currentThread().isInterrupted)error("BACKTEST_CANCELLED")
@@ -35,13 +41,30 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                     else nextRequest-now
                 }
                 if(wait==0L)return
-                Thread.sleep(minOf(wait,200L))
+                Thread.sleep(minOf(wait,50L))
             }
         }
+        fun success(){
+            synchronized(gate){
+                if(SystemClock.elapsedRealtime()<blockedUntil)return
+                successes++
+                if(successes>=32){
+                    spacing=(spacing*4/5).coerceAtLeast(MIN_SPACING)
+                    successes=0
+                }
+            }
+        }
+        fun rateText()=synchronized(gate){"%.1f".format(Locale.US,1000.0/spacing)}
         fun defer(ms:Long,rateLimited:Boolean){
             synchronized(gate){
-                if(rateLimited)spacing=(spacing*2).coerceAtMost(4000L)
-                nextRequest=maxOf(nextRequest,SystemClock.elapsedRealtime()+ms)
+                val now=SystemClock.elapsedRealtime()
+                if(rateLimited){
+                    // In-flight requests can all get 429 together. Reduce once per cooldown.
+                    if(now>=blockedUntil)spacing=(spacing*2).coerceAtMost(MAX_SPACING)
+                    successes=0
+                    blockedUntil=maxOf(blockedUntil,now+ms)
+                }
+                nextRequest=maxOf(nextRequest,now+ms)
             }
         }
     }
@@ -51,9 +74,19 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             acquire(cancel)
             try{
                 http.newCall(Request.Builder().url("https://external-api.kalshi.com/trade-api/v2"+path).build()).execute().use{r->
-                    if(r.isSuccessful)return JSONObject(r.body?.string().orEmpty())
+                    if(r.isSuccessful){
+                        val data=JSONObject(r.body?.string().orEmpty())
+                        success()
+                        return data
+                    }
                     if(r.code!=429&&r.code !in 500..599&&r.code!=408)error("Kalshi HTTP "+r.code)
-                    val retry=if(r.code==429)(r.header("Retry-After")?.toLongOrNull()?:60L).coerceAtLeast(2L) else (2L shl attempt)
+                    val retry=if(r.code==429){
+                        val header=r.header("Retry-After")
+                        val delay=header?.toLongOrNull() ?: header?.let{
+                            runCatching{java.time.ZonedDateTime.parse(it,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()-Instant.now().epochSecond}.getOrNull()
+                        }
+                        (delay ?: (2L shl attempt)).coerceAtLeast(2L)
+                    } else (2L shl attempt)
                     defer(retry.coerceAtMost(Long.MAX_VALUE/2000)*1000,r.code==429)
                     if(attempt==3)error("Kalshi HTTP "+r.code)
                     progress("Kalshi retry ${attempt+2}/4 in ${retry}s")
@@ -183,7 +216,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             found=chosen.size
             // Recent markets use the existing 25-market / 375-minute limit
             // (25*375=9375 periods). Archive endpoint takes one ticker; run
-            // four independent groups concurrently, not one blocking request at a time.
+            // independent groups concurrently, continuously refilling available workers.
             val groups=mutableListOf<List<Market>>()
             var idx=0
             while(idx<chosen.size){
@@ -197,10 +230,10 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                 val audit:Map<Long,String>,val errors:List<String>,val fallback:Int,val recovered:Int,
                 val missingTargets:Int,val missingOhlc:Int)
             val pool=Executors.newFixedThreadPool(WORKERS)
+            val completion=ExecutorCompletionService<GroupResult>(pool)
             try{
-                for(wave in groups.chunked(WORKERS)){
-                    if(cancel())error("BACKTEST_CANCELLED")
-                    val futures=wave.map{group->pool.submit(Callable{
+                fun submit(group:List<Market>){
+                    completion.submit(Callable{
                         val first=group.first()
                         val groupValid=mutableListOf<Kalshi40Research.Market>()
                         val groupAudit=linkedMapOf<Long,String>()
@@ -243,15 +276,25 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                         }
 
                         GroupResult(group.size,groupValid,groupAudit,groupErrors,groupFallback,groupRecovered,groupMissingTargets,groupMissingOhlc)
-                    })}
-                    // Consume in chronological group order; workers never mutate report state.
-                    for(future in futures){
-                        val r=future.get()
-                        attempted+=r.attempted;valid.addAll(r.valid);audit.putAll(r.audit);errors.addAll(r.errors)
-                        fallback+=r.fallback;recovered+=r.recovered;missingTargets+=r.missingTargets;missingOhlc+=r.missingOhlc
+                    })
+                }
+                var submitted=0
+                var finished=0
+                var lastProgress=0L
+                while(submitted<minOf(WORKERS,groups.size))submit(groups[submitted++])
+                while(finished<groups.size){
+                    if(cancel())error("BACKTEST_CANCELLED")
+                    val future=completion.poll(200,TimeUnit.MILLISECONDS)?:continue
+                    val r=future.get()
+                    finished++
+                    attempted+=r.attempted;valid.addAll(r.valid);audit.putAll(r.audit);errors.addAll(r.errors)
+                    fallback+=r.fallback;recovered+=r.recovered;missingTargets+=r.missingTargets;missingOhlc+=r.missingOhlc
+                    if(submitted<groups.size)submit(groups[submitted++])
+                    val now=SystemClock.elapsedRealtime()
+                    if(now-lastProgress>=1000||finished==groups.size){
+                        progress("Kalshi $series • $WORKERS workers • target ${rateText()} req/s • $attempted/$found markets • ${valid.size}/$slotCount complete")
+                        lastProgress=now
                     }
-                    val mode=if(wave.all{it.first().archived})"archive parallel" else "batched"
-                    progress("Kalshi $series • $mode • $attempted/$found markets • ${valid.size}/$slotCount complete • $recovered recovered")
                 }
             }finally{
                 pool.shutdownNow()
@@ -259,6 +302,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             }
         }catch(e:Exception){errors.add(e.message?:e.javaClass.simpleName)}
         if(cancel())error("BACKTEST_CANCELLED")
+        valid.sortBy{it.index}
         collect?.invoke(valid.toList())
         val research=if(collect==null)KalshiPathResearch.report(valid,cancel,progress) else ""
         return buildString{
