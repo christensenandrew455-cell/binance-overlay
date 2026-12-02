@@ -32,6 +32,30 @@ internal object KalshiHistoryAuth {
         if(bearer!=null)b.header("Authorization","Bearer $bearer")
         return b.build()
     }
+    fun upgrade(password:String):String {
+        val request=post(JSONObject().put("action","upgrade_api_tier").put("password",password))
+        // Do not retry the account mutation automatically after an uncertain response.
+        val response=client.newBuilder().retryOnConnectionFailure(false)
+            .callTimeout(60,TimeUnit.SECONDS).build().newCall(request).execute().use{r->
+            if(!r.isSuccessful)error("UPGRADE_HTTP_"+r.code)
+            JSONObject(r.body?.string().orEmpty())
+        }
+        val granted=response.optBoolean("granted",false)
+        val limits=response.optJSONObject("limits")
+        val tier=limits?.optString("usage_tier")?.takeIf{it in setOf("basic","advanced","expert","premier","paragon","prime","prestige")} ?: "unverified"
+        val refill=limits?.optJSONObject("read")?.optDouble("refill_rate",0.0)?:0.0
+        val cap=if(refill.isFinite()&&refill>0.0)1000.0/targetSpacing(refill) else 0.0
+        val result=if(granted)"Advanced grant confirmed." else "Upgrade not granted (not eligible or forbidden)."
+        return result+"\nEffective API tier: "+tier.uppercase(Locale.US)+
+            if(cap>0.0)"\nRead allowance: "+String.format(Locale.US,"%.1f",refill/10.0)+
+                " standard requests/sec\nBacktest target: "+String.format(Locale.US,"%.1f",cap)+" requests/sec"
+            else "\nAccount limits could not be verified. Reopen BACKTEST to read current limits."
+    }
+    internal fun targetSpacing(refill:Double):Long {
+        require(refill.isFinite()&&refill>0.0){"HISTORY_LIMITS_INVALID"}
+        // 10-token default request; leave 10% headroom. Never exceed 50 req/s.
+        return kotlin.math.ceil(10000.0/(refill*0.9)).toLong().coerceAtLeast(20L)
+    }
     fun authorize(password:String){
         clear()
         val t=client.newCall(post(JSONObject().put("action","history_session").put("password",password))).execute().use{r->
@@ -46,7 +70,7 @@ internal object KalshiHistoryAuth {
         }
         val refill=limits.optJSONObject("read")?.optDouble("refill_rate",0.0)?:0.0
         require(refill.isFinite()&&refill>0.0){"HISTORY_LIMITS_INVALID"}
-        spacingFloor=kotlin.math.ceil(10000.0/(refill*0.8)).toLong().coerceIn(20L,4000L)
+        spacingFloor=targetSpacing(refill)
         token=t
     }
     fun request(path:String):Request {
