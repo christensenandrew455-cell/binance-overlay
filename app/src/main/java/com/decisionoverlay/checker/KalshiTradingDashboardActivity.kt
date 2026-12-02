@@ -231,7 +231,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Kalshi-BTC-one-day-trailing-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Kalshi-BTC-entry-timing-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -258,7 +258,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
-    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes the all exit configurations and coverage audit.]"
+    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes all timing windows, trade ledger and coverage audit.]"
     private fun upgradeApiTier(){
         if(!unlocked||authorizingHistory||authorizingStart||ledger.status().active||KalshiOvernightBacktestService.running()){
             Toast.makeText(this,"Stop the trader and backtest before upgrading.",Toast.LENGTH_LONG).show()
@@ -352,7 +352,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("KALSHI BTC • ONE-DAY EXIT GRID")
+        val dialog=AlertDialog.Builder(this).setTitle("KALSHI BTC • ENTRY TIMING")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
