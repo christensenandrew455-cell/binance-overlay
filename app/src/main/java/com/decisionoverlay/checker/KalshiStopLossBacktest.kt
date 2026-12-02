@@ -335,6 +335,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                             val reason=p?.reason?:"NO_MARKET_CANDLE_RESPONSE"
                             rawRows?.let{emit->
                                 val seen=hashSetOf<String>()
+                                val times=hashSetOf<Long>()
                                 var count=0
                                 fun emitResponse(response:JSONObject?,source:String){
                                     val a=response?.optJSONArray("candlesticks")?:return
@@ -345,7 +346,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                                         if(!seen.add(candle.toString()))continue
                                         val bid=quote(candle,"yes_bid","close",m.archived)
                                         val ask=quote(candle,"yes_ask","close",m.archived)
-                                        val status=if(bid==null||ask==null||bid>ask)"INVALID_OR_MISSING_CLOSE" else if(at==m.close)"EXPIRY" else if(at==m.close-900)"OPEN_BOUNDARY" else "OBSERVED"
+                                        val status=if(!times.add(at))"DUPLICATE_MINUTE_OBSERVATION" else if(bid==null||ask==null||bid>ask)"INVALID_OR_MISSING_CLOSE" else if(at==m.close)"EXPIRY" else if(at==m.close-900)"OPEN_BOUNDARY" else "OBSERVED"
                                         emit(KalshiRawHistoryExport.row(series,m.ticker,m.close,m.open.takeUnless{it=="MISSING"},m.settlementEpoch,
                                             m.target.takeUnless{it=="MISSING"},m.result,candle,status,source){c,f,k->quote(c,f,k,m.archived)})
                                         count++
@@ -355,6 +356,11 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                                 if(prior!==p)emitResponse(prior?.raw,"PRIOR_BATCH")
                                 if(count==0)emit(KalshiRawHistoryExport.row(series,m.ticker,m.close,m.open.takeUnless{it=="MISSING"},m.settlementEpoch,
                                     m.target.takeUnless{it=="MISSING"},m.result,null,reason+singleError,"NO_CANDLE"){_,_,_->null})
+                                for(left in 14 downTo 1){
+                                    val at=m.close-left*60L
+                                    if(at !in times)emit(KalshiRawHistoryExport.row(series,m.ticker,m.close,m.open.takeUnless{it=="MISSING"},m.settlementEpoch,
+                                        m.target.takeUnless{it=="MISSING"},m.result,JSONObject().put("end_period_ts",at),"MISSING_MINUTE","NO_CANDLE"){_,_,_->null})
+                                }
                                 exported.add(m.close)
                             }
                             if(m.target=="MISSING")groupMissingTargets++
