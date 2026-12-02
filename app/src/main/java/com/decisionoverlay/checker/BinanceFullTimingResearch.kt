@@ -23,7 +23,7 @@ internal object BinanceFullTimingResearch {
             return part(n,w,100)+","+part(tn,tw,70)+","+part(n-tn,w-tw,30)
         }
     }
-    private fun crosses(a:Double,b:Double,level:Int)=minOf(a,b)<=level && maxOf(a,b)>=level
+    private fun crosses(a:Double,b:Double,level:Int)=b==level.toDouble() || (a<level && b>level) || (a>level && b<level)
     internal fun events(m:Kalshi40Research.Market,end:Long):List<Event>{
         val out=ArrayList<Event>()
         for(yes in listOf(true,false)){
@@ -45,7 +45,7 @@ internal object BinanceFullTimingResearch {
                     // Require the direction into 40, with an earlier completed anchor.
                     for((pattern,anchor) in listOf(30 to anchor30,50 to anchor50)){
                         val d=anchor?.let{elapsed-it}?:continue
-                        val directed=if(pattern==30)prev<=40 && score>=40 && score>prev else prev>=40 && score<=40 && score<prev
+                        val directed=if(pattern==30)prev<40 && score>=40 else prev>40 && score<=40
                         if(d in 1..13 && directed){
                             emit(pattern,1,d)
                             for(max in d..13)emit(pattern,2,max)
@@ -137,7 +137,7 @@ internal object BinanceFullTimingResearch {
             appendLine("CANDLES: 15 one-minute candles per market; 60 pre-market warmup candles required (75 unique candles per market including target). Batched 60 markets = 900 market candles + 60 warmup = 960 candles per request; cached complete batches reused. No second-by-second sequence inferred.")
             appendLine("TARGET: midpoint=(high+low)/2 of candle immediately BEFORE market open (e.g. 12:14 candle for 12:15 market). Never the 15-minute close.")
             appendLine("PERCENTAGE: at each completed minute compute ACM60 = mean of (high-low)/open * 100 across latest 60 completed 1m candles including current. gapPct=abs((close-target)/target)*100. magnitude=clamp(50+40*gapPct/(ACM60*minutesLeft),50,90). YES score=magnitude above target, 100-magnitude below, 50 at equality. NO=100-YES. Custom score 10..90, NOT a measured win probability.")
-            appendLine("ENTRY: elapsed minutes 1..14; minutes_left=15-elapsed. Hour ET is entry candle END time, DST-aware. Adjacent completed scores bracket levels; no unobserved first-minute path. 40 alone tests a touch/crossing. For 30->40 require upward crossing into 40; for 50->40 downward crossing; most recent earlier completed anchor touching/crossing 30 or 50. EXACT elapsed anchor-to-entry minutes 1..13 and nested MAX limits 1..13 reported separately; no same-candle anchor/entry. Side is YES or NO independently.")
+            appendLine("ENTRY: elapsed minutes 1..14; minutes_left=15-elapsed. Hour ET is entry candle END time, DST-aware. A completed score equals a level or crosses it strictly from the previous completed score; departing an exact level does not count as a fresh touch. No unobserved first-minute path. 40 alone tests a touch/crossing. For 30->40 require upward crossing into 40; for 50->40 downward crossing; most recent earlier completed anchor touching/crossing 30 or 50. EXACT elapsed anchor-to-entry minutes 1..13 and nested MAX limits 1..13 reported separately; no same-candle anchor/entry. Side is YES or NO independently.")
             appendLine("SETTLEMENT PROXY: final (15th) one-minute close vs target; above=YES, below=NO, ties excluded. Actual Kalshi settlement/entry prices not verified. Every combination has wins, losses, win rate and hits/day; shortlist strictly >60% and >=30 hits/100 days. No extra holdout filter; chronological split shown descriptively. Selection on all 100 days is retrospective.")
             appendLine("OVERLAP: identical nested limits do not create new hits. Ledger deduplicates matching events per coin/market/entry minute/side; first-entry total separately deduplicates per coin/market. Later Kalshi comparison can match these timestamps and sides. No stop-loss or live trading changes.")
             append(summaries);append(details);appendLine("=== DATA AUDITS ===");append(audits)
