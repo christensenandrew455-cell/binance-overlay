@@ -141,10 +141,140 @@ internal object KalshiBtcEntryTimingResearch {
             }
         }
     }
+
+    /** Exploratory diagnostics. Each 24h UTC block starts independently with $100.
+     * Training (oldest 70 days) selects candidates; newest 30 days are reported separately.
+     * The original selection day is a separate reproduction check, never a ranking input. */
+    internal fun profitDrivers(markets:List<Kalshi40Research.Market>,end:Long,cancel:()->Boolean,progress:(String)->Unit):String {
+        val source=KalshiBtcTrailingResearch
+        val first=source.entries(markets,end,30,slots=VALIDATION_SLOTS).trades
+        fun left(t:KalshiBtcTrailingResearch.Trade)=((t.close-t.entryAt)/60).toInt()
+        val baseline=first.filter{left(it) in 7..13}
+        val coverage=markets.groupingBy{it.index/96}.eachCount()
+        val byIndex=markets.associateBy{it.index}
+        data class Stats(val days:Int,val active:Int,val positive:Int,val trades:Int,val opportunities:Int,val wins:Int,
+            val net:Long,val median:Double,val fees:Long,val fixed:Long,val drawdown:Double)
+        data class Candidate(val name:String,val trades:List<KalshiBtcTrailingResearch.Trade>,val trail:Int)
+        data class Score(val candidate:Candidate,val train:Stats,val test:Stats)
+        fun daily(c:Candidate):List<KalshiBtcTrailingResearch.Result>{
+            if(cancel())error("BACKTEST_CANCELLED")
+            val groups=c.trades.groupBy{it.index/96}
+            val cfg=KalshiBtcTrailingResearch.Config(30,c.trail,0)
+            return (0 until VALIDATION_DAYS).map{day->source.simulate(groups[day].orEmpty(),cfg)}
+        }
+        fun stats(rows:List<KalshiBtcTrailingResearch.Result>):Stats{
+            val nets=rows.map{it.end-10000L}.sorted()
+            val median=if(nets.isEmpty())0.0 else (nets[(nets.size-1)/2].toDouble()+nets[nets.size/2].toDouble())/2
+            return Stats(rows.size,rows.count{it.oneContractTrades>0},rows.count{it.end>10000L},
+                rows.sumOf{it.trades},rows.sumOf{it.oneContractTrades},rows.sumOf{it.profits},nets.sum(),median,
+                rows.sumOf{it.fees},rows.sumOf{it.oneContractNet},rows.maxOfOrNull{it.maxDD}?:0.0)
+        }
+        fun score(c:Candidate):Score {
+            val rows=daily(c)
+            return Score(c,stats(rows.take(70)),stats(rows.drop(70)))
+        }
+        fun fields(s:Stats)=listOf(s.days,s.active,s.positive,s.trades,s.opportunities,s.wins,
+            if(s.trades==0)"NA" else f(100.0*s.wins/s.trades),
+            money(s.net),f(s.net/100.0/s.days),f(s.median/100.0),money(s.fees),
+            if(s.opportunities==0)"NA" else f(s.fixed.toDouble()/s.opportunities),f(s.drawdown)).joinToString(",")
+        val base=Candidate("BASELINE 13..7 left all hours",baseline,11)
+        val hold=Candidate("BASELINE hold to settlement",baseline,0)
+        val baseDaily=daily(base)
+        val holdDaily=daily(hold)
+        val timing=windows().filter{it.type!="BASELINE"}.map{w->
+            // Hour restrictions retain the original 13..7 minute rule; minute tests explore 14..1.
+            val rows=first.filter{t->w.allows(t.entryAt,left(t)) &&
+                (w.type !in listOf("HOUR","HOUR_RANGE") || left(t) in 7..13)}
+            Candidate(w.type+" "+w.name()+(if(w.type in listOf("HOUR","HOUR_RANGE"))" restricted to 13..7" else ""),rows,11)
+        }
+        val timingScores=timing.mapIndexed{i,c->
+            if(i%50==0)progress("BTC profit drivers • timing "+(i+1)+"/"+timing.size)
+            score(c)
+        }
+        // Rank on training only, require recurring opportunities on at least 30 training days.
+        val top=timingScores.filter{it.train.active>=30&&it.train.opportunities>=100}
+            .sortedByDescending{it.train.net}.take(10)
+        val stopScores=(0..40).map{gap->score(Candidate(base.name,baseline,gap))}
+        val combined=top.flatMap{s->(0..40).map{gap->score(s.candidate.copy(trail=gap))}}
+        // Pre-entry-only features. Never filter on future prices or official results.
+        fun spread(t:KalshiBtcTrailingResearch.Trade):Double? {
+            val q=byIndex[t.index]?.quotes?.firstOrNull{it.left==left(t)}?:return null
+            return q.ask-q.bid
+        }
+        fun move(t:KalshiBtcTrailingResearch.Trade):Double? {
+            val qs=byIndex[t.index]?.quotes?:return null
+            val q=qs.firstOrNull{it.left==left(t)}?:return null
+            val prev=qs.firstOrNull{it.left==left(t)+1}?:return null
+            return if(t.yes)q.ask-prev.ask else prev.bid-q.bid
+        }
+        val features=mutableListOf<Candidate>()
+        fun feature(name:String,p:(KalshiBtcTrailingResearch.Trade)->Boolean){
+            features.add(Candidate(name,baseline.filter(p),11))
+        }
+        feature("YES"){it.yes};feature("NO"){!it.yes}
+        for(d in 1..7)feature("weekday "+d){Instant.ofEpochSecond(it.entryAt).atZone(zone).dayOfWeek.value==d}
+        for(lo in listOf(0,10,20))feature("entry cents >"+lo+" to "+(lo+10)){it.entry>lo*100&&it.entry<=(lo+10)*100}
+        feature("spread <=2c"){(spread(it)?:Double.POSITIVE_INFINITY)<=2.0}
+        feature("spread >2c to 5c"){val v=spread(it);v!=null&&v>2&&v<=5}
+        feature("spread >5c"){(spread(it)?:Double.NEGATIVE_INFINITY)>5.0}
+        feature("previous minute ask decline >=10c"){(move(it)?:Double.POSITIVE_INFINITY)<=-10}
+        feature("previous minute ask decline <10c"){val v=move(it);v!=null&&v> -10&&v<0}
+        feature("previous minute ask flat or rising"){(move(it)?:Double.NEGATIVE_INFINITY)>=0}
+        val featureScores=features.map{score(it)}
+        val baseByDay=baseline.groupBy{it.index/96}
+        return buildString{
+            appendLine("=== 100-DAY PROFIT DRIVER STUDY ===")
+            appendLine("Each day starts at $100; original 10% aggregate risk and $50 order cap; same fees. Entry cohorts are 24h UTC blocks from the original study, hours Eastern. Exits are attributed to entry cohort even if settlement is delayed. Missing markets excluded; no live orders.")
+            appendLine("Train days 1..70; holdout days 71..100. Original selection day excluded. Holdout results are diagnostic, not proof of future profitability. A day with no opportunities counts as flat.")
+            appendLine("=== DAILY BASELINE VS HOLD AND POST-TRADE DIAGNOSTICS (not entry signals) ===")
+            appendLine("day,start_UTC,coverage,opportunities,baseline_trades,baseline_net_USD,hold_net_USD,baseline_fees_USD,avg_entry_c,avg_exit_c,settlement_win_pct,stop_count,stop_loss_then_settle_win,stop_exit_then_settle_loss,mean_entry_spread_c")
+            for(day in 0 until VALIDATION_DAYS){
+                if(cancel())error("BACKTEST_CANCELLED")
+                val ts=baseByDay[day].orEmpty()
+                val xs=ts.map{source.exit(it,config)}
+                val spreads=ts.mapNotNull{spread(it)}
+                val pairs=ts.zip(xs)
+                appendLine(listOf(day+1,Instant.ofEpochSecond(end-VALIDATION_SLOTS*900L+day*86400L),coverage[day]?:0,
+                    ts.size,baseDaily[day].trades,money(baseDaily[day].end-10000L),money(holdDaily[day].end-10000L),money(baseDaily[day].fees),
+                    if(ts.isEmpty())"NA" else f(ts.map{it.entry/100.0}.average()),
+                    if(xs.isEmpty())"NA" else f(xs.map{it.price/100.0}.average()),
+                    if(ts.isEmpty())"NA" else f(100.0*ts.count{it.won}/ts.size),
+                    xs.count{it.reason=="STOP"},pairs.count{(t,x)->x.reason=="STOP"&&x.price<t.entry&&t.won},
+                    pairs.count{(t,x)->x.reason=="STOP"&&!t.won},if(spreads.isEmpty())"NA" else f(spreads.average())).joinToString(","))
+            }
+            appendLine("=== CONFIGURATION COMPARISON — TRAIN AND HOLDOUT ===")
+            appendLine("configuration,trail_c (0=hold),split,days,active_days,profitable_days,executed_trades,opportunities,winning_trades,win_pct,total_net_USD,mean_daily_net_USD,median_daily_net_USD,total_fees_USD,one_contract_net_c_per_opportunity,max_daily_drawdown_pct")
+            fun emit(s:Score){
+                appendLine(s.candidate.name+","+s.candidate.trail+",TRAIN,"+fields(s.train))
+                appendLine(s.candidate.name+","+s.candidate.trail+",HOLDOUT,"+fields(s.test))
+            }
+            appendLine("BASELINE AND HOLD");emit(score(base));emit(score(hold))
+            appendLine("ALL STOP GAPS ON BASELINE ENTRY COHORT");stopScores.forEach{emit(it)}
+            appendLine("ALL TIMING FILTERS AT 11c STOP");timingScores.forEach{emit(it)}
+            appendLine("PRE-ENTRY FEATURE FILTERS AT 11c STOP");featureScores.forEach{emit(it)}
+            appendLine("TOP 10 TIMING FILTERS SELECTED ON TRAINING ONLY, ALL STOP GAPS");combined.forEach{emit(it)}
+            val eligible=(stopScores+timingScores+featureScores+combined).filter{it.train.active>=30&&it.train.opportunities>=100}
+            appendLine("TOP 20 TRAINING-ONLY RANKING (holdout not used to select)")
+            eligible.sortedByDescending{it.train.net}.take(20).forEach{emit(it)}
+        }
+    }
+
     fun run(cache:File,cancel:()->Boolean,progress:(String)->Unit):String{
         var markets=emptyList<Kalshi40Research.Market>()
         val audit=KalshiStopLossBacktest(cache,"KXBTC15M",true,true).runSeries(validationEnd,cancel,progress,VALIDATION_SLOTS){markets=it}
         if(cancel())error("BACKTEST_CANCELLED")
-        return validationReport(markets,validationEnd,cancel,progress)+"\n=== DATA AUDIT ===\n"+audit
+        val validation=validationReport(markets,validationEnd,cancel,progress)
+        val drivers=profitDrivers(markets,validationEnd,cancel,progress)
+        // Independently refetch/replay the original 96 markets with the same current engine.
+        var control=emptyList<Kalshi40Research.Market>()
+        val controlAudit=KalshiStopLossBacktest(cache,"KXBTC15M",true,true).runSeries(sampleEnd,cancel,progress,96){control=it}
+        val controlTrades=KalshiBtcTrailingResearch.entries(control,sampleEnd,30).trades
+            .filter{((it.close-it.entryAt)/60).toInt() in 7..13}
+        val controlResult=KalshiBtcTrailingResearch.simulate(controlTrades,config)
+        val matched=control.size==96&&controlResult.trades==70&&controlResult.end==56472L
+        val controlReport="=== ORIGINAL DAY REPRODUCTION CHECK ===\ncoverage="+control.size+"/96 trades="+controlResult.trades+
+            " ending_USD="+money(controlResult.end)+" expected_USD=564.72 matched="+matched+
+            "\nIf false, investigate historical data or engine differences before interpreting the study.\n"
+        return controlReport+"\n"+drivers+"\n"+validation+"\n=== DATA AUDIT ===\n"+audit+"\n=== CONTROL DATA AUDIT ===\n"+controlAudit
     }
 }
