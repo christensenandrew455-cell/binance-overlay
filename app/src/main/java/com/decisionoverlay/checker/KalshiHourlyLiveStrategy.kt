@@ -23,7 +23,7 @@ internal object KalshiHourlyLiveStrategy {
     }
     fun validSignal(signalEnd:Long,now:Long,close:Long):Boolean =
         signalEnd%M==0L && close%(15*M)==0L &&
-            signalEnd in (close-14*M)..(close-M) && now-signalEnd in 0..MAX_SIGNAL_AGE_MS && now<close
+            signalEnd in (close-13*M)..(close-M) && now-signalEnd in 0L..MAX_SIGNAL_AGE_MS && now<close
     fun signals(coin:String, candles:Map<Long,BtcAcmMath.Candle>, end:Long):List<Signal>{
         if(end%M!=0L || coin !in coinsAt(end))return emptyList()
         val start=(end/(15*M))*(15*M)
