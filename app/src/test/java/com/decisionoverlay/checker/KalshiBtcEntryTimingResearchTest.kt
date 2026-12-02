@@ -29,4 +29,30 @@ class KalshiBtcEntryTimingResearchTest {
         assertEquals(1,r.zeroPayout)
         assertEquals(1,r.losses)
     }
+    @Test fun extendedIndexesAndFirstTouchArePreserved(){
+        fun q(left:Int,bid:Double,ask:Double)=Kalshi40Research.Quote(left,bid,ask,null,null)
+        val end=Instant.parse("2026-12-01T15:15:00Z").epochSecond
+        val slots=KalshiBtcEntryTimingResearch.VALIDATION_SLOTS
+        val firstClose=end-(slots-1)*900L
+        val a=Kalshi40Research.Market(0,true,listOf(q(14,49.0,50.0),q(13,29.0,30.0),q(12,70.0,71.0)),firstClose+4)
+        val b=Kalshi40Research.Market(slots-1,true,listOf(q(14,29.0,30.0),q(13,29.0,30.0)),end+4)
+        val entries=KalshiBtcTrailingResearch.entries(listOf(a,b),end,30,slots=slots).trades
+        assertEquals(firstClose,entries.first().close)
+        assertEquals(firstClose-13*60L,entries.first().entryAt)
+        assertEquals(end,entries.last().close)
+        assertEquals(end-14*60L,entries.last().entryAt)
+        val report=KalshiBtcEntryTimingResearch.validationReport(listOf(a,b),end,{false},{})
+        assertTrue(report.contains("Coverage=2/9600"))
+        assertTrue(report.contains("PARTIAL COVERAGE"))
+        assertTrue(report.contains("opportunities=1 trades=1"))
+        assertTrue(report.contains("original selection day excluded"))
+    }
+    @Test fun realizedProfitCallbackReconcilesContinuousReplay(){
+        val t=KalshiBtcTrailingResearch.Trade(0,true,60,900,904,true,3000,false,emptyList())
+        val closed=mutableListOf<Pair<Long,Long>>()
+        val r=KalshiBtcTrailingResearch.simulate(listOf(t),KalshiBtcTrailingResearch.Config(30,11,0)){at,net->closed.add(at to net)}
+        assertEquals(1,closed.size)
+        assertEquals(904L,closed.single().first)
+        assertEquals(r.end-10000L,closed.single().second)
+    }
 }

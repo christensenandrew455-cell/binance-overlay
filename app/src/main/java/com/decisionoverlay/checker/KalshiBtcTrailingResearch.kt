@@ -27,10 +27,11 @@ internal object KalshiBtcTrailingResearch {
         val type get()=when {trail==0&&take==0->"HOLD";trail==0->"TP";take==0->"TRAIL";else->"BOTH"}
     }
     data class Exit(val at:Long,val price:Int,val reason:String)
-    internal fun entries(markets:List<Kalshi40Research.Market>,end:Long,level:Int,allowed:(Long,Int)->Boolean={_,_->true}):Entries{
+    internal fun entries(markets:List<Kalshi40Research.Market>,end:Long,level:Int,slots:Int=SLOTS,allowed:(Long,Int)->Boolean={_,_->true}):Entries{
         val trades=mutableListOf<Trade>();var ambiguous=0;var noEntry=0
         for(m in markets.sortedBy{it.index}){
-            val close=end-(SLOTS-1-m.index)*900L
+            require(m.index in 0 until slots)
+            val close=end-(slots-1-m.index)*900L
             val q=m.quotes.filter{it.left in 1..14}.sortedByDescending{it.left}
             var found=false
             for((i,c) in q.withIndex()){
@@ -75,7 +76,7 @@ internal object KalshiBtcTrailingResearch {
         val stops:Int,val takes:Int,val settled:Int,val fees:Long,val maxDD:Double,val skipped:Int,
         val peakExposure:Double,val oneContractNet:Long,val oneContractTrades:Int,val zeroPayout:Int=0)
     private data class Open(val release:Long,val payout:Long,val principal:Long,val cost:Long)
-    internal fun simulate(trades:List<Trade>,c:Config):Result{
+    internal fun simulate(trades:List<Trade>,c:Config,onClosed:(Long,Long)->Unit={_,_->}):Result{
         var cash=10000L;var peak=10000L;var dd=0.0;var exposure=0.0
         var n=0;var profits=0;var losses=0;var flat=0;var stops=0;var takes=0;var settled=0;var skipped=0
         var fees=0L;var fixed=0L;var fixedN=0;var zeroPayout=0
@@ -84,7 +85,7 @@ internal object KalshiBtcTrailingResearch {
         fun track(){val e=equity();peak=maxOf(peak,e);dd=maxOf(dd,100.0*(peak-e)/peak)}
         fun release(at:Long){
             for(group in pending.filter{it.release<=at}.sortedBy{it.release}.groupBy{it.release}.values){
-                for(p in group){cash+=p.payout;pending.remove(p)}
+                for(p in group){cash+=p.payout;pending.remove(p);onClosed(p.release,p.payout-p.cost)}
                 track()
             }
         }

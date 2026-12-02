@@ -47,7 +47,7 @@ internal object KalshiBtcEntryTimingResearch {
             rows.add(Row(w,"FIRST_TOUCH_FILTER",first.size,source.simulate(first,config)))
             // Wait for the first eligible observation inside the allowed time window.
             // Earlier cheap observations outside the window do not count as buys.
-            val wait=source.entries(markets,end,30,w::allows).trades
+            val wait=source.entries(markets,end,30,allowed=w::allows).trades
             rows.add(Row(w,"WAIT_IN_WINDOW",wait.size,source.simulate(wait,config)))
             if(i%50==0)progress("BTC timing • ${i+1}/${windows.size} windows")
         }
@@ -87,10 +87,64 @@ internal object KalshiBtcEntryTimingResearch {
             }
         }
     }
+    internal const val VALIDATION_DAYS=100
+    internal const val VALIDATION_SLOTS=VALIDATION_DAYS*96
+    // Exclude the entire day used to select the strategy.
+    private val validationEnd=sampleEnd-96*900L
+    internal fun validationReport(markets:List<Kalshi40Research.Market>,end:Long,cancel:()->Boolean,progress:(String)->Unit):String{
+        val start=end-VALIDATION_SLOTS*900L
+        val source=KalshiBtcTrailingResearch
+        val first=source.entries(markets,end,30,slots=VALIDATION_SLOTS).trades
+        val selected=first.filter{((it.close-it.entryAt)/60).toInt() in 7..13}
+        // Continuous bankroll, no daily reset. Profit is assigned to the actual modeled release day.
+        val daily=sortedMapOf<Long,MutableList<Long>>()
+        val r=source.simulate(selected,config){at,net->
+            if(cancel())error("BACKTEST_CANCELLED")
+            val day=Math.floorDiv(at-start,86400L)
+            daily.getOrPut(day){mutableListOf()}.add(net)
+        }
+        check(daily.values.sumOf{it.sum()}==r.end-10000L)
+        val completeByDay=markets.groupingBy{it.index/96}.eachCount()
+        val eligibleByDay=selected.groupingBy{it.index/96}.eachCount()
+        val fullDays=(0 until VALIDATION_DAYS).count{completeByDay[it]==96}
+        progress("BTC 100-day replay complete • ${r.trades} simulated trades")
+        return buildString{
+            appendLine("KALSHI BTC ONLY — 100 DAY FIXED STRATEGY VALIDATION")
+            appendLine("UTC ${Instant.ofEpochSecond(start)} to ${Instant.ofEpochSecond(end)} | ${VALIDATION_SLOTS} scheduled markets | original selection day excluded")
+            appendLine("Coverage=${markets.size}/$VALIDATION_SLOTS; full 24h sample days=$fullDays/$VALIDATION_DAYS")
+            if(markets.size!=VALIDATION_SLOTS)appendLine("PARTIAL COVERAGE: missing markets excluded, not counted as losses; do not treat this as a full validation.")
+            appendLine("FIXED: first observed positive ask <=30c must occur with 13..7 minutes left inclusive. Skip markets with first touch earlier. YES/NO, one purchase per market, all hours. 11c trailing gap, no fixed take profit, observed subsequent bid or official settlement. No parameter search or Binance.")
+            appendLine("One continuous $100 starting bankroll, 10% aggregate open exposure at entry, $50 all-in order cap, whole contracts, modeled entry and exit taker fees, no daily reset. Quotes are one-minute samples, not verified fills or order depth.")
+            appendLine("=== CONTINUOUS 100-DAY RESULTS ===")
+            appendLine("ending_USD=${money(r.end)} net_USD=${money(r.end-10000)} gross_before_fees_USD=${money(r.end-10000+r.fees)} fees_USD=${money(r.fees)}")
+            appendLine("opportunities=${selected.size} trades=${r.trades} trades_per_calendar_day=${f(r.trades.toDouble()/VALIDATION_DAYS)} profitable=${r.profits} losses=${r.losses} flat=${r.flat} win_rate_pct=${if(r.trades==0)"NA" else f(100.0*r.profits/r.trades)}")
+            appendLine("stop_exits=${r.stops} settled=${r.settled} zero_payout_trades=${r.zeroPayout} skipped=${r.skipped} max_book_drawdown_pct=${f(r.maxDD)} peak_entry_exposure_pct=${f(r.peakExposure)}")
+            appendLine("average_net_per_calendar_day_USD=${f((r.end-10000)/100.0/VALIDATION_DAYS)} one_contract_net_USD=${money(r.oneContractNet)}")
+            appendLine("=== DAILY REALIZED NET (both fees attributed to modeled exit/release; not cash available or mark-to-market) ===")
+            appendLine("day,start_UTC,complete_markets,eligible_entries,closed_trades,profitable,losses,flat,net_USD,cumulative_realized_balance_USD")
+            var running=10000L
+            for(day in 0L until maxOf(VALIDATION_DAYS.toLong(),(daily.keys.lastOrNull()?:-1L)+1)){
+                val outcomes=daily[day].orEmpty()
+                val net=outcomes.sum();running+=net
+                appendLine(listOf(day+1,Instant.ofEpochSecond(start+day*86400L),completeByDay[day.toInt()]?:0,eligibleByDay[day.toInt()]?:0,
+                    outcomes.size,outcomes.count{it>0},outcomes.count{it<0},outcomes.count{it==0},money(net),money(running)).joinToString(","))
+            }
+            val dayNets=(0L until VALIDATION_DAYS.toLong()).map{daily[it].orEmpty().sum()}
+            appendLine("profitable_sample_days=${dayNets.count{it>0}} losing_sample_days=${dayNets.count{it<0}} flat_sample_days=${dayNets.count{it==0}} late_release_net_USD=${money(daily.filterKeys{it>=VALIDATION_DAYS}.values.sumOf{it.sum()})}")
+            appendLine("=== QUALIFYING ENTRY / EXIT LEDGER (opportunities, not guaranteed executed trades) ===")
+            appendLine("market_close_UTC,entry_UTC,minutes_left,side,entry_c,exit_UTC,exit_c,exit_reason,official_won")
+            for(t in selected){
+                if(cancel())error("BACKTEST_CANCELLED")
+                val x=source.exit(t,config)
+                appendLine(listOf(Instant.ofEpochSecond(t.close),Instant.ofEpochSecond(t.entryAt),(t.close-t.entryAt)/60,
+                    if(t.yes)"YES" else "NO",f(t.entry/100.0),Instant.ofEpochSecond(x.at),f(x.price/100.0),x.reason,t.won).joinToString(","))
+            }
+        }
+    }
     fun run(cache:File,cancel:()->Boolean,progress:(String)->Unit):String{
         var markets=emptyList<Kalshi40Research.Market>()
-        val audit=KalshiStopLossBacktest(cache,"KXBTC15M",true,true).runSeries(sampleEnd,cancel,progress,96){markets=it}
+        val audit=KalshiStopLossBacktest(cache,"KXBTC15M",true,true).runSeries(validationEnd,cancel,progress,VALIDATION_SLOTS){markets=it}
         if(cancel())error("BACKTEST_CANCELLED")
-        return report(markets,sampleEnd,cancel,progress)+"\n=== DATA AUDIT ===\n"+audit
+        return validationReport(markets,validationEnd,cancel,progress)+"\n=== DATA AUDIT ===\n"+audit
     }
 }
