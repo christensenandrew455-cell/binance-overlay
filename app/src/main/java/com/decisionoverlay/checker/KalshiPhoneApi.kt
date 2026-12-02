@@ -171,8 +171,8 @@ internal class KalshiPhoneApi(private val context: Context) {
             result.optJSONObject("timing")
         )
     }
-    fun prepareHourly(ticker:String,signalEnd:Long):Prepared {
-        val j=call(JSONObject().put("action","prepare_hourly").put("ticker",ticker).put("signalEnd",signalEnd))
+    fun prepareHourly(ticker:String,signalEnd:Long,outcome:String):Prepared {
+        val j=call(JSONObject().put("action","prepare_hourly").put("ticker",ticker).put("signalEnd",signalEnd).put("outcome",outcome))
         val funds=Funds(j.getLong("equityCents"),j.getLong("cashCents"))
         require(funds.cashCents>=0 && funds.equityCents>=funds.cashCents)
         val count=j.getInt("maxCount")
