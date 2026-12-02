@@ -36,4 +36,20 @@ class BinanceFullTimingResearchTest {
         assertFalse(e.any{it.key.yes && it.key.pattern==30})
         assertTrue(e.any{it.key.yes && it.key.pattern==0 && it.key.elapsed==2})
     }
+
+    @Test fun frozenScheduleAndFees(){
+        val s=BinanceFullTimingResearch.hourlySchedule
+        assertEquals(131,s.values.sumOf{it.size})
+        assertEquals(setOf(9,10,11,21),s.getValue("BNB"))
+        assertFalse(10 in s.getValue("SOL"))
+        assertTrue(s.getValue("NEAR").isEmpty())
+        assertEquals(39L,BinanceFullTimingResearch.feeCents(23,40))
+    }
+    @Test fun stopUsesLaterObservedScoreNotThresholdAndCanCutWinner(){
+        val m=market(30.0,35.0,42.0,23.7,80.0)
+        val e=BinanceFullTimingResearch.events(m,end).single{it.key.yes && it.key.pattern==30 && it.key.mode==2 && it.key.delay==13}
+        assertEquals(BinanceFullTimingResearch.Exit(100,false),BinanceFullTimingResearch.stopExit(m,e,0))
+        assertEquals(BinanceFullTimingResearch.Exit(23,true),BinanceFullTimingResearch.stopExit(m,e,30))
+        assertEquals(BinanceFullTimingResearch.Exit(100,false),BinanceFullTimingResearch.stopExit(m,e,20))
+    }
 }
