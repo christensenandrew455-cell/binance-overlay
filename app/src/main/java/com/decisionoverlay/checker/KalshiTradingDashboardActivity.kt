@@ -56,6 +56,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var stopButton:Button
     private var checkingBalance=false
     private var authorizingStart=false
+    private var authorizingHistory=false
     private var startRequestId=0
     private val ledger by lazy {KalshiPhoneLedger(this)}
     private val permission=registerForActivityResult(
@@ -143,7 +144,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     /** Ask for the Vercel `PASSWORD` on every Start, never persist it on the phone. */
     private fun startDirect() {
         if(!unlocked || isFinishing || authorizingStart || checkingBalance ||
-            ledger.status().active || ledger.status().locked || KalshiOvernightBacktestService.running()) return
+            ledger.status().active || ledger.status().locked || authorizingHistory || KalshiOvernightBacktestService.running()) return
         val field=EditText(this).apply {
             inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             hint="Trading password"
@@ -264,13 +265,44 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val resumePartial=existing?.contains("PARTIAL COVERAGE")==true
         val starting=!service.running() && (existing==null || resumePartial)
         if(starting){
+            if(authorizingHistory)return
             if(ledger.status().active || authorizingStart){
                 Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
+                return
+            }
+            if(!KalshiHistoryAuth.hasSession()){
+                val field=EditText(this).apply{
+                    inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    hint="Vercel password";isSingleLine=true
+                }
+                AlertDialog.Builder(this).setTitle("Authorize historical download")
+                    .setMessage("Use your existing Vercel password for read-only Kalshi history.")
+                    .setView(field).setNegativeButton("Cancel",null)
+                    .setPositiveButton("Start"){_,_->
+                        val password=field.text.toString()
+                        field.text.clear()
+                        if(password.isBlank())return@setPositiveButton
+                        authorizingHistory=true;refresh()
+                        Thread{
+                            val result=runCatching{KalshiHistoryAuth.authorize(password)}
+                            runOnUiThread{
+                                authorizingHistory=false
+                                if(isFinishing||isDestroyed||!unlocked||ledger.status().active||authorizingStart){
+                                    KalshiHistoryAuth.clear()
+                                    return@runOnUiThread
+                                }
+                                refresh()
+                                if(result.isSuccess)showOvernightBacktest()
+                                else Toast.makeText(this,"History authorization failed: "+(result.exceptionOrNull()?.message?.takeIf{Regex("^HISTORY_[A-Z_0-9]+$").matches(it)}?:"NETWORK_ERROR"),Toast.LENGTH_LONG).show()
+                            }
+                        }.start()
+                    }.show()
                 return
             }
             try{
                 ContextCompat.startForegroundService(this,Intent(this,KalshiOvernightBacktestService::class.java))
             }catch(e:Exception){
+                KalshiHistoryAuth.clear()
                 Toast.makeText(this,"Could not start backtest: "+e.javaClass.simpleName,Toast.LENGTH_LONG).show()
                 return
             }
@@ -408,7 +440,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
         balance.text=if(recent) s.equity?.let{money(it)}?:"—" else "—"
         wager.text="FIXED WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
-        startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
+        startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!authorizingHistory&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
         val t=ledger.today()
         counts.text="WINS ${t.wins}        LOSSES ${t.losses}"
