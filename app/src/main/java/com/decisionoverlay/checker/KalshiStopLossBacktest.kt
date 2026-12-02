@@ -130,7 +130,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             }
         }
     }
-    private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean,val open:String,val target:String)
+    private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean,val open:String,val target:String,val settlementEpoch:Long?)
     private fun get(path:String,cancel:()->Boolean,progress:(String)->Unit):JSONObject{
         repeat(4){attempt->
             acquire(cancel)
@@ -173,7 +173,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                 val side=m.optString("result").lowercase(Locale.US)
                 if(close in expected&&ticker.matches(Regex(Regex.escape(series)+"-[A-Z0-9-]+"))&&side in setOf("yes","no")){
                     val target=m.optString("floor_strike","").takeIf{it.toBigDecimalOrNull()!=null} ?: "MISSING"
-                    result[ticker]=Market(ticker,close,side,archived,m.optString("open_time","MISSING"),target)
+                    result[ticker]=Market(ticker,close,side,archived,m.optString("open_time","MISSING"),target,runCatching{Instant.parse(m.getString("settlement_ts")).epochSecond}.getOrNull()?.takeIf{it>=close})
                 }
             }
             cursor=r.optString("cursor")
@@ -334,7 +334,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                             if(m.target=="MISSING")groupMissingTargets++
                             groupMissingOhlc+=p?.ohlcMissing?:0
                             if(reason=="OK"&&p!=null){
-                                groupValid.add(Kalshi40Research.Market(indexes.getValue(m.close),m.result=="yes",p.quotes))
+                                groupValid.add(Kalshi40Research.Market(indexes.getValue(m.close),m.result=="yes",p.quotes,m.settlementEpoch))
                             }
                             groupAudit[m.close]="ticker=${m.ticker} official_open=${m.open} episode_open=${Instant.ofEpochSecond(m.close-900)} close=${Instant.ofEpochSecond(m.close)} target=${m.target} result=${m.result} valid_minutes=${p?.quotes?.size?:0} ohlc_missing=${p?.ohlcMissing?:0} opening_candle=${p?.opening?:false} expiry_candle=${p?.expiry?:false} status=$reason$singleError"
                         }
