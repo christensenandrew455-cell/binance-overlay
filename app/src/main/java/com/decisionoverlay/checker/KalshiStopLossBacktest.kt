@@ -79,7 +79,7 @@ internal object KalshiHistoryAuth {
     }
 }
 /** Read-only historical GET endpoints; signed through the history bridge for six-coin research. */
-internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M",private val authenticated:Boolean=false){
+internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M",private val authenticated:Boolean=false,private val closeOnly:Boolean=false){
     private val zone=ZoneId.of("America/New_York")
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
     // One shared public-API pacing gate across all workers and all coin scans.
@@ -215,7 +215,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
             if(bidOpen==null||bidHigh==null||bidLow==null||askOpen==null||askHigh==null||askLow==null||
                 bidLow>minOf(bid,bidOpen)||bidHigh<maxOf(bid,bidOpen)||
                 askLow>minOf(ask,askOpen)||askHigh<maxOf(ask,askOpen)){
-                ohlcMissing++;continue
+                ohlcMissing++;if(!closeOnly)continue
             }
             val left=((m.close-t)/60).toInt()
             val q=Kalshi40Research.Quote(left,bid,ask,bidLow,askHigh,bidOpen,bidHigh,askOpen,askLow)
