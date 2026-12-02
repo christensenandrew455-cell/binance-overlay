@@ -28,7 +28,7 @@ internal object KalshiHourlyQuoteResearch {
                     if(q.left !in 1..14)continue
                     val i=15-q.left
                     val p=if(yes)q.ask else 100-q.bid
-                    if(!p.isFinite()||p !in 0.0..100.0){prev=null;anchor=null;continue}
+                    if(!p.isFinite()||p <= 0.0 || p >= 100.0){prev=null;anchor=null;continue}
                     val prior=prev?:p
                     val at=close-q.left*60L
                     if(prior<40.0 && p>=40.0 && anchor?.let{i-it in 1..13}==true &&
@@ -112,7 +112,7 @@ internal object KalshiHourlyQuoteResearch {
             var rows=emptyList<Kalshi40Research.Market>()
             val prefix="Coin ${i+1}/${coins.size} $coin"
             progress(prefix)
-            audits.appendLine(KalshiStopLossBacktest(cache,"KX${coin}15M",true)
+            audits.appendLine(KalshiStopLossBacktest(cache,"KX${coin}15M",true,true)
                 .runSeries(end,cancel,{progress("$prefix • $it")},SLOTS){rows=it})
             coverage[coin]=rows.size
             scans[coin]=scan(coin,rows,end)
