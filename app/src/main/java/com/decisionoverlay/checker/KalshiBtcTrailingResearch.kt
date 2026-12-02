@@ -27,13 +27,14 @@ internal object KalshiBtcTrailingResearch {
         val type get()=when {trail==0&&take==0->"HOLD";trail==0->"TP";take==0->"TRAIL";else->"BOTH"}
     }
     data class Exit(val at:Long,val price:Int,val reason:String)
-    internal fun entries(markets:List<Kalshi40Research.Market>,end:Long,level:Int):Entries{
+    internal fun entries(markets:List<Kalshi40Research.Market>,end:Long,level:Int,allowed:(Long,Int)->Boolean={_,_->true}):Entries{
         val trades=mutableListOf<Trade>();var ambiguous=0;var noEntry=0
         for(m in markets.sortedBy{it.index}){
             val close=end-(SLOTS-1-m.index)*900L
             val q=m.quotes.filter{it.left in 1..14}.sortedByDescending{it.left}
             var found=false
             for((i,c) in q.withIndex()){
+                if(!allowed(close-c.left*60L,c.left))continue
                 val yp=c.ask;val np=100-c.bid
                 fun qualifies(p:Double)=p.isFinite()&&p>0&&p<=level
                 val y=qualifies(yp);val n=qualifies(np)
@@ -72,12 +73,12 @@ internal object KalshiBtcTrailingResearch {
     }
     data class Result(val end:Long,val trades:Int,val profits:Int,val losses:Int,val flat:Int,
         val stops:Int,val takes:Int,val settled:Int,val fees:Long,val maxDD:Double,val skipped:Int,
-        val peakExposure:Double,val oneContractNet:Long,val oneContractTrades:Int)
+        val peakExposure:Double,val oneContractNet:Long,val oneContractTrades:Int,val zeroPayout:Int=0)
     private data class Open(val release:Long,val payout:Long,val principal:Long,val cost:Long)
     internal fun simulate(trades:List<Trade>,c:Config):Result{
         var cash=10000L;var peak=10000L;var dd=0.0;var exposure=0.0
         var n=0;var profits=0;var losses=0;var flat=0;var stops=0;var takes=0;var settled=0;var skipped=0
-        var fees=0L;var fixed=0L;var fixedN=0
+        var fees=0L;var fixed=0L;var fixedN=0;var zeroPayout=0
         val pending=mutableListOf<Open>()
         fun equity()=cash+pending.sumOf{it.principal}
         fun track(){val e=equity();peak=maxOf(peak,e);dd=maxOf(dd,100.0*(peak-e)/peak)}
@@ -106,6 +107,7 @@ internal object KalshiBtcTrailingResearch {
             val payout=sale(count,x.price)-xf
             val net=payout-cost
             cash-=cost;fees+=ef+xf;n++
+            if(payout==0L)zeroPayout++
             if(net>0)profits++ else if(net<0)losses++ else flat++
             when(x.reason){"STOP"->stops++;"TAKE"->takes++;else->settled++}
             pending.add(Open(x.at,payout,p,cost))
@@ -114,7 +116,7 @@ internal object KalshiBtcTrailingResearch {
             track()
         }
         release(Long.MAX_VALUE)
-        return Result(cash,n,profits,losses,flat,stops,takes,settled,fees,dd,skipped,exposure,fixed,fixedN)
+        return Result(cash,n,profits,losses,flat,stops,takes,settled,fees,dd,skipped,exposure,fixed,fixedN,zeroPayout)
     }
     private data class Row(val c:Config,val r:Result){
         fun csv()=listOf(c.entry,c.type,c.trail,c.take,r.oneContractTrades,r.trades,r.profits,r.losses,r.flat,
