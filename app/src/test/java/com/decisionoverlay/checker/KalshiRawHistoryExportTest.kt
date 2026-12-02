@@ -37,4 +37,23 @@ class KalshiRawHistoryExportTest {
         assertTrue(row.drop(11).all{it.isEmpty()})
         assertEquals("MISSING_SLOT",row[10])
     }
+
+    @Test fun validationExportRetainsMinuteOrderingAndMissingSlots(){
+        val m=Kalshi40Research.Market(0,true,listOf(
+            Kalshi40Research.Quote(1,80.0,81.0,null,null),
+            Kalshi40Research.Quote(14,20.0,21.0,null,null)),904L)
+        val header=KalshiRawHistoryExport.validationHeader.split(",")
+        val row=KalshiRawHistoryExport.validationRow("KXBTC15M",900L,m).split(",")
+        assertEquals(header.size,row.size)
+        val v=header.zip(row).toMap()
+        assertEquals("20.0",v["yes_bid_14_c"])
+        assertEquals("81.0",v["yes_ask_1_c"])
+        assertEquals("yes",v["official_result"])
+        assertEquals("",v["yes_bid_13_c"])
+        val missing=KalshiRawHistoryExport.validationRow("KXBTC15M",900L,null).split(",")
+        assertEquals(header.size,missing.size)
+        assertEquals("MISSING_OR_INCOMPLETE",missing[4])
+        assertTrue(missing.drop(5).all{it.isEmpty()})
+        assertEquals(38400,KalshiRawHistoryExport.validationSeries.size*KalshiRawHistoryExport.VALIDATION_SLOTS)
+    }
 }
