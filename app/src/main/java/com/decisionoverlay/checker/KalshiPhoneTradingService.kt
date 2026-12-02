@@ -274,7 +274,7 @@ class KalshiPhoneTradingService : Service() {
     private fun buy(m:KalshiPhoneApi.Market,signal:KalshiHourlyLiveStrategy.Signal) {
         fun fresh()=KalshiHourlyLiveStrategy.validSignal(signal.signalEnd,System.currentTimeMillis(),m.closeTime.toEpochMilli())
         if(stopped.get()||!ledger.status().active||!fresh()||ledger.hasMarket(m.ticker))return
-        val prepared=try{api.prepareHourly(m.ticker,signal.signalEnd)}
+        val prepared=try{api.prepareHourly(m.ticker,signal.signalEnd,signal.outcome)}
         catch(ex:IllegalStateException){
             if(ex.message in setOf("HTTP_409_OUTSIDE_TRADE_WINDOW","HTTP_409_PREPARED_ORDER_INVALID"))return
             throw ex
