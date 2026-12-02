@@ -259,6 +259,40 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
     private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes the entire coin, minute and stop comparison.]"
+    private fun upgradeApiTier(){
+        if(!unlocked||authorizingHistory||authorizingStart||ledger.status().active||KalshiOvernightBacktestService.running()){
+            Toast.makeText(this,"Stop the trader and backtest before upgrading.",Toast.LENGTH_LONG).show()
+            return
+        }
+        val field=EditText(this).apply{
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint="Vercel password";isSingleLine=true
+        }
+        AlertDialog.Builder(this).setTitle("Upgrade to Advanced")
+            .setMessage("Request the permanent Advanced Kalshi API grant. This does not place any orders. Enter your Vercel password.")
+            .setView(field).setNegativeButton("Cancel",null)
+            .setPositiveButton("Upgrade"){_,_->
+                val password=field.text.toString()
+                field.text.clear()
+                if(password.isBlank()||authorizingHistory||authorizingStart||ledger.status().active||KalshiOvernightBacktestService.running())return@setPositiveButton
+                authorizingHistory=true;refresh()
+                Thread{
+                    val result=runCatching{KalshiHistoryAuth.upgrade(password)}
+                    runOnUiThread{
+                        authorizingHistory=false
+                        if(isFinishing||isDestroyed||!unlocked)return@runOnUiThread
+                        refresh()
+                        val msg=result.getOrElse{
+                            val code=it.message?.takeIf{m->Regex("^UPGRADE_HTTP_[0-9]{3}$").matches(m)}
+                            if(code=="UPGRADE_HTTP_401")"Password rejected."
+                            else "Upgrade could not be confirmed ("+(code?:"NETWORK_ERROR")+"). Check account limits before retrying."
+                        }
+                        AlertDialog.Builder(this).setTitle("Kalshi API upgrade").setMessage(msg)
+                            .setPositiveButton("OK",null).show()
+                    }
+                }.start()
+            }.show()
+    }
     private fun showOvernightBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val existing=service.result(this)
@@ -369,6 +403,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         content.addView(row)
         content.addView(button("REFRESH") { refreshKalshi() })
         content.addView(button("BACKTEST") { showOvernightBacktest() })
+        content.addView(button("UPGRADE TO ADVANCED") { upgradeApiTier() })
         content.addView(label("TODAY · EASTERN TIME",17f))
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
         net=label("NET —",15f,muted).also{content.addView(it)}
