@@ -173,7 +173,7 @@ internal object KalshiSixCoinResearch {
             if(cancel())error("BACKTEST_CANCELLED")
             val status="Coin ${i+1}/${coins.size} $coin"
             var rows=emptyList<Kalshi40Research.Market>()
-            val audit=KalshiStopLossBacktest(cache,"KX${coin}15M").runSeries(end,cancel,{progress("$status • $it")},SLOTS){rows=it}
+            val audit=KalshiStopLossBacktest(cache,"KX${coin}15M",authenticated=true).runSeries(end,cancel,{progress("$status • $it")},SLOTS){rows=it}
             coverage+=rows.size
             details.append(reportCoin(coin,rows,end,cancel){progress("$status • $it")})
             audits.appendLine(audit)

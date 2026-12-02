@@ -135,7 +135,7 @@ function wsAuthHeaders() {
   return {"KALSHI-ACCESS-KEY":id,"KALSHI-ACCESS-TIMESTAMP":ts,
     "KALSHI-ACCESS-SIGNATURE":signature};
 }
-async function kalshi(method,path,body) {
+async function kalshi(method,path,body,history=false) {
   const {id,privateKey}=kalshiCredentials();
   const ts=Date.now().toString();
   const payload=Buffer.from(ts+method+"/trade-api/v2"+path.split("?")[0]);
@@ -154,7 +154,7 @@ async function kalshi(method,path,body) {
       "content-type":"application/json"
     },
     body:body?JSON.stringify(body):undefined,
-    signal:AbortSignal.timeout(6500)
+    signal:AbortSignal.timeout(history?25000:6500)
   });
   if (!response.ok) {
     // For the order POST only, expose a bounded machine-readable rejection code.
@@ -188,7 +188,12 @@ async function kalshi(method,path,body) {
       const delay=Math.max(Number.isFinite(reset)?reset:0,Number.isFinite(retryAfter)?retryAfter:0);
       throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429,retryAfter:Math.max(2,Math.min(3600,Math.ceil(delay)))});
     }
-    throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:502});
+    throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:history?response.status:502});
+  }
+  // The documented upgrade response is HTTP 201 with no JSON body.
+  if(method==="POST"&&path==="/account/api_usage_level/upgrade"){
+    if(response.status!==201)throw Object.assign(new Error("KALSHI_UPGRADE_UNEXPECTED_STATUS"),{status:502});
+    return {granted:true};
   }
   return response.json();
 }
@@ -233,6 +238,38 @@ async function marketFunds(market){
   const maxCount=Math.min(1000,Math.floor(budgetCents/(MAX_ENTRY_CENTS+FEE_RESERVE_CENTS)));
   return {...total,exchangeIndex,exchangeCashCents:local.cashCents,budgetCents,maxCount};
 }
+// Only fixed read-only paths are accepted; no arbitrary account/order endpoint proxy.
+function historyPath(raw){
+  if(typeof raw!=="string"||raw.length>6000||!raw.startsWith("/")||raw.includes("#"))return null;
+  const [path,query="",...extra]=raw.split("?");
+  if(extra.length)return null;
+  const p=new URLSearchParams(query);
+  if([...p.keys()].some(k=>p.getAll(k).length!==1))return null;
+  const series=/^KX(?:SOL|HYPE|DOGE|BNB|ZEC|NEAR)15M$/;
+  const ticker=/^KX(?:SOL|HYPE|DOGE|BNB|ZEC|NEAR)15M-[A-Z0-9-]{1,80}$/;
+  const only=(keys)=>[...p.keys()].every(k=>keys.includes(k));
+  const integer=(k)=>/^\d{1,12}$/.test(p.get(k)||"");
+  if(path==="/historical/cutoff"||path==="/account/limits")return query===""?path:null;
+  if(path==="/markets"||path==="/historical/markets"){
+    if(!only(["series_ticker","limit","min_close_ts","max_close_ts","cursor"])||
+      !series.test(p.get("series_ticker")||"")||!integer("limit")||+p.get("limit")<1||+p.get("limit")>1000)return null;
+    if(["min_close_ts","max_close_ts"].some(k=>p.has(k)&&!integer(k)))return null;
+    return path+"?"+p.toString();
+  }
+  if(!only(["market_tickers","start_ts","end_ts","period_interval"])||
+    !integer("start_ts")||!integer("end_ts")||p.get("period_interval")!=="1")return null;
+  const span=(+p.get("end_ts")-+p.get("start_ts"))/60;
+  if(span<=0||span>10000)return null;
+  if(path==="/markets/candlesticks"){
+    const tickers=(p.get("market_tickers")||"").split(",");
+    if(tickers.length>100||tickers.some(t=>!ticker.test(t))||span*tickers.length>10000)return null;
+  }else{
+    const historical=path.match(/^\/historical\/markets\/([^/]+)\/candlesticks$/);
+    const recent=path.match(/^\/series\/([^/]+)\/markets\/([^/]+)\/candlesticks$/);
+    if(p.has("market_tickers")||span>15||!(historical&&ticker.test(historical[1])||recent&&series.test(recent[1])&&ticker.test(recent[2])&&recent[2].startsWith(recent[1]+"-")))return null;
+  }
+  return path+"?"+p.toString();
+}
 module.exports=async function handler(req,res){
   res.setHeader("Cache-Control","no-store");
   res.setHeader("X-Content-Type-Options","nosniff");
@@ -255,6 +292,33 @@ module.exports=async function handler(req,res){
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json(startSession(body));
+    if(action==="history_session") return res.status(200).json(startSession(body,"kalshi-history-v1"));
+    if(action==="upgrade_api_tier"){
+      // Require fresh password authorization. Never expose or accept arbitrary write paths.
+      startSession(body,"kalshi-history-v1");
+      let granted=false, outcome="NOT_CONFIRMED";
+      try{
+        await kalshi("POST","/account/api_usage_level/upgrade",undefined,true);
+        granted=true;outcome="GRANTED";
+      }catch(e){
+        if(e.status===403)outcome="NOT_ELIGIBLE_OR_FORBIDDEN";
+        else throw e;
+      }
+      // Report the effective tier, including any existing higher grants.
+      // The upgrade is not retried automatically if this verification fails.
+      try{
+        const limits=await kalshi("GET","/account/limits",undefined,true);
+        return res.status(200).json({granted,outcome,limits});
+      }catch{
+        return res.status(200).json({granted,outcome,limits:null});
+      }
+    }
+    if(action==="history_get"){
+      authenticate(req,"kalshi-history-v1");
+      const path=historyPath(body.path);
+      if(!path)return reject(res,400,"INVALID_HISTORY_PATH");
+      return res.status(200).json(await kalshi("GET",path,undefined,true));
+    }
     if(action==="balance") return res.status(200).json(await funds());
     if(action==="current_market") {
       const r=await kalshi("GET","/markets?series_ticker=KXBTC15M&status=open&limit=100");

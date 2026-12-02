@@ -17,7 +17,7 @@ function hmac(data) {
     .update("kalshi-start-session-v1\0").update(requiredPassword(),"utf8").digest();
   return crypto.createHmac("sha256",key).update(data).digest();
 }
-function startSession(body) {
+function startSession(body,scope="kalshi-orders-v1") {
   const expected=crypto.createHash("sha256")
     .update(requiredPassword(),"utf8").digest();
   const actual=crypto.createHash("sha256")
@@ -29,12 +29,12 @@ function startSession(body) {
   }
   const expiresAt=Date.now()+LIFETIME_MS;
   const data=Buffer.from(JSON.stringify({
-    scope:"kalshi-orders-v1",issuedAt:Date.now(),expiresAt,
+    scope,issuedAt:Date.now(),expiresAt,
     nonce:crypto.randomBytes(16).toString("hex")
   })).toString("base64url");
   return {sessionToken:data+"."+hmac(data).toString("base64url"),expiresAt};
 }
-function authenticate(req) {
+function authenticate(req,scope="kalshi-orders-v1") {
   requiredPassword();
   const authorization=req.headers?.authorization??req.headers?.Authorization;
   if(typeof authorization!=="string" || !authorization.startsWith("Bearer "))
@@ -53,7 +53,7 @@ function authenticate(req) {
   try {session=JSON.parse(Buffer.from(parts[0],"base64url").toString());}
   catch {fail("TRADING_SESSION_INVALID");}
   const now=Date.now();
-  if(session.scope!=="kalshi-orders-v1" ||
+  if(session.scope!==scope ||
       !Number.isSafeInteger(session.issuedAt) ||
       session.issuedAt>now+10000 ||
       !Number.isSafeInteger(session.expiresAt) ||

@@ -69,6 +69,7 @@ class KalshiOvernightBacktestService:Service(){
         Thread({
             var finalStatus="Backtest interrupted; open the app to run again."
             try{
+                check(KalshiHistoryAuth.hasSession()){"HISTORY_AUTH_REQUIRED"}
                 val report=if(ledger.status().active) "PARTIAL COVERAGE: Backtest stopped: live trader is active."
                     else KalshiSixCoinResearch.run(File(filesDir,"kalshi-six-coin-history-v1"),{cancelled.get()||ledger.status().active}){text->
                         setProgress(this,text)
@@ -83,6 +84,7 @@ class KalshiOvernightBacktestService:Service(){
             }catch(e:Exception){
                 finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)
             }finally{
+                KalshiHistoryAuth.clear()
                 setProgress(this,finalStatus)
                 runCatching{ledger.close()}
                 runCatching{wake?.let{if(it.isHeld)it.release()}}
