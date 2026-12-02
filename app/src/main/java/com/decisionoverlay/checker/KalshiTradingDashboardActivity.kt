@@ -231,7 +231,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Kalshi-BTC-100-day-profit-drivers-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Kalshi-BTC-100-day-take-profit-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -258,7 +258,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
-    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes all timing and stop comparisons, daily profit, ledger and coverage audit.]"
+    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes all take-profit, timing and stop comparisons, daily profit, ledger and coverage audit.]"
     private fun upgradeApiTier(){
         if(!unlocked||authorizingHistory||authorizingStart||ledger.status().active||KalshiOvernightBacktestService.running()){
             Toast.makeText(this,"Stop the trader and backtest before upgrading.",Toast.LENGTH_LONG).show()
