@@ -55,4 +55,26 @@ class KalshiBtcEntryTimingResearchTest {
         assertEquals(904L,closed.single().first)
         assertEquals(r.end-10000L,closed.single().second)
     }
+
+    @Test fun profitDriversResetEachDayAndSeparateHoldout(){
+        fun q(left:Int,bid:Double,ask:Double)=Kalshi40Research.Quote(left,bid,ask,null,null)
+        val end=Instant.parse("2026-12-01T15:15:00Z").epochSecond
+        val slots=KalshiBtcEntryTimingResearch.VALIDATION_SLOTS
+        val quotes=listOf(q(14,49.0,50.0),q(13,29.0,30.0),q(12,15.0,16.0))
+        val markets=listOf(0,96,70*96).map{idx->
+            val close=end-(slots-1-idx)*900L
+            Kalshi40Research.Market(idx,true,quotes,close+4)
+        }
+        val trades=KalshiBtcTrailingResearch.entries(markets,end,30,slots=slots).trades
+        val base=KalshiBtcTrailingResearch.simulate(listOf(trades.first()),KalshiBtcTrailingResearch.Config(30,11,0))
+        val report=KalshiBtcEntryTimingResearch.profitDrivers(markets,end,{false},{})
+        val lines=report.lines()
+        val train=lines.first{it.startsWith("BASELINE 13..7 left all hours,11,TRAIN,")}
+        val holdout=lines.first{it.startsWith("BASELINE 13..7 left all hours,11,HOLDOUT,")}
+        val fmt=java.util.Locale.US
+        assertEquals(String.format(fmt,"%.2f",2*(base.end-10000L)/100.0),train.split(",")[10])
+        assertEquals(String.format(fmt,"%.2f",(base.end-10000L)/100.0),holdout.split(",")[10])
+        assertTrue(lines.any{it.startsWith("BASELINE hold to settlement,0,TRAIN,70,2,2,")})
+        assertTrue(report.contains("TOP 20 TRAINING-ONLY RANKING"))
+    }
 }
