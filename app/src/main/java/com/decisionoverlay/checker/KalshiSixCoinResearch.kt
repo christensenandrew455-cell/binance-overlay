@@ -107,6 +107,9 @@ internal object KalshiSixCoinResearch {
             rows.filter{it.limit==null && it.timing.hour==null && it.timing.left==null}.forEach{appendLine(it.line())}
             appendLine("TRAINING SHORTLIST: individual hour x minute, sorted by training Wilson lower bound; holdout is descriptive, not used to select.")
             appendLine("training_qualified=${ranked.size} holdout_meets_minimums=${ranked.count{qualifies(it.wins(it.hold),it.hold.n,MIN_HOLDOUT)}}")
+            if(ranked.isEmpty())appendLine("NO QUALIFYING TIMING RULE: insufficient training hits or win rate not above 60%.")
+            else if(ranked.none{qualifies(it.wins(it.hold),it.hold.n,MIN_HOLDOUT)})
+                appendLine("NO VALIDATED TIMING RULE: all training candidates failed holdout minimums.")
             appendLine("holdout_status,$heading")
             ranked.forEach{r->appendLine("${if(qualifies(r.wins(r.hold),r.hold.n,MIN_HOLDOUT)) "MEETS_MINIMUMS" else "FAILED_OR_INSUFFICIENT"},${r.line()}")}
             appendLine("EVERY TIMING COMBINATION (including zero hits; do not sum overlapping rows)")

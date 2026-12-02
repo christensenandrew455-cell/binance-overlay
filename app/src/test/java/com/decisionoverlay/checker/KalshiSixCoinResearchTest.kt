@@ -16,12 +16,13 @@ class KalshiSixCoinResearchTest {
         assertTrue(KalshiSixCoinResearch.lower(70,100)>KalshiSixCoinResearch.lower(7,10))
         assertEquals(0.0,KalshiSixCoinResearch.lower(0,0),0.0)
     }
-    @Test fun emptyCoinDoesNotInventTimingOrStop(){
+    @Test fun emptyCoinDoesNotInventTiming(){
         val report=KalshiSixCoinResearch.reportCoin("SOL",emptyList(),
             Instant.parse("2026-12-01T17:30:00Z").epochSecond,{false},{})
         assertTrue(report.contains("complete=0/9600"))
         assertTrue(report.contains("NO QUALIFYING TIMING RULE"))
-        assertFalse(report.contains("MEETS MINIMUMS"))
+        assertTrue(report.contains("training_qualified=0 holdout_meets_minimums=0"))
+        assertFalse(report.lineSequence().any{it.startsWith("MEETS_MINIMUMS,")})
     }
     @Test fun correctSixCoinsAndChronologicalSplit(){
         assertEquals(setOf("SOL","HYPE","DOGE","BNB","ZEC","NEAR"),KalshiSixCoinResearch.coins.toSet())
