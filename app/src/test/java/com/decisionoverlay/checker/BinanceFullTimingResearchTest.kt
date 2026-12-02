@@ -47,7 +47,10 @@ class BinanceFullTimingResearchTest {
     }
     @Test fun stopUsesLaterObservedScoreNotThresholdAndCanCutWinner(){
         val m=market(30.0,35.0,42.0,23.7,80.0)
-        val e=BinanceFullTimingResearch.events(m,end).single{it.key.yes && it.key.pattern==30 && it.key.mode==2 && it.key.delay==13}
+        val entries=BinanceFullTimingResearch.events(m,end).filter{it.key.yes && it.key.pattern==30 && it.key.mode==2 && it.key.delay==13}
+        assertEquals(listOf(3,5),entries.map{it.key.elapsed})
+        val e=entries.first()
+        assertEquals(BinanceFullTimingResearch.Exit(100,false),BinanceFullTimingResearch.stopExit(m,entries.last(),30))
         assertEquals(BinanceFullTimingResearch.Exit(100,false),BinanceFullTimingResearch.stopExit(m,e,0))
         assertEquals(BinanceFullTimingResearch.Exit(23,true),BinanceFullTimingResearch.stopExit(m,e,30))
         assertEquals(BinanceFullTimingResearch.Exit(100,false),BinanceFullTimingResearch.stopExit(m,e,20))
