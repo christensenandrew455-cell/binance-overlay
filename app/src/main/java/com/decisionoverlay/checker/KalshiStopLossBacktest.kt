@@ -4,6 +4,8 @@ import android.os.SystemClock
 import android.util.AtomicFile
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -16,8 +18,44 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorCompletionService
 
-/** Public Kalshi GET endpoints only. No credentials, order calls or live changes. */
-internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M"){
+/** Password-authorized read-only session; never persist password, token or Kalshi private key. */
+internal object KalshiHistoryAuth {
+    private const val URL="https://binance-overlay.vercel.app/api/kalshi"
+    private val client=OkHttpClient.Builder().callTimeout(35,TimeUnit.SECONDS).followRedirects(false).build()
+    @Volatile private var token:String?=null
+    @Volatile var spacingFloor=50L
+        private set
+    fun hasSession()=token!=null
+    fun clear(){token=null;spacingFloor=50L}
+    private fun post(payload:JSONObject,bearer:String?=null):Request {
+        val b=Request.Builder().url(URL).post(payload.toString().toRequestBody("text/plain; charset=utf-8".toMediaType()))
+        if(bearer!=null)b.header("Authorization","Bearer $bearer")
+        return b.build()
+    }
+    fun authorize(password:String){
+        clear()
+        val t=client.newCall(post(JSONObject().put("action","history_session").put("password",password))).execute().use{r->
+            if(!r.isSuccessful)error("HISTORY_AUTH_HTTP_"+r.code)
+            JSONObject(r.body?.string().orEmpty()).getString("sessionToken")
+        }
+        require(t.length in 60..2048){"INVALID_HISTORY_SESSION"}
+        // Read the account's budget before starting; reserve headroom for other requests.
+        val limits=client.newCall(post(JSONObject().put("action","history_get").put("path","/account/limits"),t)).execute().use{r->
+            if(!r.isSuccessful)error("HISTORY_LIMITS_HTTP_"+r.code)
+            JSONObject(r.body?.string().orEmpty())
+        }
+        val refill=limits.optJSONObject("read")?.optDouble("refill_rate",0.0)?:0.0
+        require(refill.isFinite()&&refill>0.0){"HISTORY_LIMITS_INVALID"}
+        spacingFloor=kotlin.math.ceil(10000.0/(refill*0.8)).toLong().coerceIn(20L,4000L)
+        token=t
+    }
+    fun request(path:String):Request {
+        val t=token?:error("HISTORY_AUTH_REQUIRED")
+        return post(JSONObject().put("action","history_get").put("path",path),t)
+    }
+}
+/** Read-only historical GET endpoints; signed through the history bridge for six-coin research. */
+internal class KalshiStopLossBacktest(private val cache:File,private val series:String="KXBTC15M",private val authenticated:Boolean=false){
     private val zone=ZoneId.of("America/New_York")
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
     // One shared public-API pacing gate across all workers and all coin scans.
@@ -37,7 +75,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                 if(cancel()||Thread.currentThread().isInterrupted)error("BACKTEST_CANCELLED")
                 val wait=synchronized(gate){
                     val now=SystemClock.elapsedRealtime()
-                    if(now>=nextRequest){nextRequest=now+spacing;0L}
+                    if(now>=nextRequest){nextRequest=now+maxOf(spacing,KalshiHistoryAuth.spacingFloor.takeIf{KalshiHistoryAuth.hasSession()}?:MIN_SPACING);0L}
                     else nextRequest-now
                 }
                 if(wait==0L)return
@@ -54,7 +92,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                 }
             }
         }
-        fun rateText()=synchronized(gate){"%.1f".format(Locale.US,1000.0/spacing)}
+        fun rateText()=synchronized(gate){"%.1f".format(Locale.US,1000.0/maxOf(spacing,KalshiHistoryAuth.spacingFloor.takeIf{KalshiHistoryAuth.hasSession()}?:MIN_SPACING))}
         fun defer(ms:Long,rateLimited:Boolean){
             synchronized(gate){
                 val now=SystemClock.elapsedRealtime()
@@ -73,12 +111,14 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
         repeat(4){attempt->
             acquire(cancel)
             try{
-                http.newCall(Request.Builder().url("https://external-api.kalshi.com/trade-api/v2"+path).build()).execute().use{r->
+                val request=if(authenticated)KalshiHistoryAuth.request(path) else Request.Builder().url("https://external-api.kalshi.com/trade-api/v2"+path).build()
+                http.newCall(request).execute().use{r->
                     if(r.isSuccessful){
                         val data=JSONObject(r.body?.string().orEmpty())
                         success()
                         return data
                     }
+                    if(authenticated&&r.code in listOf(401,403))error("HISTORY_AUTH_EXPIRED")
                     if(r.code!=429&&r.code !in 500..599&&r.code!=408)error("Kalshi HTTP "+r.code)
                     val retry=if(r.code==429){
                         val header=r.header("Retry-After")
@@ -195,16 +235,16 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
         var found=0;var attempted=0;var fallback=0;var recovered=0;var missingTargets=0;var missingOhlc=0
         try{
             val cutoff=runCatching{Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond}.getOrElse{
-                if(cancel())throw it
+                if(cancel()||it.message=="HISTORY_AUTH_EXPIRED"||it.message=="HISTORY_AUTH_REQUIRED")throw it
                 errors.add("Cutoff: "+it.message);Long.MIN_VALUE
             }
             val markets=mutableListOf<Market>()
             try{
                 markets+=list("/markets?series_ticker=$series&limit=1000&min_close_ts=${expected.first()-1}&max_close_ts=${expected.last()+1}",false,indexes.keys,cancel,progress)
-            }catch(e:Exception){if(cancel())throw e;errors.add("Recent index: "+e.message)}
+            }catch(e:Exception){if(cancel()||e.message=="HISTORY_AUTH_EXPIRED"||e.message=="HISTORY_AUTH_REQUIRED")throw e;errors.add("Recent index: "+e.message)}
             if(expected.first()<cutoff){
                 try{markets+=list("/historical/markets?series_ticker=$series&limit=1000",true,indexes.keys,cancel,progress)}
-                catch(e:Exception){if(cancel())throw e;errors.add("Archive index: "+e.message)}
+                catch(e:Exception){if(cancel()||e.message=="HISTORY_AUTH_EXPIRED"||e.message=="HISTORY_AUTH_REQUIRED")throw e;errors.add("Archive index: "+e.message)}
             }
             val grouped=markets.distinctBy{it.ticker}.groupBy{it.close}
             val chosen=grouped.values.filter{it.size==1}.map{it.single()}.sortedBy{it.close}
@@ -253,7 +293,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                                     val p=parse(row,m);parsed[m.ticker]=p
                                     if(p.reason=="OK")save(m,row)
                                 }
-                            }catch(e:Exception){if(cancel())throw e;groupErrors.add("Batch ${first.ticker}: "+e.message)}
+                            }catch(e:Exception){if(cancel()||e.message=="HISTORY_AUTH_EXPIRED"||e.message=="HISTORY_AUTH_REQUIRED")throw e;groupErrors.add("Batch ${first.ticker}: "+e.message)}
                         }
                         for(m in group){
                             if(cancel())error("BACKTEST_CANCELLED")
@@ -264,7 +304,7 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                                 try{
                                     val row=single(m,cancel,progress);p=parse(row,m)
                                     if(p.reason=="OK"){groupRecovered++;save(m,row)}
-                                }catch(e:Exception){if(cancel())throw e;singleError=" SINGLE_HTTP="+e.message}
+                                }catch(e:Exception){if(cancel()||e.message=="HISTORY_AUTH_EXPIRED"||e.message=="HISTORY_AUTH_REQUIRED")throw e;singleError=" SINGLE_HTTP="+e.message}
                             }
                             val reason=p?.reason?:"NO_MARKET_CANDLE_RESPONSE"
                             if(m.target=="MISSING")groupMissingTargets++
@@ -300,7 +340,11 @@ internal class KalshiStopLossBacktest(private val cache:File,private val series:
                 pool.shutdownNow()
                 pool.awaitTermination(35,TimeUnit.SECONDS)
             }
-        }catch(e:Exception){errors.add(e.message?:e.javaClass.simpleName)}
+        }catch(e:Exception){
+            val cause=e.cause?:e
+            if(cause.message=="HISTORY_AUTH_EXPIRED"||cause.message=="HISTORY_AUTH_REQUIRED")throw cause
+            errors.add(e.message?:e.javaClass.simpleName)
+        }
         if(cancel())error("BACKTEST_CANCELLED")
         valid.sortBy{it.index}
         collect?.invoke(valid.toList())
