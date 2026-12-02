@@ -231,7 +231,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Kalshi-hourly-40-to-48-10-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Kalshi-hourly-capped-exposure-10-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
