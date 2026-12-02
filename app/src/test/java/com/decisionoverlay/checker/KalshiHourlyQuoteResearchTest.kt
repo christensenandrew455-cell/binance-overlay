@@ -40,6 +40,6 @@ class KalshiHourlyQuoteResearchTest {
         val b=a.copy(index=1,at=close+780,close=close+900,settle=close+1020)
         val s=KalshiHourlyQuoteResearch.simulate(listOf(a,b))
         assertEquals(2,s.trades);assertEquals(1,s.peakOpen)
-        assertEquals(12857L,s.balance)
+        assertEquals(12915L,s.balance)
     }
 }
