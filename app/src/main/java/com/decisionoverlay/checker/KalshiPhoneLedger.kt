@@ -85,10 +85,10 @@ internal class KalshiPhoneLedger(context: Context) :
             forceStop("UNKNOWN_ORDER: review Kalshi executions")
             return "UNKNOWN_ORDER: review before restarting"
         }
-        if (funds.equityCents < 10000) return "Balance below $100"
+        if (s.anchor==0L && funds.equityCents < 10000) return "Initial balance below $100"
         val anchor=if(s.anchor == 0L) funds.equityCents else s.anchor
-        val wager=if(s.anchor == 0L) (anchor * 30L / 100).coerceAtMost(60000)
-                  else s.wager
+        val wager=KalshiHourlyLiveStrategy.budget(funds.equityCents,funds.cashCents)
+        if(wager<KalshiHourlyLiveStrategy.COST_CEILING_CENTS)return "Insufficient available cash"
         writableDatabase.execSQL("""UPDATE state SET active=1,anchor=?,wager=?,reason='TRADING_ACTIVE',
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
@@ -127,17 +127,11 @@ internal class KalshiPhoneLedger(context: Context) :
             return null
         }
         var anchor=s.anchor
-        var wager=s.wager
-        while (anchor <= Long.MAX_VALUE/2 && funds.equityCents >= anchor*2) {
-            anchor*=2
-            wager=(anchor*30/100).coerceAtMost(60000)
-        }
-        if (anchor != s.anchor) {
-            writableDatabase.execSQL("UPDATE state SET anchor=?,wager=? WHERE id=1",
-                arrayOf(anchor,wager))
-            log("DOUBLED", "Anchor=${anchor}c fixed stake=${wager}c")
-        }
-        if(funds.equityCents < 10000 || funds.cashCents < wager) return null
+        while (anchor <= Long.MAX_VALUE/2 && funds.equityCents >= anchor*2) anchor*=2
+        val wager=KalshiHourlyLiveStrategy.budget(funds.equityCents,funds.cashCents)
+        writableDatabase.execSQL("UPDATE state SET anchor=?,wager=? WHERE id=1",arrayOf(anchor,wager))
+        if(anchor!=s.anchor)log("DOUBLED","Drawdown anchor=${anchor}c")
+        if(wager<KalshiHourlyLiveStrategy.COST_CEILING_CENTS)return null
         return wager
     }
 
@@ -155,7 +149,7 @@ internal class KalshiPhoneLedger(context: Context) :
             writableDatabase.execSQL("""INSERT INTO orders
                 (ticker,outcome,client_id,count,status,created) VALUES (?,?,?,?,?,?)""",
                 arrayOf(ticker,outcome,clientId,count,"UNCERTAIN",System.currentTimeMillis()))
-            log("ORDER_SENT","ticker=$ticker outcome=$outcome contracts=$count id=$clientId max=69c")
+            log("ORDER_SENT","ticker=$ticker outcome=$outcome contracts=$count id=$clientId max=40c")
             return true
         } catch(_: Exception) { return false }
     }
