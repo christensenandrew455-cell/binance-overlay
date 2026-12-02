@@ -51,7 +51,7 @@ internal object KalshiHourlyQuoteResearch {
     data class Result(val balance:Long,val trades:Int,val wins:Int,val skipped:Int,val fees:Long,
         val maxDrawdown:Double,val peakOpen:Int,val missingSettlement:Int,val locked:Boolean,val rows:List<String>)
     private data class Position(val signal:Signal,val count:Int,val cost:Long,val settled:Long)
-    /** Book equity = cash plus unreleased position cost. No unsettled profits are spent.
+    /** Book equity = cash plus unreleased position principal; fees expensed at entry. No unsettled profits are spent.
      * Missing settlement timestamps use explicit sensitivity assumption, not fabricated official times.
      */
     internal fun simulate(signals:List<Signal>,fallbackDelay:Long=900L):Result{
@@ -59,7 +59,7 @@ internal object KalshiHourlyQuoteResearch {
         var trades=0;var wins=0;var skipped=0;var fees=0L;var peakOpen=0;var missing=0;var locked=false
         val rows=mutableListOf<String>()
         val positions=mutableListOf<Position>()
-        fun equity()=cash+positions.sumOf{it.cost}
+        fun equity()=cash+positions.sumOf{it.count*40L}
         fun track(){
             val e=equity()
             peak=maxOf(peak,e);dd=maxOf(dd,100.0*(peak-e)/peak)
@@ -68,9 +68,11 @@ internal object KalshiHourlyQuoteResearch {
         }
         fun release(at:Long){
             val due=positions.filter{it.settled<=at}.sortedBy{it.settled}
-            for(p in due){
-                cash+=if(p.signal.won)p.count*100L else 0L
-                positions.remove(p)
+            for(group in due.groupBy{it.settled}.values){
+                for(p in group){
+                    cash+=if(p.signal.won)p.count*100L else 0L
+                    positions.remove(p)
+                }
                 track()
             }
         }
@@ -90,6 +92,7 @@ internal object KalshiHourlyQuoteResearch {
             val settled=s.settle?:s.close+fallbackDelay
             positions.add(Position(s,n,cost,settled))
             peakOpen=maxOf(peakOpen,positions.size)
+            track()
             rows.add(listOf(s.coin,Instant.ofEpochSecond(s.at),Instant.ofEpochSecond(s.close),
                 Instant.ofEpochSecond(settled),s.settle!=null,if(s.yes)"YES" else "NO",
                 n,money(stake),money(before),money(cost),money(f),s.won,money(if(s.won)n*100L-cost else -cost)).joinToString(","))
@@ -129,7 +132,7 @@ internal object KalshiHourlyQuoteResearch {
             if(coverage.values.any{it!=SLOTS})appendLine("PARTIAL COVERAGE: see data audits; no invented quotes.")
             appendLine("SOURCE: Kalshi API only, YES ask close and NO ask = 100 minus YES bid close; official YES/NO outcomes. No Binance requests. This is a different signal source from the Binance chart score.")
             appendLine("ENTRY: earlier completed minute touches/crosses 30c; upward crossing into 40c within 1..13 elapsed minutes. Use completed-minute samples only, no same-candle anchor/entry. First qualifying attempt per coin-market; tied first sides omitted. If observed ask exceeds 40c, count as missed, not a 40c fill. Exact 40c close is a hypothetical full fill, not verified depth or execution.")
-            appendLine("BANKROLL: one shared $100 starting cash; 10% current book equity or available cash, capped $50 incl. fees. Whole contracts sized conservatively at 42c each; standard 1.68c fee per contract at 40c rounded UP per order to a cent; no settlement fee modeled. Hold to settlement, no trade stop. Existing 50% drawdown lock modeled using book equity and doubling anchor.")
+            appendLine("BANKROLL: one shared $100 starting cash; 10% current book equity (cash plus open position principal, fees expensed immediately) or available cash, capped $50 incl. fees. Whole contracts sized conservatively at 42c each; standard 1.68c fee per contract at 40c rounded UP per order to a cent; no settlement fee modeled. Hold to settlement, no trade stop. Existing 50% drawdown lock modeled using book equity and doubling anchor.")
             appendLine("Use reported settlement_ts when available, otherwise assume close +15 minutes; second scenario assumes immediate expiry settlement for missing timestamps only. Cash not reused before release. No mark-to-market, shard allocation, order depth or network delay modeled. All balances hypothetical.")
             appendLine("ALL SIGNALS: "+stats(all))
             appendLine("FIRST ATTEMPTS: "+stats(first)+" conflicting_first=${scans.values.sumOf{it.conflicts}}")
