@@ -30,8 +30,10 @@ class KalshiHourlyQuoteResearchTest {
         val a=KalshiHourlyQuoteResearch.Signal("BTC",959,close-120,close,close+120,true,true,40.0)
         val b=a.copy(coin="ETH",at=a.at+60)
         val s=KalshiHourlyQuoteResearch.simulate(listOf(a,b))
-        assertEquals(2,s.trades);assertEquals(2,s.peakOpen)
-        assertEquals(12682L,s.balance);assertEquals(78L,s.fees)
+        assertEquals(1,s.trades);assertEquals(1,s.peakOpen)
+        assertEquals(11341L,s.balance);assertEquals(39L,s.fees)
+        assertEquals(1,s.exposureSkipped)
+        assertTrue(s.peakExposurePct<=10.0)
         assertEquals(39L,KalshiHourlyQuoteResearch.fee(23))
         assertEquals(5000L,KalshiHourlyQuoteResearch.budget(100000,100000))
         assertEquals(300L,KalshiHourlyQuoteResearch.budget(100000,300))
@@ -78,5 +80,33 @@ class KalshiHourlyQuoteResearchTest {
         assertTrue(locked.locked)
         assertTrue(locked.trades<full.trades)
         assertTrue(full.balance<locked.balance)
+    }
+
+    @Test fun sameMarketCannotBePurchasedAgainEvenOnOppositeSide(){
+        val a=KalshiHourlyQuoteResearch.Signal("BTC",959,close-120,close,close+120,true,true,40.0)
+        val b=a.copy(at=a.at+60,yes=false,won=false,ask=44.0)
+        val s=KalshiHourlyQuoteResearch.simulate(listOf(a,b))
+        assertEquals(1,s.trades)
+        assertEquals(1,s.duplicateSkipped)
+        assertEquals(11341L,s.balance)
+        assertTrue(s.peakExposurePct<=10.0)
+    }
+    @Test fun missedPriceDoesNotConsumeMarketPurchase(){
+        val a=KalshiHourlyQuoteResearch.Signal("BTC",959,close-180,close,close+120,true,true,49.0)
+        val b=a.copy(at=a.at+60,ask=42.0)
+        val s=KalshiHourlyQuoteResearch.simulate(listOf(a,b))
+        assertEquals(1,s.trades)
+        assertEquals(0,s.duplicateSkipped)
+        assertTrue(s.peakExposurePct<=10.0)
+    }
+    @Test fun budgetFreedOnlyAtOfficialSettlement(){
+        val a=KalshiHourlyQuoteResearch.Signal("BTC",1,close-120,close,close+120,true,true,40.0)
+        val b=a.copy(coin="ETH",index=2,at=close+60,close=close+900,settle=close+1020)
+        val c=b.copy(at=close+180)
+        val s=KalshiHourlyQuoteResearch.simulate(listOf(a,b,c))
+        assertEquals(2,s.trades)
+        assertEquals(1,s.exposureSkipped)
+        assertEquals(12915L,s.balance)
+        assertTrue(s.peakExposurePct<=10.0)
     }
 }
