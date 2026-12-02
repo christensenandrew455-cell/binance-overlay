@@ -65,7 +65,8 @@ internal object KalshiHourlyQuoteResearch {
     internal fun budget(equity:Long,cash:Long)=minOf(5000L,equity.coerceAtLeast(0)/10,cash.coerceAtLeast(0))
     internal fun fee(count:Int,p:Int=4000):Long=ceilDiv(7L*count*p*(10000L-p),100000000L)
     data class Result(val balance:Long,val trades:Int,val wins:Int,val skipped:Int,val fees:Long,
-        val maxDrawdown:Double,val peakOpen:Int,val missingSettlement:Int,val locked:Boolean,val rows:List<String>)
+        val maxDrawdown:Double,val peakOpen:Int,val missingSettlement:Int,val locked:Boolean,val rows:List<String>,
+        val duplicateSkipped:Int,val exposureSkipped:Int,val peakExposurePct:Double)
     private data class Position(val signal:Signal,val count:Int,val cost:Long,val settled:Long,val principal:Long)
     /** Book equity = cash plus unreleased position principal; fees expensed at entry. No unsettled profits are spent.
      * Missing settlement timestamps use explicit sensitivity assumption, not fabricated official times.
@@ -75,6 +76,8 @@ internal object KalshiHourlyQuoteResearch {
         var trades=0;var wins=0;var skipped=0;var fees=0L;var peakOpen=0;var missing=0;var locked=false
         val rows=mutableListOf<String>()
         val positions=mutableListOf<Position>()
+        val purchased=hashSetOf<Pair<String,Int>>()
+        var duplicateSkipped=0;var exposureSkipped=0;var peakExposurePct=0.0
         fun equity()=cash+positions.sumOf{it.principal}
         fun track(){
             val e=equity()
@@ -96,13 +99,20 @@ internal object KalshiHourlyQuoteResearch {
         for(s in signals.sortedWith(compareBy<Signal>{it.at}.thenBy{it.coin}.thenBy{it.yes})){
             release(s.at);track()
             if(locked||!atLimit(s)){skipped++;continue}
-            val stake=budget(equity(),cash)
+            val key=s.coin to s.index
+            if(key in purchased){skipped++;duplicateSkipped++;continue}
+            val currentEquity=equity()
+            val openCost=positions.sumOf{it.cost}
+            val stake=minOf(5000L,cash,(currentEquity/10-openCost).coerceAtLeast(0L))
             val p=priceUnits(s)
-            val n=contracts(stake,p)
-            if(n<=0){skipped++;continue}
+            var n=contracts(stake,p)
+            // Include existing commitments and the new fee's effect on equity.
+            while(n>0&&(openCost+cost(n,p))*10>currentEquity-fee(n,p))n--
+            if(n<=0){skipped++;exposureSkipped++;continue}
             val principal=principal(n,p)
             val f=fee(n,p);val cost=principal+f
-            check(cost<=stake)
+            check(cost<=stake && (openCost+cost)*10<=currentEquity-f)
+            check(purchased.add(key))
             val before=cash
             cash-=cost;fees+=f
             trades++;if(s.won)wins++
@@ -110,18 +120,22 @@ internal object KalshiHourlyQuoteResearch {
             val settled=s.settle?:s.close+fallbackDelay
             positions.add(Position(s,n,cost,settled,principal))
             peakOpen=maxOf(peakOpen,positions.size)
+            val exposureAfter=positions.sumOf{it.cost}
+            val equityAfter=equity()
+            check(exposureAfter*10<=equityAfter)
+            peakExposurePct=maxOf(peakExposurePct,100.0*exposureAfter/equityAfter)
             track()
             rows.add(listOf(s.coin,Instant.ofEpochSecond(s.at),Instant.ofEpochSecond(s.close),
                 Instant.ofEpochSecond(settled),s.settle!=null,if(s.yes)"YES" else "NO",
-                fmt(p/100.0),n,money(stake),money(before),money(cost),money(f),s.won,money(if(s.won)n*100L-cost else -cost)).joinToString(","))
+                fmt(p/100.0),n,money(stake),money(before),money(cost),money(f),money(currentEquity),money(openCost),money(exposureAfter),money(equityAfter),s.won,money(if(s.won)n*100L-cost else -cost)).joinToString(","))
         }
         release(Long.MAX_VALUE)
-        return Result(cash,trades,wins,skipped,fees,dd,peakOpen,missing,locked,rows)
+        return Result(cash,trades,wins,skipped,fees,dd,peakOpen,missing,locked,rows,duplicateSkipped,exposureSkipped,peakExposurePct)
     }
     private fun stats(s:List<Signal>)="hits=${s.size} wins=${s.count{it.won}} losses=${s.count{!it.won}} win_rate="+
         (if(s.isEmpty())"NA" else fmt(100.0*s.count{it.won}/s.size)+"%")+" hits/day="+fmt(s.size/10.0)
     private fun Result.summary()="ending=$"+money(balance)+" net=$"+money(balance-10000)+" trades=$trades wins=$wins losses=${trades-wins} win_rate="+
-        (if(trades==0)"NA" else fmt(100.0*wins/trades)+"%")+" trades/day="+fmt(trades/10.0)+" fees=$"+money(fees)+" max_book_drawdown="+fmt(maxDrawdown)+"% peak_open=$peakOpen skipped=$skipped missing_settlement_ts=$missingSettlement drawdown_locked=$locked"
+        (if(trades==0)"NA" else fmt(100.0*wins/trades)+"%")+" trades/day="+fmt(trades/10.0)+" fees=$"+money(fees)+" max_book_drawdown="+fmt(maxDrawdown)+"% peak_open=$peakOpen skipped=$skipped duplicate_skipped=$duplicateSkipped exposure_or_cash_skipped=$exposureSkipped peak_entry_exposure_pct=${fmt(peakExposurePct)} missing_settlement_ts=$missingSettlement drawdown_locked=$locked"
     fun run(cache:File,cancel:()->Boolean,progress:(String)->Unit):String{
         val snapshot=File(cache,"kalshi-ten-day-end-v1.txt")
         val end=runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0&&it%900==0L}
@@ -152,15 +166,15 @@ internal object KalshiHourlyQuoteResearch {
             appendLine("Coverage=${coverage.values.sum()}/${coins.size*SLOTS}; missing markets excluded; daily frequency divided by 10 calendar-day equivalents.")
             if(coverage.values.any{it!=SLOTS})appendLine("PARTIAL COVERAGE: see data audits; no invented quotes.")
             appendLine("SOURCE: Kalshi API only, YES ask close and NO ask = 100 minus YES bid close; official YES/NO outcomes. No Binance requests. This is a different signal source from the Binance chart score.")
-            appendLine("ENTRY: earlier completed minute touches/crosses 30c; upward crossing into 40c within 1..13 elapsed minutes. Use completed-minute samples only, no same-candle anchor/entry. Every qualifying upward crossing is counted, including repeated entries. Accept observed close ask from 40c to strictly below 49c at its actual recorded price; 49c and higher are skipped. Later qualifying entries can still be accepted. No unobserved 40c fill inferred from candle range; no actual execution or depth verified.")
-            appendLine("BANKROLL: one shared $100 starting cash; 10% current book equity (cash plus open position principal, fees expensed immediately) or available cash, capped $50 incl. fees. Whole contracts sized to actual observed ask plus standard taker fee 0.07*C*P*(1-P), rounded up to a cent per order; principal rounded up to a cent per order. Hold to settlement, no trade stop. Main replay continues all ten days while affordable; separate scenario preserves existing 50% drawdown lock with doubling anchor. Repeated entries may increase total exposure.")
+            appendLine("ENTRY: earlier completed minute touches/crosses 30c; upward crossing into 40c within 1..13 elapsed minutes. Use completed-minute samples only, no same-candle anchor/entry. Every qualifying upward crossing is counted for signal statistics only. At most one simulated purchase per coin-market across both sides. Accept observed close ask from 40c to strictly below 49c at its actual recorded price; 49c and higher are skipped. Later qualifying entries can be accepted only if no purchase has yet occurred in that market. No unobserved 40c fill inferred from candle range; no actual execution or depth verified.")
+            appendLine("BANKROLL: one shared $100 starting cash; Total open all-in cost after each purchase cannot exceed 10% of current book equity (cash plus open position principal, fees expensed immediately). New order budget subtracts outstanding all-in costs, respects cash and is capped $50 incl. fees per order. Whole contracts sized to actual observed ask plus standard taker fee 0.07*C*P*(1-P), rounded up to a cent per order; principal rounded up to a cent per order. Hold to settlement, no trade stop. Main replay continues all ten days while affordable; separate scenario preserves existing 50% drawdown lock with doubling anchor. No repeated purchases of the same coin-market; no simultaneous order can bypass the aggregate entry cap. Settlement-driven equity declines can temporarily increase the ratio; no forced sale is modeled.")
             appendLine("Use reported settlement_ts when available, otherwise assume close +15 minutes; second scenario assumes immediate expiry settlement for missing timestamps only. Cash not reused before release. No mark-to-market, shard allocation, order depth or network delay modeled. All balances hypothetical.")
             appendLine("ALL SIGNALS: "+stats(all))
             appendLine("FIRST ATTEMPTS: "+stats(first)+" conflicting_first=${scans.values.sumOf{it.conflicts}}")
             appendLine("AT 40c TO BELOW 49c: "+stats(fill)+" above_limit_missed=${all.size-fill.size}")
             appendLine("FIRST ELIGIBLE PER MARKET: "+stats(firstFill))
-            appendLine("SHARED BANKROLL ALL ELIGIBLE NO DRAWDOWN LOCK: "+result.summary())
-            appendLine("SHARED BANKROLL FIRST ELIGIBLE PER MARKET: "+firstResult.summary())
+            appendLine("SHARED BANKROLL ONE PURCHASE PER MARKET, TOTAL 10% EXPOSURE, NO DRAWDOWN LOCK: "+result.summary())
+            appendLine("SHARED BANKROLL FIRST SIGNAL ONLY (NO LATER RETRY): "+firstResult.summary())
             appendLine("SHARED BANKROLL WITH EXISTING DRAWDOWN LOCK: "+lockedResult.summary())
             appendLine("=== ENTRY PRICE BREAKDOWN ===")
             for(p in 40..48)appendLine("$p to below ${p+1}c "+stats(fill.filter{priceUnits(it)/100==p}))
@@ -180,7 +194,7 @@ internal object KalshiHourlyQuoteResearch {
                 appendLine("${Instant.ofEpochSecond(from)} hits=${group.size} wins=${group.count{it.won}} losses=${group.count{!it.won}}")
             }
             appendLine("=== SIMULATED ORDER LEDGER ===")
-            appendLine("coin,entry_utc,close_utc,release_utc,official_settlement_timestamp,side,entry_cents,contracts,budget_USD,cash_before_USD,cost_USD,fee_USD,won,net_USD")
+            appendLine("coin,entry_utc,close_utc,release_utc,official_settlement_timestamp,side,entry_cents,contracts,budget_USD,cash_before_USD,cost_USD,fee_USD,equity_before_USD,open_cost_before_USD,open_cost_after_USD,equity_after_USD,won,net_USD")
             result.rows.forEach{appendLine(it)}
             appendLine("=== DATA AUDITS ===");append(audits)
         }
