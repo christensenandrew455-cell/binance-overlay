@@ -141,7 +141,7 @@ internal object KalshiHourlyQuoteResearch {
         val end=runCatching{snapshot.readText().trim().toLong()}.getOrNull()?.takeIf{it>0&&it%900==0L}
             ?:((Instant.now().epochSecond/900)*900-900).also{cache.mkdirs();snapshot.writeText(it.toString())}
         val coins=BinanceFullTimingResearch.hourlySchedule.filterValues{it.isNotEmpty()}.keys
-        val scans=linkedMapOf<String,Scan>();val coverage=linkedMapOf<String,Int>();val audits=StringBuilder()
+        val pairings=mutableListOf<KalshiTenDayPairing.Pairing>();val scans=linkedMapOf<String,Scan>();val coverage=linkedMapOf<String,Int>();val audits=StringBuilder()
         for((i,coin) in coins.withIndex()){
             if(cancel())error("BACKTEST_CANCELLED")
             var rows=emptyList<Kalshi40Research.Market>()
@@ -151,6 +151,10 @@ internal object KalshiHourlyQuoteResearch {
                 .runSeries(end,cancel,{progress("$prefix • $it")},SLOTS){rows=it})
             coverage[coin]=rows.size
             scans[coin]=scan(coin,rows,end)
+            progress("$prefix • matching Binance history")
+            val loaded=BinanceHourlyHistory.load(File(cache,"paired-binance"),coin,end,SLOTS,cancel){progress("$prefix • Binance • $it")}
+            audits.appendLine(loaded.audit)
+            pairings.add(KalshiTenDayPairing.pair(coin,loaded.markets,rows,end))
         }
         val all=scans.values.flatMap{it.all}
         val first=scans.values.flatMap{it.first}
@@ -179,7 +183,8 @@ internal object KalshiHourlyQuoteResearch {
             appendLine("=== ENTRY PRICE BREAKDOWN ===")
             for(p in 40..48)appendLine("$p to below ${p+1}c "+stats(fill.filter{priceUnits(it)/100==p}))
             appendLine("MISSING TIMESTAMP ZERO-DELAY SENSITIVITY: "+fast.summary())
-            appendLine("=== PER COIN ===")
+            appendLine(KalshiTenDayPairing.report(pairings))
+            appendLine("=== KALSHI-ONLY PER COIN ===")
             for((coin,s) in scans){
                 appendLine("$coin complete=${coverage[coin]}/$SLOTS hours=${BinanceFullTimingResearch.hourlySchedule[coin].orEmpty().sorted()}")
                 appendLine("  ALL "+stats(s.all))
