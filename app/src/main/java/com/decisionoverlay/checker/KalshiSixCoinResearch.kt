@@ -129,13 +129,16 @@ internal object KalshiSixCoinResearch {
             coverage+=rows.size
             details.append(reportCoin(coin,rows,end,cancel){progress("$status • $it")})
             audits.appendLine(audit)
+            val proxy=BinanceHourlyHistory.load(cache,coin,end,SLOTS,cancel){progress("$status • original indicator: $it")}
+            audits.appendLine(proxy.audit)
+            details.append(KalshiPairedResearch.report(coin,proxy.markets,rows,end,cancel){progress("$status • $it")})
         }
         return buildString{
-            appendLine("KALSHI SIX-COIN 100-DAY REVERSAL TIMING RESEARCH")
+            appendLine("KALSHI SIX-COIN 100-DAY REVERSAL TIMING AND MATCHED INDICATOR RESEARCH")
             appendLine("UTC ${Instant.ofEpochSecond(end-SLOTS*900L)} to ${Instant.ofEpochSecond(end)} | 70 days training / 30 days untouched selection holdout.")
             appendLine("Coverage=$coverage/${coins.size*SLOTS} scheduled markets; missing markets excluded; daily hits use elapsed days.")
             if(coverage<coins.size*SLOTS)appendLine("PARTIAL COVERAGE: missing Kalshi candles/markets; see audit.")
-            appendLine("Kalshi one-minute exact observed ask OHLC levels and official YES/NO settlement only; no Binance proxy or stop-loss simulation.")
+            appendLine("Primary reversal timing: Kalshi one-minute exact observed ask OHLC levels and official YES/NO settlement. Separate matched indicator section uses Binance only for signal generation, with Kalshi official outcomes. No stop-loss simulation.")
             appendLine("Signed quote proxy: -40 means YES ask 40c (test above/YES settlement); +40 means NO ask 40c (test below/NO settlement). Actual underlying price at signal is not in quote candles; sign is market-implied, not proof of spot position. Both final settlement counts are printed.")
             appendLine("Patterns: ANY=plain 40c touch; UP=30c then 40c; DOWN=50c then 40c. Anchors must occur in earlier completed candles. Paths are independent ordered touches, not necessarily monotonic. Limits ANY and 1..13 minutes for anchored paths.")
             appendLine("All 24 Eastern entry hours x individual completed minutes 14..1, plus hour-only, minute-only and all-time totals. Earliest qualifying touch within each bucket per market and signed side; a market may qualify in several different buckets or signs. Do not sum overlapping rows.")
