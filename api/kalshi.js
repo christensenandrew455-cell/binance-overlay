@@ -190,6 +190,11 @@ async function kalshi(method,path,body,history=false) {
     }
     throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:history?response.status:502});
   }
+  // The documented upgrade response is HTTP 201 with no JSON body.
+  if(method==="POST"&&path==="/account/api_usage_level/upgrade"){
+    if(response.status!==201)throw Object.assign(new Error("KALSHI_UPGRADE_UNEXPECTED_STATUS"),{status:502});
+    return {granted:true};
+  }
   return response.json();
 }
 function validateTicker(s) {
@@ -288,6 +293,26 @@ module.exports=async function handler(req,res){
     });
     if(action==="start_session") return res.status(200).json(startSession(body));
     if(action==="history_session") return res.status(200).json(startSession(body,"kalshi-history-v1"));
+    if(action==="upgrade_api_tier"){
+      // Require fresh password authorization. Never expose or accept arbitrary write paths.
+      startSession(body,"kalshi-history-v1");
+      let granted=false, outcome="NOT_CONFIRMED";
+      try{
+        await kalshi("POST","/account/api_usage_level/upgrade",undefined,true);
+        granted=true;outcome="GRANTED";
+      }catch(e){
+        if(e.status===403)outcome="NOT_ELIGIBLE_OR_FORBIDDEN";
+        else throw e;
+      }
+      // Report the effective tier, including any existing higher grants.
+      // The upgrade is not retried automatically if this verification fails.
+      try{
+        const limits=await kalshi("GET","/account/limits",undefined,true);
+        return res.status(200).json({granted,outcome,limits});
+      }catch{
+        return res.status(200).json({granted,outcome,limits:null});
+      }
+    }
     if(action==="history_get"){
       authenticate(req,"kalshi-history-v1");
       const path=historyPath(body.path);
