@@ -245,8 +245,8 @@ function historyPath(raw){
   if(extra.length)return null;
   const p=new URLSearchParams(query);
   if([...p.keys()].some(k=>p.getAll(k).length!==1))return null;
-  const series=/^KX(?:SOL|HYPE|DOGE|BNB|ZEC|NEAR)15M$/;
-  const ticker=/^KX(?:SOL|HYPE|DOGE|BNB|ZEC|NEAR)15M-[A-Z0-9-]{1,80}$/;
+  const series=/^KX(?:BTC|ETH|XRP|SOL|HYPE|DOGE|BNB|ZEC|NEAR)15M$/;
+  const ticker=/^KX(?:BTC|ETH|XRP|SOL|HYPE|DOGE|BNB|ZEC|NEAR)15M-[A-Z0-9-]{1,80}$/;
   const only=(keys)=>[...p.keys()].every(k=>keys.includes(k));
   const integer=(k)=>/^\d{1,12}$/.test(p.get(k)||"");
   if(path==="/historical/cutoff"||path==="/account/limits")return query===""?path:null;

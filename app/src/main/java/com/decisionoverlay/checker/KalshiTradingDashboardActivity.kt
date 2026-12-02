@@ -231,7 +231,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun saveBacktestReport(report:String){
-        val filename="Binance-nine-coin-hourly-stop-loss-100-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
+        val filename="Kalshi-hourly-quote-10-days-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".txt"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -258,7 +258,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
-    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes all stop thresholds, coin results and sample splits.]"
+    private fun backtestPreview(report:String):String = if(report.length<=18000)report else report.take(18000)+"\n\n[Preview only — DOWNLOAD includes the full quote results, order ledger and coverage audit.]"
     private fun upgradeApiTier(){
         if(!unlocked||authorizingHistory||authorizingStart||ledger.status().active||KalshiOvernightBacktestService.running()){
             Toast.makeText(this,"Stop the trader and backtest before upgrading.",Toast.LENGTH_LONG).show()
@@ -304,19 +304,46 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
                 return
             }
-            try{
-                ContextCompat.startForegroundService(this,Intent(this,KalshiOvernightBacktestService::class.java))
-            }catch(e:Exception){
-                KalshiHistoryAuth.clear()
-                Toast.makeText(this,"Could not start backtest: "+e.javaClass.simpleName,Toast.LENGTH_LONG).show()
-                return
+            val field=EditText(this).apply{
+                inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                hint="Vercel password";isSingleLine=true
             }
+            AlertDialog.Builder(this).setTitle("Authorize read-only Kalshi history")
+                .setMessage("10 days of actual Kalshi quotes and official outcomes. No live orders.")
+                .setView(field).setNegativeButton("Cancel",null)
+                .setPositiveButton("Run"){_,_->
+                    val password=field.text.toString();field.text.clear()
+                    if(password.isBlank()||authorizingHistory||authorizingStart||ledger.status().active||service.running())return@setPositiveButton
+                    authorizingHistory=true;refresh()
+                    Thread({
+                        val attempt=runCatching{KalshiHistoryAuth.authorize(password)}
+                        runOnUiThread{
+                            authorizingHistory=false
+                            if(isFinishing||isDestroyed||!unlocked||ledger.status().active||authorizingStart){
+                                KalshiHistoryAuth.clear()
+                            }else if(attempt.isSuccess){
+                                try{
+                                    ContextCompat.startForegroundService(this,Intent(this,KalshiOvernightBacktestService::class.java))
+                                    handler.postDelayed({if(!isFinishing&&!isDestroyed)showOvernightBacktest()},700)
+                                }catch(e:Exception){
+                                    KalshiHistoryAuth.clear()
+                                    Toast.makeText(this,"Could not start backtest: "+e.javaClass.simpleName,Toast.LENGTH_LONG).show()
+                                }
+                            }else{
+                                KalshiHistoryAuth.clear()
+                                Toast.makeText(this,"History authorization failed: "+attempt.exceptionOrNull()?.message.orEmpty().take(90),Toast.LENGTH_LONG).show()
+                            }
+                            refresh()
+                        }
+                    },"KalshiHistoryAuthorization").start()
+                }.show()
+            return
         }
         val panel=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("Binance.US • 9 coins • 100 days • All hours ET",16f))
+        panel.addView(label("Kalshi • 7 coins • 10 days • Frozen hours ET",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -325,7 +352,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){resultText?.let{saveBacktestReport(it)}}
         download.isEnabled=existing!=null
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("BINANCE HOURLY STOP-LOSS")
+        val dialog=AlertDialog.Builder(this).setTitle("KALSHI 10-DAY 30→40")
             .setView(panel).create()
         val poll=object:Runnable{
             override fun run(){

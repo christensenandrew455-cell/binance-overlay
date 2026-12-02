@@ -10,7 +10,7 @@ internal object Kalshi40Research {
     val stops=0..99
     data class Quote(val left:Int,val bid:Double,val ask:Double,val bidLow:Double?,val askHigh:Double?,
         val bidOpen:Double?=null,val bidHigh:Double?=null,val askOpen:Double?=null,val askLow:Double?=null)
-    data class Market(val index:Int,val yesWon:Boolean,val quotes:List<Quote>)
+    data class Market(val index:Int,val yesWon:Boolean,val quotes:List<Quote>,val settlementEpoch:Long?=null)
     data class Window(val high:Int,val low:Int){override fun toString()="$high..$low min left"}
     val windows=(1..14).flatMap{high->(1..high).map{low->Window(high,low)}}
     data class Trade(val index:Int,val left:Int,val won:Boolean,val bids:List<Double>,val lows:List<Double?>,
