@@ -29,15 +29,29 @@ class KalshiPhoneTradingService : Service() {
         private const val FGS_ID = 4182
         private val workerAlive = AtomicBoolean(false)
         fun isWorkerRunning():Boolean=workerAlive.get()
+        data class PositionQuote(val yesBid:BigDecimal,val noBid:BigDecimal,val observedAt:Long,val closeAt:Long)
+        private val positionQuotes=HashMap<String,PositionQuote>()
+        private var latestMarketCount:Int?=null
+        @Synchronized fun recordMarketCount(count:Int){latestMarketCount=count}
+        @Synchronized fun monitoredMarketCount():Int?=latestMarketCount
+        @Synchronized fun recordPositionQuote(ticker:String,yesBid:BigDecimal,noBid:BigDecimal,observedAt:Long,closeAt:Long){
+            positionQuotes.entries.removeAll{it.value.closeAt<=observedAt}
+            positionQuotes[ticker]=PositionQuote(yesBid,noBid,observedAt,closeAt)
+        }
+        @Synchronized fun positionQuote(ticker:String):PositionQuote?=positionQuotes[ticker]
         private var runtimeStart:Long?=null
         private var lastRuntime:Long?=null
         @Synchronized private fun beginRuntime(){
             runtimeStart=SystemClock.elapsedRealtime()
             lastRuntime=null
+            positionQuotes.clear()
+            latestMarketCount=null
         }
         @Synchronized private fun endRuntime(){
             runtimeStart?.let { lastRuntime=(SystemClock.elapsedRealtime()-it).coerceAtLeast(0L) }
             runtimeStart=null
+            positionQuotes.clear()
+            latestMarketCount=null
         }
         @Synchronized fun runtimeMillis():Long? =
             runtimeStart?.let { (SystemClock.elapsedRealtime()-it).coerceAtLeast(0L) } ?: lastRuntime
