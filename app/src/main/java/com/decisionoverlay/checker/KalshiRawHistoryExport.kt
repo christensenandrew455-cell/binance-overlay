@@ -15,7 +15,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.atomic.AtomicReference
 
 internal object KalshiHistoryAuth {
     private const val URL="https://binance-overlay.vercel.app/api/kalshi"
@@ -264,16 +265,24 @@ internal class KalshiRawHistoryExport {
         val stopped={cancel()||aborted.get()||Thread.currentThread().isInterrupted}
         try{
             val indexes=ExecutorCompletionService<Indexed>(pool)
-            val finished=AtomicInteger()
+            val lastRetry=AtomicReference<String?>(null)
+            val retryNotice:(String)->Unit={lastRetry.set(it)}
+            fun <T> awaitResult(future:java.util.concurrent.Future<T>):T =
+                try{future.get()}catch(e:ExecutionException){throw (e.cause?:e)}
             progress("Finding markets: 0/${coins.size} coins")
             for(coin in coins)indexes.submit(Callable{
-                index(coin,first,last,cutoff,series==null,stopped,progress)
+                index(coin,first,last,cutoff,series==null,stopped,retryNotice)
             })
             val all=mutableListOf<Indexed>()
-            repeat(coins.size){
+            while(all.size<coins.size){
                 if(stopped())error("BACKTEST_CANCELLED")
-                all+=indexes.take().get()
-                progress("Finding markets: ${finished.incrementAndGet()}/${coins.size} coins")
+                val future=indexes.poll(1,TimeUnit.SECONDS)
+                if(future!=null){
+                    all+=awaitResult(future)
+                    lastRetry.set(null)
+                }
+                val retry=lastRetry.get()?.let{"\nLast retry: $it"}.orEmpty()
+                progress("Finding markets: ${all.size}/${coins.size} coins • ${all.sumOf{it.selected.size}} found"+retry)
             }
             val markets=all.flatMap{it.selected}
             val recent=markets.filterNot{it.archived}
@@ -294,7 +303,8 @@ internal class KalshiRawHistoryExport {
                 if(force||now-lastUpdate>=1000){
                     lastUpdate=now
                     val pct=if(total==0)100 else processed*100L/total
-                    progress("Markets: $processed/$total ($pct%)\nComplete: $complete | Incomplete: $incomplete | Missing: $missing")
+                    val retry=lastRetry.get()?.let{"\nLast retry: $it"}.orEmpty()
+                    progress("Markets: $processed/$total ($pct%)\nComplete: $complete | Incomplete: $incomplete | Missing: $missing"+retry)
                 }
             }
             destination.bufferedWriter().use{out->
@@ -312,15 +322,17 @@ internal class KalshiRawHistoryExport {
                 fun submit(){
                     if(pending.hasNext()){
                         val job=pending.next()
-                        queue.submit(Callable{download(job,stopped,progress)})
+                        queue.submit(Callable{download(job,stopped,retryNotice)})
                         inflight++
                     }
                 }
                 repeat(6){submit()}
                 while(inflight>0){
                     if(stopped())error("BACKTEST_CANCELLED")
-                    val future=queue.poll(250,TimeUnit.MILLISECONDS)?:continue
-                    val rows=future.get()
+                    val future=queue.poll(250,TimeUnit.MILLISECONDS)
+                    if(future==null){update();continue}
+                    val rows=awaitResult(future)
+                    lastRetry.set(null)
                     inflight--
                     for(row in rows){
                         out.appendLine(row.csv())
