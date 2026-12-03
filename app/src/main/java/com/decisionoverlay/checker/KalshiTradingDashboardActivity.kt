@@ -476,6 +476,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.locked -> "FORCE STOP · ${s.reason}"
             s.active && KalshiPhoneApi.inRateLimitCooldown() -> "API COOLDOWN · WAITING TO RESUME"
             s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
+            s.active && s.reason=="FUNDING_PENDING" -> "PREPARING TRADE BUDGET · NEW ENTRIES PAUSED"
+            s.active && s.reason=="FUNDING_UNAVAILABLE" -> "TRADE BUDGET NOT AVAILABLE ON EXCHANGE"
             s.active && s.reason=="PATTERN_ACCOUNTING_PENDING" -> "ORDER CONFIRMED · VERIFYING FILLS · NEW ENTRIES PAUSED"
             s.active && !recent -> "TRADER RUNNING · BALANCE STALE"
             s.active -> "TRADING ACTIVE"
@@ -520,7 +522,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             minOf(s.wager,s.equity*30L/100L,s.cash,60000L) else null
         wager.text="MAXIMUM TRADE BUDGET  "+(budget?.let{money(it)}?:"—")+
             "\nFixed wager: "+(if(s.wager==0L)"—" else money(s.wager))+
-            " · Exchange cash and liquidity may reduce fill"
+            " · Internal funding verified before entry; liquidity may reduce fill"
         startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
         val t=ledger.today()
