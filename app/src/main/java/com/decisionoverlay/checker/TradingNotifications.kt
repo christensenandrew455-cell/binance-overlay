@@ -74,6 +74,20 @@ object TradingNotifications {
         )
     }
 
+    fun showPositionWarning(context: Context, reason: String) {
+        setup(context)
+        manager(context).notify(STATUS_ID + 2,
+            NotificationCompat.Builder(context, PNL_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle("Kalshi position needs attention")
+                .setContentText(reason.take(120))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(reason))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(openApp(context))
+                .setAutoCancel(true)
+                .build())
+    }
+
     /** Signed dollar amount supplied by VERIFIED settlement reconciliation only. */
     fun showSettlement(context: Context, signedAmount: String, uniqueTradeId: Int) {
         setup(context)
