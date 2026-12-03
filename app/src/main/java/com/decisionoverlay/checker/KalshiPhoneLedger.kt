@@ -245,6 +245,11 @@ internal class KalshiPhoneLedger(context: Context) :
             forceStop("UNKNOWN_ORDER: review Kalshi executions")
             return "UNKNOWN_ORDER: review before restarting"
         }
+        updateFunds(funds)
+        if(s.anchor>0L && funds.equityCents<=s.anchor/2L){
+            forceStop("50% drawdown: automatic trading locked")
+            return "LOCKED: 50% drawdown"
+        }
         if (funds.equityCents < 10000) return "Balance below $100"
         val anchor=if(s.anchor == 0L) funds.equityCents else s.anchor
         val wager=if(s.anchor == 0L) (anchor * 30L / 100).coerceAtMost(60000)
