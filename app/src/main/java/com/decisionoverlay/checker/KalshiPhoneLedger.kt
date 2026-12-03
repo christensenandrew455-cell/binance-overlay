@@ -78,6 +78,19 @@ internal class KalshiPhoneLedger(context: Context) :
         log("PATTERN_CLAIM","market=$ticker rule=${rule.id} mirrored=${rule.mirrored} side=${rule.side}")
         return true
     }
+    data class ActiveTrade(val ticker:String,val side:String,val rule:Int,val status:String,
+        val remaining:String?,val paidMicros:Long,val feeMicros:Long,val returnedMicros:Long)
+    /** Read-only dashboard snapshot, including unresolved entries and exits. */
+    @Synchronized fun activeTrades():List<ActiveTrade> {
+        val rows=mutableListOf<ActiveTrade>()
+        readableDatabase.rawQuery(
+            "SELECT ticker,outcome,rule_id,status,remaining,paid_micros,fees_micros,returned_micros FROM pattern_orders WHERE status IN ('CLAIMED','OPEN','EXIT_PENDING') ORDER BY created,ticker",null
+        ).use { c ->
+            while(c.moveToNext())rows.add(ActiveTrade(c.getString(0),c.getString(1),c.getInt(2),c.getString(3),
+                if(c.isNull(4))null else c.getString(4),c.getLong(5),c.getLong(6),c.getLong(7)))
+        }
+        return rows
+    }
     data class RecoveryTarget(val ticker:String,val orderId:String,val side:String)
     @Synchronized fun recoveryTargets():List<RecoveryTarget> {
         val result=mutableListOf<RecoveryTarget>()

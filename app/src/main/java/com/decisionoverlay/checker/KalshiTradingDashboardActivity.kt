@@ -45,10 +45,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var state:TextView
     private lateinit var balance:TextView
     private lateinit var wager:TextView
-    private lateinit var available:TextView
+    private lateinit var runtime:TextView
+    private lateinit var marketCount:TextView
+    private lateinit var activePositions:LinearLayout
+    private lateinit var recoveryButton:Button
     private lateinit var balanceAge:TextView
     private lateinit var counts:TextView
-    private lateinit var net:TextView
     private lateinit var logs:TextView
     private lateinit var gainLabel:TextView
     private lateinit var lossLabel:TextView
@@ -68,6 +70,22 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 refresh()
                 handler.postDelayed(this,3000)
             }
+        }
+    }
+
+    private val runtimeTimer=object:Runnable {
+        override fun run(){
+            if(unlocked && ::runtime.isInitialized){
+                refreshRuntime()
+                handler.postDelayed(this,1000)
+            }
+        }
+    }
+    private fun refreshRuntime(){
+        val ms=KalshiPhoneTradingService.runtimeMillis()
+        runtime.text=if(ms==null) "RUNTIME —" else {
+            val seconds=ms/1000
+            "RUNTIME "+String.format(java.util.Locale.US,"%02d:%02d:%02d",seconds/3600,(seconds/60)%60,seconds%60)
         }
     }
 
@@ -97,6 +115,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun locked(message:String="Unlock Kalshi Trader with your fingerprint") {
         unlocked=false
         handler.removeCallbacks(refreshTimer)
+        handler.removeCallbacks(runtimeTimer)
         root.removeAllViews()
         root.gravity=Gravity.CENTER
         root.addView(label("KALSHI",28f))
@@ -414,15 +433,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         scroll.addView(content);root.addView(scroll)
         content.addView(label("KALSHI TRADER",24f))
-        content.addView(label("NEW LIVE SCHEDULE: "+KalshiPatternCatalog.SCHEDULE_LABEL,12f,muted))
-        content.addView(label("All day: #1, #2, #3, #4, #7, #10 · 4–8 AM: #8 · 7–8 AM: #6 · Noon–4 PM: #9 · 3–4 PM: #5",11f,muted))
-        content.addView(label("Live pattern mode requires matching server rollout",12f,muted))
         state=label("CHECKING SECURE CONNECTION",13f,muted).also{content.addView(it)}
+        runtime=label("RUNTIME —",13f,muted).also{content.addView(it)}
         content.addView(label("ACCOUNT BALANCE",12f,muted))
         balance=label("—",39f).also{content.addView(it)}
-        available=label("AVAILABLE CASH —",13f,muted).also{content.addView(it)}
         balanceAge=label("BALANCE NOT YET VERIFIED",11f,muted).also{content.addView(it)}
-        wager=label("MAXIMUM TRADE BUDGET —",14f,muted).also{content.addView(it)}
+        wager=label("MAX TRADE AMOUNT —",14f,muted).also{content.addView(it)}
         val row=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL}
         startButton=button("START") { startDirect() }
         stopButton=button("STOP") {
@@ -436,11 +452,11 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         row.addView(stopButton,LinearLayout.LayoutParams(0,dp(54),1f))
         content.addView(row)
         content.addView(button("REFRESH") { refreshKalshi() })
-        content.addView(button("RECOVER SETTLED TRADES") { recoverSettledTrades() })
+        recoveryButton=button("REVIEW UNRESOLVED TRADE") { recoverSettledTrades() }.also{
+            it.visibility=android.view.View.GONE;content.addView(it)
+        }
         content.addView(button("BACKTEST") { showOvernightBacktest() })
-        content.addView(label("TODAY · EASTERN TIME",17f))
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
-        net=label("NET —",15f,muted).also{content.addView(it)}
         gainLabel=label("MONEY MADE —",13f,green).also{content.addView(it)}
         gainBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
             max=100;progressTintList=android.content.res.ColorStateList.valueOf(green)
@@ -451,6 +467,10 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             max=100;progressTintList=android.content.res.ColorStateList.valueOf(red)
         }
         content.addView(lossBar,LinearLayout.LayoutParams(-1,dp(13)))
+        content.addView(label("ACTIVE POSITIONS",17f))
+        marketCount=label("MARKETS MONITORED —",12f,muted).also{content.addView(it)}
+        activePositions=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        content.addView(activePositions)
         content.addView(label("TRADE LOGS",17f))
         content.addView(button("COPY LOGS") {copyLogs()})
         logs=label("—",11f,muted).apply {gravity=Gravity.START}.also{content.addView(it)}
@@ -460,11 +480,51 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         refresh()
         handler.removeCallbacks(refreshTimer)
         handler.postDelayed(refreshTimer,3000)
+        handler.removeCallbacks(runtimeTimer)
+        handler.post(runtimeTimer)
         if(!ledger.status().active)refreshKalshi(false)
     }
 
     private fun money(cents:Long):String="$"+BigDecimal(cents)
         .movePointLeft(2).setScale(2,RoundingMode.UNNECESSARY).toPlainString()
+    private fun refreshPositions(){
+        val trades=ledger.activeTrades()
+        val count=KalshiPhoneTradingService.monitoredMarketCount()
+        marketCount.text="MARKETS MONITORED "+(count?.toString()?:"—")+" · POSITIONS "+trades.count{it.status!="CLAIMED"}
+        activePositions.removeAllViews()
+        if(trades.isEmpty()){
+            activePositions.addView(label("No open positions",13f,muted))
+            return
+        }
+        val now=System.currentTimeMillis()
+        for(t in trades){
+            val coin=KalshiPatternCatalog.coinFor(t.ticker)?:t.ticker
+            val direction=if(t.side=="YES")"UP" else "DOWN"
+            activePositions.addView(label("$coin · $direction · #${t.rule}",17f))
+            activePositions.addView(label(t.ticker,11f,muted))
+            if(t.status=="CLAIMED"){
+                activePositions.addView(label("ENTRY PENDING · AWAITING VERIFIED FILL",12f,muted))
+                continue
+            }
+            val spent=t.paidMicros+t.feeMicros
+            val q=KalshiPhoneTradingService.positionQuote(t.ticker)
+            val qty=t.remaining?.toBigDecimalOrNull()
+            val fresh=q!=null && now-q.observedAt in 0L..75_000L && now<q.closeAt
+            if(!fresh||q==null||qty==null||qty.signum()<0||t.status!="OPEN"){
+                activePositions.addView(label("INVESTED "+money(BigDecimal(spent).movePointLeft(4).setScale(0,RoundingMode.HALF_UP).longValueExact())+" · P/L —",14f))
+                activePositions.addView(label(if(t.status=="EXIT_PENDING")"EXIT PENDING · VERIFYING FILLS" else "WAITING FOR FRESH QUOTE",12f,muted))
+                continue
+            }
+            val bid=if(t.side=="YES")q.yesBid else q.noBid
+            val value=bid.multiply(qty).movePointRight(4).setScale(0,RoundingMode.DOWN).longValueExact()
+            val pnl=BigDecimal(t.returnedMicros+value-spent).movePointLeft(4).setScale(0,RoundingMode.HALF_UP).longValueExact()
+            val invested=BigDecimal(spent).movePointLeft(4).setScale(0,RoundingMode.HALF_UP).longValueExact()
+            activePositions.addView(label("INVESTED "+money(invested)+"    "+(if(pnl>=0)"+" else "-")+money(kotlin.math.abs(pnl)),16f,if(pnl>=0)green else red))
+            val age=(now-q.observedAt)/1000
+            val secondsLeft=((q.closeAt-now)/1000).coerceAtLeast(0L)
+            activePositions.addView(label("EST. P/L · BEFORE EXIT FEES · QUOTE ${age}s OLD · ${secondsLeft/60}m ${secondsLeft%60}s LEFT",11f,muted))
+        }
+    }
     private fun refresh(){
         if(!unlocked||!::balance.isInitialized)return
         val s=ledger.status()
@@ -474,6 +534,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.locked && KalshiPhoneTradingService.isWorkerRunning() && ledger.hasUnresolvedPattern() -> "NEW ENTRIES LOCKED · POSITION NEEDS ATTENTION · ${s.reason}"
             s.locked && ledger.hasUnresolvedPattern() -> "LOCKED · CHECK UNRESOLVED POSITION IN KALSHI · ${s.reason}"
             s.locked -> "FORCE STOP · ${s.reason}"
+            s.active && !KalshiPhoneTradingService.isWorkerRunning() -> "TRADING INACTIVE · WORKER NOT RUNNING"
             s.active && KalshiPhoneApi.inRateLimitCooldown() -> "API COOLDOWN · WAITING TO RESUME"
             s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
             s.active && s.reason=="FUNDING_PENDING" -> "PREPARING TRADE BUDGET · NEW ENTRIES PAUSED"
@@ -512,22 +573,22 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             !recent -> "NO FRESH BALANCE · TAP REFRESH"
             else -> "STOPPED · KALSHI BALANCE VERIFIED"
         }
-        state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
+        state.setTextColor(if(s.active&&recent&&KalshiPhoneTradingService.isWorkerRunning())green else if(s.locked)red else muted)
         balance.text=s.equity?.let{money(it)}?:"—"
-        available.text="AVAILABLE CASH  "+(s.cash?.let{money(it)}?:"—")
         balanceAge.text=if(s.updated<=0L)"BALANCE NOT YET VERIFIED" else
             (if(recent)"VERIFIED " else "STALE · LAST VERIFIED ")+java.time.Instant.ofEpochMilli(s.updated)
                 .atZone(ZoneId.of("America/New_York")).toLocalTime().withNano(0).toString()+" ET"
         val budget=if(s.wager>0 && s.equity!=null && s.cash!=null)
             minOf(s.wager,s.equity*30L/100L,s.cash,60000L) else null
-        wager.text="MAXIMUM TRADE BUDGET  "+(budget?.let{money(it)}?:"—")+
-            "\nFixed wager: "+(if(s.wager==0L)"—" else money(s.wager))+
-            " · Internal funding verified before entry; liquidity may reduce fill"
+        wager.text="MAX TRADE AMOUNT  "+(budget?.let{money(it)}?:"—")
         startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
+        recoveryButton.visibility=if(!s.active && !KalshiPhoneTradingService.isWorkerRunning() && ledger.hasUnresolvedPattern() && ledger.recoveryTargets().isNotEmpty()) android.view.View.VISIBLE else android.view.View.GONE
+        recoveryButton.isEnabled=!checkingBalance&&!authorizingStart
+        refreshRuntime()
+        refreshPositions()
         val t=ledger.today()
         counts.text="WINS ${t.wins}        LOSSES ${t.losses}"
-        net.text="NET "+(if(t.net>=0)"+" else "-")+money(kotlin.math.abs(t.net))
         gainLabel.text="MONEY MADE  "+money(t.profit)
         lossLabel.text="MONEY LOST  "+money(t.loss)
         val total=t.profit+t.loss
@@ -539,6 +600,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     // A new Activity starts locked; backgrounding does not re-prompt.
     override fun onDestroy(){
         handler.removeCallbacks(refreshTimer)
+        handler.removeCallbacks(runtimeTimer)
         super.onDestroy()
     }
 }
