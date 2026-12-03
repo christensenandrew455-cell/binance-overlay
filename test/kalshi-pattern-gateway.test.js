@@ -119,3 +119,16 @@ test("fresh destination shortfall still prevents the order write",async()=>{
  await assert.rejects(enter({...base,anchorCents:16484,wagerCents:4945,requireFunded:true,marketFunds,kalshi:f.kalshi}),/PATTERN_FUNDING_REQUIRED/);
  assert.equal(f.writes.length,0);
 });
+
+test("fresh risk validation rejects a real cash shortfall even when the destination is funded",async()=>{
+ const f=fake();
+ const marketFunds=async()=>({equityCents:13241,cashCents:4000,exchangeCashCents:3972});
+ await assert.rejects(enter({...base,anchorCents:16484,wagerCents:4945,requireFunded:true,marketFunds,kalshi:f.kalshi}),/PATTERN_BUDGET_UNAVAILABLE/);
+ assert.equal(f.writes.length,0);
+});
+test("fresh risk validation rejects current drawdown even with an old valid phone policy",async()=>{
+ const f=fake();
+ const marketFunds=async()=>({equityCents:8200,cashCents:8200,exchangeCashCents:4000});
+ await assert.rejects(enter({...base,anchorCents:16484,wagerCents:4945,requireFunded:true,marketFunds,kalshi:f.kalshi}),/PATTERN_DRAWDOWN_LOCK/);
+ assert.equal(f.writes.length,0);
+});
