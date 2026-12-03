@@ -248,6 +248,20 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(q.compareTo(receipt.filled)==0 && n>=0 && f>=0)
         return PatternFill(q,n,f)
     }
+    data class RecoveredEntry(val ticker:String,val orderId:String,val fill:PatternFill,val revenueMicros:Long,val settledAt:Long)
+    fun recoverSettledEntry(ticker:String,orderId:String,side:String):RecoveredEntry {
+        require(KalshiPatternCatalog.coinFor(ticker)!=null && side in setOf("YES","NO"))
+        require(Regex("^[-A-Za-z0-9]{8,128}$").matches(orderId))
+        val j=call(JSONObject().put("action","pattern_recover_settled").put("ticker",ticker)
+            .put("orderId",orderId).put("side",side))
+        require(j.getString("ticker")==ticker && j.getString("orderId")==orderId)
+        val q=j.getString("quantity").toBigDecimal()
+        val n=j.getLong("notionalMicros");val f=j.getLong("feeMicros")
+        val revenue=j.getLong("revenueMicros");val at=j.getLong("settledAt")
+        require(q.signum()>0 && q<=BigDecimal(1000) && n>0 && f>=0 && revenue>=0 &&
+            at>0 && at<=System.currentTimeMillis())
+        return RecoveredEntry(ticker,orderId,PatternFill(q,n,f),revenue,at)
+    }
     fun patternStatus(ticker:String):JSONObject {
         require(KalshiPatternCatalog.coinFor(ticker)!=null)
         return call(JSONObject().put("action","pattern_market_status").put("ticker",ticker)).getJSONObject("market")
