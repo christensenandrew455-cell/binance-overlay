@@ -133,8 +133,15 @@ internal class KalshiPatternLiveWorker(
     }
     private fun enter(m:KalshiPhoneApi.PatternMarket,rule:KalshiPatternCatalog.Rule,
                       prior:KalshiPhoneApi.PatternSample,entry:KalshiPhoneApi.PatternSample){
-        if(!active()||position!=null||wager==null||System.currentTimeMillis()-lastRisk>45_000L)return
-        if(System.currentTimeMillis()-entry.quote.observedAt.toEpochMilli() !in 0L..6000L)return
+        if(!active()||position!=null)return
+        if(wager==null||System.currentTimeMillis()-lastRisk>45_000L){
+            ledger.log("PATTERN_SKIP","market=${m.ticker} reason=RISK_BUDGET_UNAVAILABLE_OR_STALE")
+            return
+        }
+        if(System.currentTimeMillis()-entry.quote.observedAt.toEpochMilli() !in 0L..6000L){
+            ledger.log("PATTERN_SKIP","market=${m.ticker} reason=ENTRY_QUOTE_STALE")
+            return
+        }
         val state=ledger.status()
         if(!ledger.claimPattern(m.ticker,rule))return
         try {
@@ -161,10 +168,21 @@ internal class KalshiPatternLiveWorker(
     }
     private fun catalogPosition(rule:KalshiPatternCatalog.Rule,ticker:String,cents:BigDecimal)=
         KalshiPatternCatalog.PaperPosition(rule,ticker,cents)
-    private fun capture(){
-        val list=markets.values.filter{Instant.now().isBefore(it.close)}
-        if(list.isEmpty())return
-        val samples=api.patternSamples(list)
+    private fun capture(targetMs:Long){
+        val target=Instant.ofEpochMilli(targetMs)
+        val list=markets.values.filter{target.isBefore(it.close) && !target.isBefore(it.close.minusSeconds(900))}
+        if(list.isEmpty()){
+            ledger.log("PATTERN_SCAN","target=$target markets=0 reason=NO_DISCOVERED_MARKETS")
+            return
+        }
+        val batch=api.patternSamples(list,targetMs)
+        val samples=batch.samples
+        val d=batch.diagnostics
+        var accepted=0
+        var late=0
+        var eligible=0
+        var missingAnchors=0
+        var matched=0
         val candidates=mutableListOf<Triple<KalshiPhoneApi.PatternMarket,KalshiPatternCatalog.Rule,KalshiPhoneApi.PatternSample>>()
         for(s in samples){
             val m=list.singleOrNull{it.ticker==s.quote.market}?:continue
@@ -172,14 +190,21 @@ internal class KalshiPatternLiveWorker(
             val left=((elapsed+59_999L)/60_000L).toInt()
             if(left !in 1..15)continue
             val target=m.close.minusSeconds(left*60L)
-            if(s.quote.observedAt.isBefore(target)||s.quote.observedAt.isAfter(target.plusSeconds(2)))continue
+            if(s.quote.observedAt.isBefore(target)||s.quote.observedAt.isAfter(target.plusSeconds(2))||
+                target.toEpochMilli()!=targetMs){late++;continue}
             val h=history.getOrPut(m.ticker){HashMap()}
             if(h.putIfAbsent(left,s)!=null)continue
+            accepted++
             if(position?.market?.ticker==m.ticker){managePosition(s);continue}
             if(position!=null||pendingEntry!=null||pendingExit!=null||ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker))continue
+            val rules=catalog.eligibleRules(m.ticker,m.close,s.quote.observedAt)
+            eligible+=rules.size
+            missingAnchors+=rules.count{h[it.left+it.duration]==null}
             val matches=catalog.matches(m.ticker,m.close,s.quote.observedAt,h.mapValues{it.value.quote})
+            matched+=matches.size
             for(r in matches)candidates.add(Triple(m,r,s))
         }
+        ledger.log("PATTERN_SCAN","target=$target markets=${list.size} quotes=${samples.size} accepted=$accepted late=$late eligible=$eligible missingAnchors=$missingAnchors matched=$matched reason=${d?.optString("reason","UNKNOWN")?: "NO_SERVER_DIAGNOSTICS"} requestMs=${d?.optLong("requestMs",-1L)?: -1L} missing=${d?.optJSONArray("missing")?: "[]"} empty=${d?.optJSONArray("empty")?: "[]"}")
         if(position!=null||pendingEntry!=null||pendingExit!=null||!active())return
         // Deterministic tie break, no stacking simultaneous 30% trades.
         val choice=candidates.sortedWith(compareBy<Triple<KalshiPhoneApi.PatternMarket,KalshiPatternCatalog.Rule,KalshiPhoneApi.PatternSample>>
@@ -206,13 +231,20 @@ internal class KalshiPatternLiveWorker(
                             ledger.updateFunds(api.balance());lastRisk=System.currentTimeMillis()
                         }else recoverAccounting(now)
                     }
-                    phase<=1200L && lastMinute!=minute -> {lastMinute=minute;capture()}
-                    phase in 8000L..47000L && (lastRisk==0L||now-lastRisk>=25_000L) -> {
+                    phase>=54_000L && lastMinute<minute+1 -> {
+                        lastMinute=minute+1
+                        capture((minute+1)*60_000L)
+                    }
+                    phase<=1200L && lastMinute<minute -> {
+                        lastMinute=minute
+                        capture(minute*60_000L)
+                    }
+                    phase in 8000L..42000L && (lastRisk==0L||now-lastRisk>=25_000L) -> {
                         wager=ledger.checkRisk(api.balance())
                         lastRisk=System.currentTimeMillis()
                     }
-                    phase in 3000L..49000L && position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
-                    phase in 3000L..49000L -> refreshOneMarket(now)
+                    phase in 3000L..42000L && position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
+                    phase in 3000L..42000L -> refreshOneMarket(now)
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
