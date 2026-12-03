@@ -330,6 +330,13 @@ module.exports=async function handler(req,res){
       const claim={ticker:m.ticker,closeTime:m.close_time,exchangeIndex:m.exchange_index};
       return res.status(200).json({market:{...parseMarket(m),marketProof:patternProof(req,"market",claim)}});
     }
+    if(action==="pattern_market_status"){
+      authenticate(req);
+      if(!patternSchedule.coinForTicker(body.ticker))return reject(res,400,"INVALID_PATTERN_MARKET");
+      const r=await kalshi("GET","/markets/"+body.ticker);
+      if(r.market?.ticker!==body.ticker)return reject(res,503,"PATTERN_MARKET_MISMATCH");
+      return res.status(200).json({market:parseMarket(r.market)});
+    }
     if(action==="pattern_samples"){
       authenticate(req);
       if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>9)
