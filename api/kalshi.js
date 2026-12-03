@@ -303,7 +303,7 @@ module.exports=async function handler(req,res){
       scheduleVersion:"original-hours-v1",
       patternScheduleVersion:patternSchedule.VERSION,
       patternLiveExecutionEnabled:patternExecutionEnabled(),
-      tradingEnabled:typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
+      tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json(startSession(body));
@@ -432,6 +432,7 @@ module.exports=async function handler(req,res){
       return res.status(200).json({ask:quote(r,body.outcome)});
     }
     if(action==="prepare_order"){
+      if(patternExecutionEnabled())return reject(res,409,"LEGACY_TRADING_DISABLED");
       authenticate(req);
       const current=await kalshi("GET","/markets/"+body.ticker);
       const market=current.market;
@@ -445,6 +446,7 @@ module.exports=async function handler(req,res){
       return res.status(200).json({...f,expiresAt,permit:issuePermit(req,{ticker:body.ticker,closeTime:market.close_time,maxCount:f.maxCount,exchangeIndex:f.exchangeIndex,expiresAt})});
     }
     if(action==="order"){
+      if(patternExecutionEnabled())return reject(res,409,"LEGACY_TRADING_DISABLED");
       const receivedAt=Date.now();
       authenticate(req);
       if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||
