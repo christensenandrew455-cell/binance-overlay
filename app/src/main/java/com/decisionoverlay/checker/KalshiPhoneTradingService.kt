@@ -162,11 +162,14 @@ class KalshiPhoneTradingService : Service() {
                                 ledger.connectionFailed("TRADING_PASSWORD_REQUIRED")
                                 return@Thread
                             }
-                            // The new pattern mode must not fall through to legacy BTC execution.
-                            // Its multi-market order/exit executor is not installed yet.
-                            ledger.connectionFailed("LIVE_PATTERN_EXECUTION_NOT_READY")
-                            ledger.log("START_REJECTED",KalshiPatternCatalog.SCHEDULE_LABEL)
-                            return@Thread
+                            if(!api.patternLiveEnabled()) {
+                                ledger.connectionFailed("LIVE_PATTERN_EXECUTION_NOT_READY")
+                                return@Thread
+                            }
+                            if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()||ledger.hasUncertainOrders()){
+                                ledger.forceStop("UNRESOLVED_POSITION_REVIEW")
+                                return@Thread
+                            }
                             if(stopped.get())return@Thread
                             val started = ledger.activate(funds)
                             if(started!="ACTIVE") {
@@ -182,8 +185,12 @@ class KalshiPhoneTradingService : Service() {
                         }
                         if(!ledger.status().active) return@Thread
                         foreground(TradingNotifications.activeNotification(this))
-                        ledger.log("WORKER","Foreground trading loop started")
-                        runLoop()
+                        ledger.log("WORKER","New live pattern order worker started")
+                        KalshiPatternLiveWorker(api,ledger,{stopped.get()}) { ticker,pnl ->
+                            val amount=BigDecimal(kotlin.math.abs(pnl)).movePointLeft(2)
+                                .setScale(2,RoundingMode.UNNECESSARY).toPlainString()
+                            TradingNotifications.showSettlement(this,(if(pnl>=0) "+" else "-")+amount,ticker.hashCode())
+                        }.run()
                     } catch(ex: Exception) {
                         val message=ex.message.orEmpty().uppercase()
                         val reason=when {
