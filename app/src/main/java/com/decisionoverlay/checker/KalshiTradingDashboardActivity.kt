@@ -45,6 +45,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var state:TextView
     private lateinit var balance:TextView
     private lateinit var wager:TextView
+    private lateinit var available:TextView
+    private lateinit var balanceAge:TextView
     private lateinit var counts:TextView
     private lateinit var net:TextView
     private lateinit var logs:TextView
@@ -371,7 +373,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state=label("CHECKING SECURE CONNECTION",13f,muted).also{content.addView(it)}
         content.addView(label("ACCOUNT BALANCE",12f,muted))
         balance=label("—",39f).also{content.addView(it)}
-        wager=label("FIXED WAGER —",14f,muted).also{content.addView(it)}
+        available=label("AVAILABLE CASH —",13f,muted).also{content.addView(it)}
+        balanceAge=label("BALANCE NOT YET VERIFIED",11f,muted).also{content.addView(it)}
+        wager=label("MAXIMUM TRADE BUDGET —",14f,muted).also{content.addView(it)}
         val row=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL}
         startButton=button("START") { startDirect() }
         stopButton=button("STOP") {
@@ -422,6 +426,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.locked -> "FORCE STOP · ${s.reason}"
             s.active && KalshiPhoneApi.inRateLimitCooldown() -> "API COOLDOWN · WAITING TO RESUME"
             s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
+            s.active && s.reason=="PATTERN_ACCOUNTING_PENDING" -> "ORDER CONFIRMED · VERIFYING FILLS · NEW ENTRIES PAUSED"
             s.active && !recent -> "TRADER RUNNING · BALANCE STALE"
             s.active -> "TRADING ACTIVE"
             s.reason=="LIVE_PATTERN_EXECUTION_NOT_READY" -> "LIVE PATTERN EXECUTION DISABLED ON SERVER · NO ORDERS SENT"
@@ -456,8 +461,16 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             else -> "STOPPED · KALSHI BALANCE VERIFIED"
         }
         state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
-        balance.text=if(recent) s.equity?.let{money(it)}?:"—" else "—"
-        wager.text="FIXED WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
+        balance.text=s.equity?.let{money(it)}?:"—"
+        available.text="AVAILABLE CASH  "+(s.cash?.let{money(it)}?:"—")
+        balanceAge.text=if(s.updated<=0L)"BALANCE NOT YET VERIFIED" else
+            (if(recent)"VERIFIED " else "STALE · LAST VERIFIED ")+java.time.Instant.ofEpochMilli(s.updated)
+                .atZone(ZoneId.of("America/New_York")).toLocalTime().withNano(0).toString()+" ET"
+        val budget=if(s.wager>0 && s.equity!=null && s.cash!=null)
+            minOf(s.wager,s.equity*30L/100L,s.cash,60000L) else null
+        wager.text="MAXIMUM TRADE BUDGET  "+(budget?.let{money(it)}?:"—")+
+            "\nFixed wager: "+(if(s.wager==0L)"—" else money(s.wager))+
+            " · Exchange cash and liquidity may reduce fill"
         startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
         val t=ledger.today()
