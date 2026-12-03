@@ -1,0 +1,17 @@
+package com.decisionoverlay.checker
+
+/** A lock prevents entries, not monitoring an already known position. */
+internal object KalshiPositionSafety {
+    fun keepMonitoring(stopped:Boolean, entriesAllowed:Boolean, knownExposure:Boolean):Boolean =
+        !stopped && (entriesAllowed || knownExposure)
+
+    // Only exact bridge errors guaranteed to occur before the exit order write.
+    fun exitDefinitelyNotSubmitted(code:String):Boolean =
+        code in setOf("HTTP_409_PATTERN_QUOTE_STALE","HTTP_503_POSITIONS_INCOMPLETE")
+
+    fun mayRetryRead(code:String, transportFailure:Boolean):Boolean =
+        transportFailure || code in setOf("HTTP_409_PATTERN_FILL_HISTORY_PENDING",
+            "HTTP_409_PATTERN_FILLS_NOT_RECONCILED","HTTP_429_KALSHI_RATE_LIMITED",
+            "HTTP_503_PATTERN_FILLS_INCOMPLETE") ||
+        listOf("HTTP_500_","HTTP_502_","HTTP_503_","HTTP_504_").any{code.startsWith(it)}
+}

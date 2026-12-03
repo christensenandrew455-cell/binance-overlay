@@ -144,7 +144,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     /** Ask for the Vercel `PASSWORD` on every Start, never persist it on the phone. */
     private fun startDirect() {
-        if(!unlocked || isFinishing || authorizingStart || checkingBalance ||
+        if(!unlocked || isFinishing || authorizingStart || checkingBalance || KalshiPhoneTradingService.isWorkerRunning() ||
             ledger.status().active || ledger.status().locked || KalshiOvernightBacktestService.running()) return
         val field=EditText(this).apply {
             inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -196,7 +196,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
 
     /** Read-only repair of a confirmed settled buy. Never starts or unlocks the trader. */
     private fun recoverSettledTrades(){
-        if(!unlocked||isFinishing||checkingBalance||authorizingStart||ledger.status().active)return
+        if(!unlocked||isFinishing||checkingBalance||authorizingStart||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())return
         val targets=ledger.recoveryTargets()
         if(targets.isEmpty()){
             Toast.makeText(this,"No confirmed entry awaiting settlement recovery",Toast.LENGTH_LONG).show()
@@ -210,7 +210,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             .setMessage("Read actual fills and settlement from Kalshi. No orders will be placed. The safety lock stays in place.")
             .setView(field).setNegativeButton("Cancel",null).setPositiveButton("Recover"){_,_->
                 val password=field.text.toString();field.text.clear()
-                if(password.isBlank()||ledger.status().active)return@setPositiveButton
+                if(password.isBlank()||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())return@setPositiveButton
                 authorizingStart=true;refresh()
                 Thread{
                     val api=KalshiPhoneApi(this)
@@ -471,9 +471,13 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val recent=s.updated>0L && System.currentTimeMillis()-s.updated<90_000L
         state.text=when {
             checkingBalance -> "REFRESHING KALSHI BALANCE"
+            s.locked && KalshiPhoneTradingService.isWorkerRunning() && ledger.hasUnresolvedPattern() -> "NEW ENTRIES LOCKED · POSITION NEEDS ATTENTION · ${s.reason}"
+            s.locked && ledger.hasUnresolvedPattern() -> "LOCKED · CHECK UNRESOLVED POSITION IN KALSHI · ${s.reason}"
             s.locked -> "FORCE STOP · ${s.reason}"
             s.active && KalshiPhoneApi.inRateLimitCooldown() -> "API COOLDOWN · WAITING TO RESUME"
             s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
+            s.active && s.reason=="FUNDING_PENDING" -> "PREPARING TRADE BUDGET · NEW ENTRIES PAUSED"
+            s.active && s.reason=="FUNDING_UNAVAILABLE" -> "TRADE BUDGET NOT AVAILABLE ON EXCHANGE"
             s.active && s.reason=="PATTERN_ACCOUNTING_PENDING" -> "ORDER CONFIRMED · VERIFYING FILLS · NEW ENTRIES PAUSED"
             s.active && !recent -> "TRADER RUNNING · BALANCE STALE"
             s.active -> "TRADING ACTIVE"
@@ -518,8 +522,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             minOf(s.wager,s.equity*30L/100L,s.cash,60000L) else null
         wager.text="MAXIMUM TRADE BUDGET  "+(budget?.let{money(it)}?:"—")+
             "\nFixed wager: "+(if(s.wager==0L)"—" else money(s.wager))+
-            " · Exchange cash and liquidity may reduce fill"
-        startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
+            " · Internal funding verified before entry; liquidity may reduce fill"
+        startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
         val t=ledger.today()
         counts.text="WINS ${t.wins}        LOSSES ${t.losses}"

@@ -10,7 +10,7 @@ import java.util.UUID
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 2) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 3) {
     private val zone = ZoneId.of("America/New_York")
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
@@ -25,6 +25,7 @@ internal class KalshiPhoneLedger(context: Context) :
         db.execSQL("""CREATE TABLE audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, name TEXT NOT NULL, message TEXT NOT NULL)""")
         createPatternJournal(db)
+        createFundingJournal(db)
     }
     private fun createPatternJournal(db:SQLiteDatabase){
         db.execSQL("""CREATE TABLE IF NOT EXISTS pattern_orders(
@@ -36,6 +37,31 @@ internal class KalshiPhoneLedger(context: Context) :
     }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, next: Int) {
         if(old<2)createPatternJournal(db)
+        if(old<3)createFundingJournal(db)
+    }
+    private fun createFundingJournal(db:SQLiteDatabase){
+        db.execSQL("""CREATE TABLE IF NOT EXISTS funding_pending(
+            id INTEGER PRIMARY KEY CHECK(id=1),client_id TEXT NOT NULL,
+            source INTEGER NOT NULL,destination INTEGER NOT NULL,amount_cents INTEGER NOT NULL)""")
+    }
+    data class FundingPending(val clientId:String,val source:Int,val destination:Int,val amountCents:Long)
+    @Synchronized fun fundingPending():FundingPending? {
+        readableDatabase.rawQuery("SELECT client_id,source,destination,amount_cents FROM funding_pending WHERE id=1",null).use{
+            return if(it.moveToFirst())FundingPending(it.getString(0),it.getInt(1),it.getInt(2),it.getLong(3)) else null
+        }
+    }
+    @Synchronized fun recordFundingPending(p:FundingPending){
+        require(p.source in 0..100 && p.destination in 0..100 && p.source!=p.destination &&
+            p.amountCents in 1L..60000L && Regex("^[0-9a-fA-F-]{36}$").matches(p.clientId))
+        check(fundingPending()==null && status().active && !status().locked && !hasUnresolvedPattern())
+        writableDatabase.execSQL("INSERT INTO funding_pending(id,client_id,source,destination,amount_cents) VALUES(1,?,?,?,?)",
+            arrayOf(p.clientId,p.source,p.destination,p.amountCents))
+        log("FUNDING_PENDING","clientId=${p.clientId} source=${p.source} destination=${p.destination} amountCents=${p.amountCents}")
+    }
+    @Synchronized fun clearFundingPending(p:FundingPending,result:String){
+        check(fundingPending()==p)
+        writableDatabase.execSQL("DELETE FROM funding_pending WHERE id=1 AND client_id=?",arrayOf(p.clientId))
+        log("FUNDING_RESOLVED","clientId=${p.clientId} result=$result")
     }
     @Synchronized fun hasPatternMarket(ticker:String):Boolean {
         readableDatabase.rawQuery("SELECT 1 FROM pattern_orders WHERE ticker=?",arrayOf(ticker))
@@ -46,7 +72,7 @@ internal class KalshiPhoneLedger(context: Context) :
             .use{return it.moveToFirst()}
     }
     @Synchronized fun claimPattern(ticker:String,rule:KalshiPatternCatalog.Rule):Boolean {
-        if(!status().active||status().locked||hasMarket(ticker)||hasPatternMarket(ticker)||hasUnresolvedPattern()||pending().isNotEmpty())return false
+        if(!status().active||status().locked||fundingPending()!=null||hasMarket(ticker)||hasPatternMarket(ticker)||hasUnresolvedPattern()||pending().isNotEmpty())return false
         writableDatabase.execSQL("INSERT INTO pattern_orders(ticker,outcome,rule_id,mirrored,status,created) VALUES(?,?,?,?,'CLAIMED',?)",
             arrayOf(ticker,rule.side,rule.id,if(rule.mirrored)1 else 0,System.currentTimeMillis()))
         log("PATTERN_CLAIM","market=$ticker rule=${rule.id} mirrored=${rule.mirrored} side=${rule.side}")
@@ -114,6 +140,11 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun patternExitPending(ticker:String,reason:String){
         writableDatabase.execSQL("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status='OPEN'",arrayOf(ticker))
         log("PATTERN_EXIT_SENT","market=$ticker reason=$reason")
+    }
+    /** Only call after a proven pre-submit rejection. No exchange order exists for this attempt. */
+    @Synchronized fun patternExitRejected(ticker:String,reason:String){
+        writableDatabase.execSQL("UPDATE pattern_orders SET status='OPEN' WHERE ticker=? AND status='EXIT_PENDING'",arrayOf(ticker))
+        log("PATTERN_EXIT_RETRY","market=$ticker reason=$reason")
     }
     @Synchronized fun patternExitApplied(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,fill:KalshiPhoneApi.PatternFill,remaining:java.math.BigDecimal){
         require(remaining.signum()>=0)
