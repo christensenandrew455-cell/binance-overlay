@@ -278,15 +278,17 @@ internal class KalshiPatternLiveWorker(
             ledger.log("PATTERN_SKIP","market=${m.ticker} reason=TRANSFER_UNRESOLVED")
             return
         }
-        if(wager==null||System.currentTimeMillis()-lastRisk>45_000L){
-            ledger.log("PATTERN_SKIP","market=${m.ticker} reason=RISK_BUDGET_UNAVAILABLE_OR_STALE")
-            return
-        }
+        // Persisted risk policy is sent to the bridge; cached balances are not
+        // purchase authorization. The bridge validates the actual account before writing.
         if(System.currentTimeMillis()-entry.quote.observedAt.toEpochMilli() !in 0L..6000L){
             ledger.log("PATTERN_SKIP","market=${m.ticker} reason=ENTRY_QUOTE_STALE")
             return
         }
         val state=ledger.status()
+        if(state.anchor<=0L||state.wager<=0L){
+            force("INVALID_RISK_POLICY")
+            return
+        }
         if(!ledger.claimPattern(m.ticker,rule))return
         try {
             if(!active()){ledger.patternNoFill(m.ticker,"STOPPED_BEFORE_SEND");return}
