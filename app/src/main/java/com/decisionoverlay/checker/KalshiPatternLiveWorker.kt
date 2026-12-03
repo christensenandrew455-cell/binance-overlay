@@ -46,13 +46,7 @@ internal class KalshiPatternLiveWorker(
             runCatching{warning(reason)}
         }
     }
-    private fun temporaryRead(e:Exception):Boolean {
-        val code=errorCode(e)
-        return e is java.io.IOException || code in setOf("HTTP_409_PATTERN_FILL_HISTORY_PENDING","HTTP_409_PATTERN_FILLS_NOT_RECONCILED",
-            "HTTP_429_KALSHI_RATE_LIMITED","HTTP_503_PATTERN_FILLS_INCOMPLETE") ||
-            code.startsWith("HTTP_500_") || code.startsWith("HTTP_502_") ||
-            code.startsWith("HTTP_503_") || code.startsWith("HTTP_504_")
-    }
+    private fun temporaryRead(e:Exception)=KalshiPositionSafety.mayRetryRead(errorCode(e),e is java.io.IOException)
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
     private fun errorCode(ex:Exception)=ex.message.orEmpty().take(120)
     // Entry lock is not permission to abandon known exposure.
@@ -156,7 +150,7 @@ internal class KalshiPatternLiveWorker(
         } catch(ex:Exception){
             val code=errorCode(ex)
             // These exact errors originate before the gateway submits an order.
-            if(code in setOf("HTTP_409_PATTERN_QUOTE_STALE","HTTP_503_POSITIONS_INCOMPLETE")){
+            if(KalshiPositionSafety.exitDefinitelyNotSubmitted(code)){
                 ledger.patternExitRejected(p.market.ticker,code)
                 alert("Exit not submitted; fresh quote or position read required.")
             }else{
@@ -254,7 +248,7 @@ internal class KalshiPatternLiveWorker(
             force("UNRESOLVED_POSITION_REVIEW");return
         }
         ledger.log("PATTERN_LIVE","24-hour monitor; one open position; strategy-specific entry minutes")
-        while(!stopped() && (active() || exposure())){
+        while(KalshiPositionSafety.keepMonitoring(stopped(),active(),exposure())){
             try{
                 if(KalshiPhoneApi.inRateLimitCooldown()){
                     if(exposure())alert("API cooldown with open or unverified position; check Kalshi directly.")
