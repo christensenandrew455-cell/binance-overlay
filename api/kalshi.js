@@ -346,15 +346,13 @@ module.exports=async function handler(req,res){
       // Still sign the actual observation time, never the intended time.
       const receivedAt=Date.now();
       const target=body.targetMs;
-      if(target!==undefined){
-        if(!Number.isSafeInteger(target)||target%60000!==0||target<receivedAt-2000||target>receivedAt+8000)
-          return res.status(200).json({samples:[],diagnostics:{reason:"TARGET_OUTSIDE_WINDOW",receivedAt,target}});
-        const wait=target-Date.now();
-        if(wait>0)await new Promise(resolve=>setTimeout(resolve,wait));
-      }
+      const timing=require("../lib/kalshi-pattern-sample-timing");
+      const plan=timing.planMinuteRead(target,receivedAt);
+      if(!plan.ok)return res.status(200).json({samples:[],diagnostics:{reason:plan.reason,receivedAt,target}});
+      if(plan.waitMs>0)await new Promise(resolve=>setTimeout(resolve,plan.waitMs));
       const started=Date.now();
-      if(target!==undefined&&started>target+2000)
-        return res.status(200).json({samples:[],diagnostics:{reason:"STARTED_LATE",receivedAt,started,target}});
+      const startReason=timing.startReason(target,started);
+      if(startReason)return res.status(200).json({samples:[],diagnostics:{reason:startReason,receivedAt,started,target}});
       if(claims.some(m=>!m||!patternSchedule.coinForTicker(m.ticker)||
         !Number.isFinite(Date.parse(m.closeTime))||started<Date.parse(m.closeTime)-900000||started>=Date.parse(m.closeTime))||
         new Set(claims.map(m=>m.ticker)).size!==claims.length)return reject(res,400,"INVALID_PATTERN_MARKETS");
@@ -365,8 +363,8 @@ module.exports=async function handler(req,res){
       const diagnostics={receivedAt,started,observedAt,target:target??null,
         requestMs:observedAt-started,requested:claims.length,received:Array.isArray(result.orderbooks)?result.orderbooks.length:0};
       if(!Array.isArray(result.orderbooks))return res.status(200).json({samples:[],diagnostics:{...diagnostics,reason:"INVALID_BOOK_RESPONSE"}});
-      if(observedAt-started>2000||(target!==undefined&&observedAt>target+2000))
-        return res.status(200).json({samples:[],diagnostics:{...diagnostics,reason:"LATE_RESPONSE"}});
+      const observationReason=timing.observationReason(target,started,observedAt);
+      if(observationReason)return res.status(200).json({samples:[],diagnostics:{...diagnostics,reason:observationReason}});
       const samples=[];
       const missing=[],empty=[];
       for(const m of claims){
