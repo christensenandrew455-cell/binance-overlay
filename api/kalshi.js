@@ -362,6 +362,11 @@ module.exports=async function handler(req,res){
       }
       return res.status(200).json({samples});
     }
+    if(action==="pattern_recover_settled"){
+      authenticate(req);
+      const gateway=require("../lib/kalshi-pattern-gateway");
+      return res.status(200).json(await gateway.recoverSettledEntry(kalshi,{ticker:body.ticker,orderId:body.orderId,side:body.side}));
+    }
     if(action==="pattern_buy"||action==="pattern_sell"||action==="pattern_fills"){
       authenticate(req);
       if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
