@@ -140,6 +140,8 @@ class KalshiPhoneTradingService : Service() {
                 ledger.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 TradingNotifications.showStopped(this,"Stopped by you")
+                if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
+                    "Trader stopped with an unresolved position. Check and manage it directly in Kalshi.")
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -186,7 +188,8 @@ class KalshiPhoneTradingService : Service() {
                         if(!ledger.status().active) return@Thread
                         foreground(TradingNotifications.activeNotification(this))
                         ledger.log("WORKER","New live pattern order worker started")
-                        KalshiPatternLiveWorker(api,ledger,{stopped.get()}) { ticker,pnl ->
+                        KalshiPatternLiveWorker(api,ledger,{stopped.get()},
+                            {reason->TradingNotifications.showPositionWarning(this,reason)}) { ticker,pnl ->
                             val amount=BigDecimal(kotlin.math.abs(pnl)).movePointLeft(2)
                                 .setScale(2,RoundingMode.UNNECESSARY).toPlainString()
                             TradingNotifications.showSettlement(this,(if(pnl>=0) "+" else "-")+amount,ticker.hashCode())
@@ -226,6 +229,8 @@ class KalshiPhoneTradingService : Service() {
                         ledger.connectionFailed(reason)
                     } finally {
                         closeStream()
+                        if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
+                            "Worker ended with unresolved exposure. Check and manage it directly in Kalshi.")
                         api.clearSession()
                         if (ledger.status().active) {
                             ledger.connectionFailed("TRADING_WORKER_STOPPED")
