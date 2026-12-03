@@ -45,6 +45,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var state:TextView
     private lateinit var balance:TextView
     private lateinit var wager:TextView
+    private lateinit var available:TextView
+    private lateinit var balanceAge:TextView
     private lateinit var counts:TextView
     private lateinit var net:TextView
     private lateinit var logs:TextView
@@ -192,6 +194,53 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             }.show()
     }
 
+    /** Read-only repair of a confirmed settled buy. Never starts or unlocks the trader. */
+    private fun recoverSettledTrades(){
+        if(!unlocked||isFinishing||checkingBalance||authorizingStart||ledger.status().active)return
+        val targets=ledger.recoveryTargets()
+        if(targets.isEmpty()){
+            Toast.makeText(this,"No confirmed entry awaiting settlement recovery",Toast.LENGTH_LONG).show()
+            return
+        }
+        val field=EditText(this).apply{
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint="Trading password";isSingleLine=true
+        }
+        AlertDialog.Builder(this).setTitle("Recover settled trades")
+            .setMessage("Read actual fills and settlement from Kalshi. No orders will be placed. The safety lock stays in place.")
+            .setView(field).setNegativeButton("Cancel",null).setPositiveButton("Recover"){_,_->
+                val password=field.text.toString();field.text.clear()
+                if(password.isBlank()||ledger.status().active)return@setPositiveButton
+                authorizingStart=true;refresh()
+                Thread{
+                    val api=KalshiPhoneApi(this)
+                    val result=runCatching{
+                        api.authorizeStart(password)
+                        var n=0
+                        for(t in targets){
+                            val recovered=api.recoverSettledEntry(t.ticker,t.orderId,t.side)
+                            ledger.recordRecovered(t,recovered)
+                            n++
+                        }
+                        ledger.updateFunds(api.balance())
+                        n
+                    }
+                    api.clearSession()
+                    val detail=result.exceptionOrNull()?.message.orEmpty().takeIf{
+                        Regex("^HTTP_[0-9]{3}_[A-Z0-9_]{1,120}$").matches(it)
+                    }?:"RECOVERY_REQUIRES_REVIEW"
+                    if(result.isFailure)ledger.log("RECOVERY_PENDING",detail)
+                    runOnUiThread{
+                        authorizingStart=false
+                        if(unlocked&&!isFinishing){
+                            refresh()
+                            Toast.makeText(this,if(result.isSuccess)"Recovered ${result.getOrThrow()} trade(s); lock retained"
+                                else "Recovery pending: $detail",Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
+            }.show()
+    }
     private fun inTradingWindow():Boolean {
         return true // New pattern worker watches 24 hours; entry rules enforce their own windows.
     }
@@ -371,7 +420,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state=label("CHECKING SECURE CONNECTION",13f,muted).also{content.addView(it)}
         content.addView(label("ACCOUNT BALANCE",12f,muted))
         balance=label("—",39f).also{content.addView(it)}
-        wager=label("FIXED WAGER —",14f,muted).also{content.addView(it)}
+        available=label("AVAILABLE CASH —",13f,muted).also{content.addView(it)}
+        balanceAge=label("BALANCE NOT YET VERIFIED",11f,muted).also{content.addView(it)}
+        wager=label("MAXIMUM TRADE BUDGET —",14f,muted).also{content.addView(it)}
         val row=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL}
         startButton=button("START") { startDirect() }
         stopButton=button("STOP") {
@@ -385,6 +436,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         row.addView(stopButton,LinearLayout.LayoutParams(0,dp(54),1f))
         content.addView(row)
         content.addView(button("REFRESH") { refreshKalshi() })
+        content.addView(button("RECOVER SETTLED TRADES") { recoverSettledTrades() })
         content.addView(button("BACKTEST") { showOvernightBacktest() })
         content.addView(label("TODAY · EASTERN TIME",17f))
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
@@ -422,6 +474,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.locked -> "FORCE STOP · ${s.reason}"
             s.active && KalshiPhoneApi.inRateLimitCooldown() -> "API COOLDOWN · WAITING TO RESUME"
             s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
+            s.active && s.reason=="PATTERN_ACCOUNTING_PENDING" -> "ORDER CONFIRMED · VERIFYING FILLS · NEW ENTRIES PAUSED"
             s.active && !recent -> "TRADER RUNNING · BALANCE STALE"
             s.active -> "TRADING ACTIVE"
             s.reason=="LIVE_PATTERN_EXECUTION_NOT_READY" -> "LIVE PATTERN EXECUTION DISABLED ON SERVER · NO ORDERS SENT"
@@ -456,8 +509,16 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             else -> "STOPPED · KALSHI BALANCE VERIFIED"
         }
         state.setTextColor(if(s.active&&recent)green else if(s.locked)red else muted)
-        balance.text=if(recent) s.equity?.let{money(it)}?:"—" else "—"
-        wager.text="FIXED WAGER  "+(if(s.wager==0L)"—" else money(s.wager))
+        balance.text=s.equity?.let{money(it)}?:"—"
+        available.text="AVAILABLE CASH  "+(s.cash?.let{money(it)}?:"—")
+        balanceAge.text=if(s.updated<=0L)"BALANCE NOT YET VERIFIED" else
+            (if(recent)"VERIFIED " else "STALE · LAST VERIFIED ")+java.time.Instant.ofEpochMilli(s.updated)
+                .atZone(ZoneId.of("America/New_York")).toLocalTime().withNano(0).toString()+" ET"
+        val budget=if(s.wager>0 && s.equity!=null && s.cash!=null)
+            minOf(s.wager,s.equity*30L/100L,s.cash,60000L) else null
+        wager.text="MAXIMUM TRADE BUDGET  "+(budget?.let{money(it)}?:"—")+
+            "\nFixed wager: "+(if(s.wager==0L)"—" else money(s.wager))+
+            " · Exchange cash and liquidity may reduce fill"
         startButton.isEnabled=!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
         val t=ledger.today()

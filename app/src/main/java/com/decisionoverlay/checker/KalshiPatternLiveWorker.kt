@@ -29,6 +29,16 @@ internal class KalshiPatternLiveWorker(
         var remaining:BigDecimal,var attempt:Int=0,var exitReason:String?=null
     )
     private var position:Position?=null
+    private data class PendingEntry(val market:KalshiPhoneApi.PatternMarket,val rule:KalshiPatternCatalog.Rule,val receipt:KalshiPhoneApi.PatternReceipt)
+    private var pendingEntry:PendingEntry?=null
+    private var pendingExit:KalshiPhoneApi.PatternReceipt?=null
+    private var lastFillRead=0L
+    private fun temporaryRead(e:Exception):Boolean {
+        val code=errorCode(e)
+        return e is java.io.IOException || code in setOf("HTTP_409_PATTERN_FILL_HISTORY_PENDING","HTTP_409_PATTERN_FILLS_NOT_RECONCILED",
+            "HTTP_429_KALSHI_RATE_LIMITED","HTTP_503_PATTERN_FILLS_INCOMPLETE") ||
+            code.startsWith("HTTP_502_") || code.startsWith("HTTP_504_")
+    }
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
     private fun errorCode(ex:Exception)=ex.message.orEmpty().take(120)
     private fun force(reason:String){ledger.forceStop(reason);wager=null}
@@ -49,17 +59,38 @@ internal class KalshiPatternLiveWorker(
     }
     private fun fill(receipt:KalshiPhoneApi.PatternReceipt):KalshiPhoneApi.PatternFill {
         if(receipt.filled.signum()==0)return KalshiPhoneApi.PatternFill(BigDecimal.ZERO,0,0)
-        // The order has already been submitted. Only retry the read, never the order.
-        var last:Exception?=null
-        repeat(4){
-            try{return api.patternFills(receipt)}
-            catch(e:Exception){
-                last=e
-                if(KalshiPhoneApi.inRateLimitCooldown())throw e
-                sleep(1000)
+        return api.patternFills(receipt)
+    }
+    private fun recoverAccounting(now:Long){
+        if(now-lastFillRead<3000L)return
+        lastFillRead=now
+        val e=pendingEntry
+        val x=pendingExit
+        try{
+            if(e!=null){
+                val f=fill(e.receipt)
+                val cents=BigDecimal(f.notionalMicros).movePointLeft(4).divide(f.quantity,8,RoundingMode.HALF_UP)
+                require(cents>BigDecimal.ZERO && cents<BigDecimal(100))
+                ledger.patternOpen(e.market.ticker,e.receipt,f)
+                position=Position(e.market,e.rule,e.receipt,catalogPosition(e.rule,e.market.ticker,cents),f.quantity)
+                pendingEntry=null
+                wager=null;lastRisk=0L
+            }else if(x!=null){
+                val p=checkNotNull(position)
+                val f=fill(x)
+                val remaining=p.remaining.subtract(f.quantity)
+                require(remaining.signum()>=0)
+                ledger.patternExitApplied(p.market.ticker,x,f,remaining)
+                p.remaining=remaining
+                pendingExit=null
+                if(remaining.signum()==0)finish(p,0)
             }
+            ledger.pendingAccounting("TRADING_ACTIVE")
+        }catch(ex:Exception){
+            ledger.log("PATTERN_FILL_READ",errorCode(ex))
+            if(temporaryRead(ex))ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
+            else force("PATTERN_ACCOUNTING_REVIEW: "+errorCode(ex))
         }
-        throw IllegalStateException("PATTERN_FILL_RECONCILIATION_FAILED",last)
     }
     private fun finish(p:Position,settlementMicros:Long){
         val pnl=ledger.patternFinish(p.market.ticker,settlementMicros)
@@ -82,6 +113,7 @@ internal class KalshiPatternLiveWorker(
     private fun managePosition(q:KalshiPhoneApi.PatternSample){
         val p=position?:return
         if(q.quote.market!=p.market.ticker || !q.quote.observedAt.isBefore(p.market.close)||!active())return
+        if(pendingExit!=null || pendingEntry!=null)return
         val reason=p.exitReason ?: p.exit.observe(q.quote) ?: return
         p.exitReason=reason
         if(!active())return
@@ -90,12 +122,10 @@ internal class KalshiPatternLiveWorker(
         try {
             val receipt=api.patternSell(p.receipt,q,p.attempt)
             ledger.log("PATTERN_EXIT_RECEIPT","market=${p.market.ticker} order=${receipt.orderId} filled=${receipt.filled}")
-            val f=fill(receipt)
-            val remaining=p.remaining.subtract(f.quantity)
-            require(remaining.signum()>=0)
-            ledger.patternExitApplied(p.market.ticker,receipt,f,remaining)
-            p.remaining=remaining
-            if(remaining.signum()==0)finish(p,0)
+            ledger.patternReceiptRecorded(p.market.ticker,receipt,exit=true)
+            pendingExit=receipt
+            ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
+            recoverAccounting(System.currentTimeMillis())
         } catch(ex:Exception){
             // Never resend an uncertain exit. Even a partial fill must be reconciled first.
             force("PATTERN_EXIT_REVIEW: "+errorCode(ex))
@@ -110,14 +140,13 @@ internal class KalshiPatternLiveWorker(
         try {
             if(!active()){ledger.patternNoFill(m.ticker,"STOPPED_BEFORE_SEND");return}
             val receipt=api.patternBuy(rule,prior,entry,state.anchor,state.wager)
-            ledger.log("PATTERN_ENTRY_RECEIPT","market=${m.ticker} order=${receipt.orderId} filled=${receipt.filled}")
+            ledger.log("PATTERN_ENTRY_RECEIPT","market=${m.ticker} order=${receipt.orderId} requested=${receipt.requested} filled=${receipt.filled}")
+            ledger.log("PATTERN_ORDER_BUDGET","budgetCents=${receipt.budgetCents} equityCents=${receipt.equityCents} cashCents=${receipt.cashCents} shardCashCents=${receipt.exchangeCashCents} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){ledger.patternNoFill(m.ticker,"IOC_NO_FILL");return}
-            val f=fill(receipt)
-            val cents=BigDecimal(f.notionalMicros).movePointLeft(4).divide(f.quantity,8,RoundingMode.HALF_UP)
-            require(cents>BigDecimal.ZERO && cents<BigDecimal(100))
-            ledger.patternOpen(m.ticker,receipt,f)
-            position=Position(m,rule,receipt,catalogPosition(rule,m.ticker,cents),f.quantity)
-            wager=null;lastRisk=0L
+            ledger.patternReceiptRecorded(m.ticker,receipt)
+            pendingEntry=PendingEntry(m,rule,receipt)
+            ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
+            recoverAccounting(System.currentTimeMillis())
         } catch(ex:Exception){
             val code=errorCode(ex)
             val definite=code in setOf("HTTP_409_PATTERN_QUOTE_STALE","HTTP_409_PATTERN_NOT_MATCHED",
@@ -147,11 +176,11 @@ internal class KalshiPatternLiveWorker(
             val h=history.getOrPut(m.ticker){HashMap()}
             if(h.putIfAbsent(left,s)!=null)continue
             if(position?.market?.ticker==m.ticker){managePosition(s);continue}
-            if(position!=null||ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker))continue
+            if(position!=null||pendingEntry!=null||pendingExit!=null||ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker))continue
             val matches=catalog.matches(m.ticker,m.close,s.quote.observedAt,h.mapValues{it.value.quote})
             for(r in matches)candidates.add(Triple(m,r,s))
         }
-        if(position!=null||!active())return
+        if(position!=null||pendingEntry!=null||pendingExit!=null||!active())return
         // Deterministic tie break, no stacking simultaneous 30% trades.
         val choice=candidates.sortedWith(compareBy<Triple<KalshiPhoneApi.PatternMarket,KalshiPatternCatalog.Rule,KalshiPhoneApi.PatternSample>>
             {it.second.id}.thenBy{it.second.mirrored}.thenBy{it.first.ticker}).firstOrNull()?:return
@@ -172,6 +201,11 @@ internal class KalshiPatternLiveWorker(
                 val minute=now/60_000L
                 val phase=now%60_000L
                 when{
+                    pendingEntry!=null || pendingExit!=null -> {
+                        if(lastRisk==0L||now-lastRisk>=25_000L){
+                            ledger.updateFunds(api.balance());lastRisk=System.currentTimeMillis()
+                        }else recoverAccounting(now)
+                    }
                     phase<=1200L && lastMinute!=minute -> {lastMinute=minute;capture()}
                     phase in 8000L..47000L && (lastRisk==0L||now-lastRisk>=25_000L) -> {
                         wager=ledger.checkRisk(api.balance())
@@ -182,6 +216,9 @@ internal class KalshiPatternLiveWorker(
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
+                if((pendingEntry!=null||pendingExit!=null)&&temporaryRead(ex)){
+                    ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");sleep(1000);continue
+                }
                 if(ledger.hasUnresolvedPattern()||errorCode(ex).contains("TRADING_SESSION_")||
                     errorCode(ex).contains("TRADING_PASSWORD_REQUIRED")){force("PATTERN_WORKER_REVIEW");break}
                 sleep(1000)

@@ -362,6 +362,11 @@ module.exports=async function handler(req,res){
       }
       return res.status(200).json({samples});
     }
+    if(action==="pattern_recover_settled"){
+      authenticate(req);
+      const gateway=require("../lib/kalshi-pattern-gateway");
+      return res.status(200).json(await gateway.recoverSettledEntry(kalshi,{ticker:body.ticker,orderId:body.orderId,side:body.side}));
+    }
     if(action==="pattern_buy"||action==="pattern_sell"||action==="pattern_fills"){
       authenticate(req);
       if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
@@ -370,7 +375,7 @@ module.exports=async function handler(req,res){
         const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         const record=await gateway.enter({kalshi,marketFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents});
-        return res.status(200).json({receipt:record.receipt,rule:record.rule,token:patternProof(req,"receipt",record)});
+        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.rule.limitUnits,token:patternProof(req,"receipt",record)});
       }
       const position=readPatternProof(req,body.position,"receipt");
       if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");

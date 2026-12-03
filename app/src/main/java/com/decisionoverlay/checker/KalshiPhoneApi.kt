@@ -184,7 +184,8 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     data class PatternMarket(val ticker:String,val close:Instant,val proof:String)
     data class PatternSample(val quote:KalshiPatternCatalog.Quote,val proof:String,val close:Instant)
-    data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String)
+    data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String,
+        val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?)
     data class PatternFill(val quantity:BigDecimal,val notionalMicros:Long,val feeMicros:Long)
     fun patternCurrentMarket(coin:String):PatternMarket? {
         require(coin in KalshiPatternCatalog.monitoredCoins)
@@ -222,7 +223,12 @@ internal class KalshiPhoneApi(private val context: Context) {
             r.getString("remaining").toBigDecimal().compareTo(BigDecimal.ZERO)==0)
         val token=j.getString("token")
         require(token.length in 40..8192)
-        return PatternReceipt(id,qty,token)
+        val requested=r.optString("requested").toBigDecimalOrNull()
+        require(requested==null || (requested>=qty && requested<=BigDecimal(1000)))
+        fun optionalLong(key:String)=j.optLong(key,-1L).takeIf{it>=0}
+        return PatternReceipt(id,qty,token,requested,optionalLong("budgetCents"),
+            optionalLong("equityCents"),optionalLong("cashCents"),optionalLong("exchangeCashCents"),
+            j.optInt("limitUnits",-1).takeIf{it in 1..9999})
     }
     fun patternBuy(rule:KalshiPatternCatalog.Rule,prior:PatternSample,entry:PatternSample,anchor:Long,wager:Long):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
@@ -241,6 +247,20 @@ internal class KalshiPhoneApi(private val context: Context) {
         val n=j.getLong("notionalMicros");val f=j.getLong("feeMicros")
         require(q.compareTo(receipt.filled)==0 && n>=0 && f>=0)
         return PatternFill(q,n,f)
+    }
+    data class RecoveredEntry(val ticker:String,val orderId:String,val fill:PatternFill,val revenueMicros:Long,val settledAt:Long)
+    fun recoverSettledEntry(ticker:String,orderId:String,side:String):RecoveredEntry {
+        require(KalshiPatternCatalog.coinFor(ticker)!=null && side in setOf("YES","NO"))
+        require(Regex("^[-A-Za-z0-9]{8,128}$").matches(orderId))
+        val j=call(JSONObject().put("action","pattern_recover_settled").put("ticker",ticker)
+            .put("orderId",orderId).put("side",side))
+        require(j.getString("ticker")==ticker && j.getString("orderId")==orderId)
+        val q=j.getString("quantity").toBigDecimal()
+        val n=j.getLong("notionalMicros");val f=j.getLong("feeMicros")
+        val revenue=j.getLong("revenueMicros");val at=j.getLong("settledAt")
+        require(q.signum()>0 && q<=BigDecimal(1000) && n>0 && f>=0 && revenue>=0 &&
+            at>0 && at<=System.currentTimeMillis())
+        return RecoveredEntry(ticker,orderId,PatternFill(q,n,f),revenue,at)
     }
     fun patternStatus(ticker:String):JSONObject {
         require(KalshiPatternCatalog.coinFor(ticker)!=null)

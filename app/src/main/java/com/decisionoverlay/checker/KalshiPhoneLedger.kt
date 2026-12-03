@@ -52,16 +52,64 @@ internal class KalshiPhoneLedger(context: Context) :
         log("PATTERN_CLAIM","market=$ticker rule=${rule.id} mirrored=${rule.mirrored} side=${rule.side}")
         return true
     }
+    data class RecoveryTarget(val ticker:String,val orderId:String,val side:String)
+    @Synchronized fun recoveryTargets():List<RecoveryTarget> {
+        val result=mutableListOf<RecoveryTarget>()
+        val db=readableDatabase
+        db.rawQuery("SELECT ticker,outcome,buy_order FROM pattern_orders WHERE status='CLAIMED' AND exit_order IS NULL",null).use { rows ->
+            while(rows.moveToNext()){
+                val ticker=rows.getString(0)
+                val side=rows.getString(1)
+                var order=if(rows.isNull(2))null else rows.getString(2)
+                if(order==null){
+                    // Earlier app versions logged the confirmed receipt before persisting it.
+                    db.rawQuery("SELECT message FROM audit WHERE name='PATTERN_ENTRY_RECEIPT' ORDER BY id DESC",null).use{logs->
+                        while(logs.moveToNext()){
+                            val m=logs.getString(0)
+                            if(!m.startsWith("market=$ticker order="))continue
+                            order=m.substringAfter(" order=").substringBefore(' ')
+                            break
+                        }
+                    }
+                }
+                if(order!=null && Regex("^[-A-Za-z0-9]{8,128}$").matches(order!!))
+                    result.add(RecoveryTarget(ticker,order!!,side))
+            }
+        }
+        return result
+    }
+    @Synchronized fun recordRecovered(t:RecoveryTarget,r:KalshiPhoneApi.RecoveredEntry):Long {
+        require(!status().active && r.ticker==t.ticker && r.orderId==t.orderId)
+        require(recoveryTargets().contains(t))
+        val net=r.revenueMicros-r.fill.notionalMicros-r.fill.feeMicros
+        val pnl=java.math.BigDecimal(net).movePointLeft(4).setScale(0,java.math.RoundingMode.HALF_UP).longValueExact()
+        writableDatabase.execSQL("""UPDATE pattern_orders SET status='SETTLED',buy_order=?,quantity=?,remaining='0',
+            paid_micros=?,fees_micros=?,returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND status='CLAIMED'""",
+            arrayOf(r.orderId,r.fill.quantity.toPlainString(),r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,t.ticker))
+        log("PATTERN_RECOVERED","market=${t.ticker} order=${t.orderId} pnlCents=$pnl")
+        return pnl
+    }
     @Synchronized fun patternNoFill(ticker:String,reason:String){
         writableDatabase.execSQL("UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND status='CLAIMED'",arrayOf(ticker))
         log("PATTERN_NO_FILL","market=$ticker reason=${reason.take(100)}")
+    }
+    @Synchronized fun patternReceiptRecorded(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,exit:Boolean=false){
+        val column=if(exit)"exit_order" else "buy_order"
+        val expected=if(exit)"EXIT_PENDING" else "CLAIMED"
+        writableDatabase.execSQL("UPDATE pattern_orders SET $column=? WHERE ticker=? AND status=?",
+            arrayOf(receipt.orderId,ticker,expected))
+        if(!exit)writableDatabase.execSQL("UPDATE pattern_orders SET quantity=?,remaining=? WHERE ticker=? AND status='CLAIMED'",
+            arrayOf(receipt.filled.toPlainString(),receipt.filled.toPlainString(),ticker))
+    }
+    @Synchronized fun pendingAccounting(reason:String){
+        writableDatabase.execSQL("UPDATE state SET reason=? WHERE id=1 AND active=1 AND locked=0",arrayOf(reason.take(100)))
     }
     @Synchronized fun patternOpen(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,fill:KalshiPhoneApi.PatternFill){
         require(fill.quantity.signum()>0)
         writableDatabase.execSQL("""UPDATE pattern_orders SET status='OPEN',buy_order=?,quantity=?,remaining=?,paid_micros=?,fees_micros=?
             WHERE ticker=? AND status='CLAIMED'""",
             arrayOf(receipt.orderId,fill.quantity.toPlainString(),fill.quantity.toPlainString(),fill.notionalMicros,fill.feeMicros,ticker))
-        log("PATTERN_OPEN","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} paidMicros=${fill.notionalMicros} feesMicros=${fill.feeMicros}")
+        log("PATTERN_OPEN","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} paidDollars=${java.math.BigDecimal(fill.notionalMicros).movePointLeft(6)} feesDollars=${java.math.BigDecimal(fill.feeMicros).movePointLeft(6)}")
     }
     @Synchronized fun patternExitPending(ticker:String,reason:String){
         writableDatabase.execSQL("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status='OPEN'",arrayOf(ticker))
@@ -124,7 +172,7 @@ internal class KalshiPhoneLedger(context: Context) :
         val safe = reason.take(100)
         if (!status().locked) {
             writableDatabase.execSQL(
-                "UPDATE state SET active=0,equity=NULL,cash=NULL,updated=NULL,reason=? WHERE id=1",
+                "UPDATE state SET active=0,reason=? WHERE id=1",
                 arrayOf(safe))
         }
         log("CONNECTION_FAILED", safe)
@@ -165,7 +213,7 @@ internal class KalshiPhoneLedger(context: Context) :
     }
 
     @Synchronized fun stop(reason: String = "USER_STOP") {
-        writableDatabase.execSQL("UPDATE state SET active=0,reason=? WHERE id=1",
+        writableDatabase.execSQL("UPDATE state SET active=0,reason=CASE WHEN locked=1 THEN reason ELSE ? END WHERE id=1",
             arrayOf(reason.take(100)))
         log("STOP",reason)
     }
