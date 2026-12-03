@@ -51,7 +51,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         val builder=Request.Builder().url(API_URL)
             .header("Accept","application/json")
             .post(raw.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-        if(payload.optString("action") in setOf("order","fills","prepare_order")) {
+        if(payload.optString("action") in setOf("order","fills","prepare_order") || payload.optString("action").startsWith("pattern_")) {
             val session=activeSession ?: error("TRADING_PASSWORD_REQUIRED")
             builder.header("Authorization","Bearer $session")
         }
@@ -175,6 +175,76 @@ internal class KalshiPhoneApi(private val context: Context) {
             .put("orderId",orderId))
         val rows=result.optJSONArray("fills")?:JSONArray()
         return (0 until rows.length()).map {rows.getJSONObject(it)}
+    }
+    fun patternLiveEnabled():Boolean {
+        val j=call(JSONObject().put("action","capabilities"))
+        if(j.optString("patternScheduleVersion")!=KalshiPatternCatalog.SCHEDULE_VERSION)
+            error("VERCEL_SERVER_UPDATE_PENDING")
+        return j.optBoolean("patternLiveExecutionEnabled",false)
+    }
+    data class PatternMarket(val ticker:String,val close:Instant,val proof:String)
+    data class PatternSample(val quote:KalshiPatternCatalog.Quote,val proof:String,val close:Instant)
+    data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String)
+    data class PatternFill(val quantity:BigDecimal,val notionalMicros:Long,val feeMicros:Long)
+    fun patternCurrentMarket(coin:String):PatternMarket? {
+        require(coin in KalshiPatternCatalog.monitoredCoins)
+        val m=call(JSONObject().put("action","pattern_current_market").put("coin",coin))
+            .optJSONObject("market") ?: return null
+        val ticker=m.getString("ticker")
+        require(KalshiPatternCatalog.coinFor(ticker)==coin)
+        val close=Instant.parse(m.getString("close_time"))
+        val proof=m.getString("marketProof")
+        require(proof.length in 40..8192)
+        return PatternMarket(ticker,close,proof)
+    }
+    fun patternSamples(markets:List<PatternMarket>):List<PatternSample> {
+        if(markets.isEmpty())return emptyList()
+        require(markets.size<=9)
+        val array=call(JSONObject().put("action","pattern_samples")
+            .put("markets",JSONArray(markets.map{it.proof}))).getJSONArray("samples")
+        return (0 until array.length()).map { i ->
+            val j=array.getJSONObject(i)
+            val ticker=j.getString("ticker")
+            val close=Instant.parse(j.getString("closeTime"))
+            require(markets.any{it.ticker==ticker&&it.close==close})
+            val bid=BigDecimal(j.getInt("yesBid")).movePointLeft(2)
+            val ask=BigDecimal(j.getInt("yesAsk")).movePointLeft(2)
+            val proof=j.getString("proof")
+            require(proof.length in 40..8192 && bid>BigDecimal.ZERO && ask<BigDecimal(100) && bid<ask)
+            PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(j.getLong("observedAt")),bid,ask),proof,close)
+        }.also { require(it.map{q->q.quote.market}.distinct().size==it.size) }
+    }
+    private fun patternReceipt(j:JSONObject):PatternReceipt {
+        val r=j.getJSONObject("receipt")
+        val id=r.getString("orderId")
+        val qty=r.getString("filled").toBigDecimal()
+        require(id.isNotBlank() && qty>=BigDecimal.ZERO && qty<=BigDecimal(1000) &&
+            r.getString("remaining").toBigDecimal().compareTo(BigDecimal.ZERO)==0)
+        val token=j.getString("token")
+        require(token.length in 40..8192)
+        return PatternReceipt(id,qty,token)
+    }
+    fun patternBuy(rule:KalshiPatternCatalog.Rule,prior:PatternSample,entry:PatternSample,anchor:Long,wager:Long):PatternReceipt {
+        if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
+        return patternReceipt(callSerial(JSONObject().put("action","pattern_buy")
+            .put("prior",prior.proof).put("entry",entry.proof).put("ruleId",rule.id)
+            .put("mirrored",rule.mirrored).put("anchorCents",anchor).put("wagerCents",wager),urgent=true))
+    }
+    fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int):PatternReceipt {
+        if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
+        return patternReceipt(callSerial(JSONObject().put("action","pattern_sell")
+            .put("position",position.token).put("quote",quote.proof).put("attempt",attempt),urgent=true))
+    }
+    fun patternFills(receipt:PatternReceipt):PatternFill {
+        val j=call(JSONObject().put("action","pattern_fills").put("position",receipt.token))
+        val q=j.getString("quantity").toBigDecimal()
+        val n=j.getLong("notionalMicros");val f=j.getLong("feeMicros")
+        require(q.compareTo(receipt.filled)==0 && n>=0 && f>=0)
+        return PatternFill(q,n,f)
+    }
+    fun patternStatus(ticker:String):JSONObject {
+        require(KalshiPatternCatalog.coinFor(ticker)!=null)
+        return call(JSONObject().put("action","pattern_market_status").put("ticker",ticker)).getJSONObject("market")
     }
     fun newClientId(ticker:String):String {
         val hex=MessageDigest.getInstance("SHA-256").digest(("kalshi-phone:"+ticker).toByteArray(Charsets.UTF_8))
