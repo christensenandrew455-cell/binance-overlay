@@ -182,7 +182,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             error("VERCEL_SERVER_UPDATE_PENDING")
         return j.optBoolean("patternLiveExecutionEnabled",false)
     }
-    data class PatternMarket(val ticker:String,val close:Instant,val proof:String)
+    data class PatternMarket(val ticker:String,val close:Instant,val proof:String,val exchangeIndex:Int)
     data class PatternSample(val quote:KalshiPatternCatalog.Quote,val proof:String,val close:Instant)
     data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String,
         val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?)
@@ -196,7 +196,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         val close=Instant.parse(m.getString("close_time"))
         val proof=m.getString("marketProof")
         require(proof.length in 40..8192)
-        return PatternMarket(ticker,close,proof)
+        return PatternMarket(ticker,close,proof,m.optInt("exchangeIndex",-1))
     }
     data class PatternBatch(val samples:List<PatternSample>,val diagnostics:JSONObject?)
     fun patternSamples(markets:List<PatternMarket>,targetMs:Long):PatternBatch {
@@ -233,11 +233,21 @@ internal class KalshiPhoneApi(private val context: Context) {
             optionalLong("equityCents"),optionalLong("cashCents"),optionalLong("exchangeCashCents"),
             j.optInt("limitUnits",-1).takeIf{it in 1..9999})
     }
+    fun patternFundingPlan(market:PatternMarket,anchor:Long,wager:Long):JSONObject =
+        call(JSONObject().put("action","pattern_funding_plan").put("market",market.proof)
+            .put("anchorCents",anchor).put("wagerCents",wager))
+
+    fun patternFundingSubmit(proof:String):JSONObject =
+        callSerial(JSONObject().put("action","pattern_funding_submit").put("proof",proof),urgent=true)
+
+    fun patternFundingStatus(clientId:String):JSONObject =
+        call(JSONObject().put("action","pattern_funding_status").put("clientId",clientId))
+
     fun patternBuy(rule:KalshiPatternCatalog.Rule,prior:PatternSample,entry:PatternSample,anchor:Long,wager:Long):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
         return patternReceipt(callSerial(JSONObject().put("action","pattern_buy")
             .put("prior",prior.proof).put("entry",entry.proof).put("ruleId",rule.id)
-            .put("mirrored",rule.mirrored).put("anchorCents",anchor).put("wagerCents",wager),urgent=true))
+            .put("mirrored",rule.mirrored).put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true),urgent=true))
     }
     fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
