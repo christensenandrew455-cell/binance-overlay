@@ -365,6 +365,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         scroll.addView(content);root.addView(scroll)
         content.addView(label("KALSHI TRADER",24f))
+        content.addView(label("NEW LIVE SCHEDULE: "+KalshiPatternCatalog.SCHEDULE_LABEL,12f,muted))
+        content.addView(label("All day: #1, #2, #3, #4, #7, #10 · 4–8 AM: #8 · 7–8 AM: #6 · Noon–4 PM: #9 · 3–4 PM: #5",11f,muted))
+        content.addView(label("New order execution not yet available",12f,muted))
         state=label("CHECKING SECURE CONNECTION",13f,muted).also{content.addView(it)}
         content.addView(label("ACCOUNT BALANCE",12f,muted))
         balance=label("—",39f).also{content.addView(it)}
@@ -421,6 +424,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
             s.active && !recent -> "TRADER RUNNING · BALANCE STALE"
             s.active -> "TRADING ACTIVE"
+            s.reason=="LIVE_PATTERN_EXECUTION_NOT_READY" -> "LIVE PATTERN TRADING NOT READY · NO ORDERS SENT"
             s.reason=="VERCEL_SERVER_UPDATE_PENDING" ->
                 "VERCEL UPDATE PENDING · SERVER STILL ON OLD VERSION"
             s.reason=="VERCEL_API_NOT_PUBLISHED" ->
