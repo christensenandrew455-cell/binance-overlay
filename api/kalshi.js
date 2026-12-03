@@ -303,6 +303,7 @@ module.exports=async function handler(req,res){
       scheduleVersion:"original-hours-v1",
       patternScheduleVersion:patternSchedule.VERSION,
       patternLiveExecutionEnabled:patternExecutionEnabled(),
+      patternExitVersion:"off-minute-fok-entry-v1",
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
