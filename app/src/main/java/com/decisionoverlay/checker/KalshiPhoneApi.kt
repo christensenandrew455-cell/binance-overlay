@@ -180,7 +180,8 @@ internal class KalshiPhoneApi(private val context: Context) {
         val j=call(JSONObject().put("action","capabilities"))
         if(j.optString("patternScheduleVersion")!=KalshiPatternCatalog.SCHEDULE_VERSION ||
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
-            j.optString("patternRiskVersion")!="fresh-balance-v1")
+            j.optString("patternRiskVersion")!="fresh-balance-v1" ||
+            j.optString("patternDiscoveryVersion")!="next-market-v1")
             error("VERCEL_SERVER_UPDATE_PENDING")
         return j.optBoolean("patternLiveExecutionEnabled",false)
     }
@@ -189,13 +190,16 @@ internal class KalshiPhoneApi(private val context: Context) {
     data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String,
         val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?)
     data class PatternFill(val quantity:BigDecimal,val notionalMicros:Long,val feeMicros:Long)
-    fun patternCurrentMarket(coin:String):PatternMarket? {
+    fun patternCurrentMarket(coin:String,nextCloseMs:Long?=null):PatternMarket? {
         require(coin in KalshiPatternCatalog.monitoredCoins)
-        val m=call(JSONObject().put("action","pattern_current_market").put("coin",coin))
+        val request=JSONObject().put("action","pattern_current_market").put("coin",coin)
+        if(nextCloseMs!=null)request.put("nextCloseMs",nextCloseMs)
+        val m=call(request)
             .optJSONObject("market") ?: return null
         val ticker=m.getString("ticker")
         require(KalshiPatternCatalog.coinFor(ticker)==coin)
         val close=Instant.parse(m.getString("close_time"))
+        require(nextCloseMs==null||close.toEpochMilli()==nextCloseMs)
         val proof=m.getString("marketProof")
         require(proof.length in 40..8192)
         return PatternMarket(ticker,close,proof,m.optInt("exchangeIndex",-1))

@@ -305,6 +305,7 @@ module.exports=async function handler(req,res){
       patternLiveExecutionEnabled:patternExecutionEnabled(),
       patternExitVersion:"off-minute-fok-entry-v1",
       patternRiskVersion:"fresh-balance-v1",
+      patternDiscoveryVersion:"next-market-v1",
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
@@ -321,13 +322,13 @@ module.exports=async function handler(req,res){
     if(action==="pattern_current_market") {
       authenticate(req);
       if(!patternSchedule.COINS.includes(body.coin))return reject(res,400,"INVALID_PATTERN_COIN");
-      const series="KX"+body.coin+"15M";
-      const r=await kalshi("GET","/markets?series_ticker="+series+"&status=open&limit=100");
+      const discovery=require("../lib/kalshi-pattern-discovery");
       const now=Date.now();
-      const matches=(r.markets||[]).filter(m=>patternSchedule.coinForTicker(m.ticker)===body.coin &&
-        ["active","open"].includes(m.status) && Number.isFinite(Date.parse(m.close_time)) &&
-        Date.parse(m.close_time)-900000<=now && Date.parse(m.close_time)>now);
-      const m=matches.length===1?matches[0]:null;
+      const target=body.nextCloseMs;
+      const path=discovery.marketPath(body.coin,target,now);
+      if(!path)return reject(res,400,"INVALID_PATTERN_DISCOVERY_WINDOW");
+      const r=await kalshi("GET",path);
+      const m=discovery.selectMarket(r,body.coin,target,Date.now());
       if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return res.status(200).json({market:null});
       const claim={ticker:m.ticker,closeTime:m.close_time,exchangeIndex:m.exchange_index};
       return res.status(200).json({market:{...parseMarket(m),exchangeIndex:m.exchange_index,marketProof:patternProof(req,"market",claim)}});

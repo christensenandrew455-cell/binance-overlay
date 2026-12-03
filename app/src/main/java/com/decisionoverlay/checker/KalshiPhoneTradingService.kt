@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import java.math.BigDecimal
@@ -179,6 +180,7 @@ class KalshiPhoneTradingService : Service() {
                 val command = intent?.action
                 Thread({
                     var connectionStage = "KALSHI_BALANCE"
+                    var cpuLock:PowerManager.WakeLock?=null
                     try {
                         // Validate real Kalshi connectivity before activating trading.
                         val funds = api.balance()
@@ -213,6 +215,15 @@ class KalshiPhoneTradingService : Service() {
                             return@Thread
                         }
                         if(!ledger.status().active) return@Thread
+                        if(stopped.get())return@Thread
+                        connectionStage="TRADING_WAKE_LOCK"
+                        val power=getSystemService(POWER_SERVICE) as PowerManager
+                        val lock=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"KalshiTrader:LiveMonitor")
+                        lock.setReferenceCounted(false)
+                        cpuLock=lock
+                        lock.acquire()
+                        ledger.log("WAKE_LOCK","CPU monitoring lock acquired")
+                        if(stopped.get())return@Thread
                         foreground(TradingNotifications.activeNotification(this))
                         ledger.log("WORKER","New live pattern order worker started")
                         beginRuntime()
@@ -256,6 +267,7 @@ class KalshiPhoneTradingService : Service() {
                         }
                         ledger.connectionFailed(reason)
                     } finally {
+                        cpuLock?.let { lock -> if(lock.isHeld)lock.release() }
                         endRuntime()
                         closeStream()
                         if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,

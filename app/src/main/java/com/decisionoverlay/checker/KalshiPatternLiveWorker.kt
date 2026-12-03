@@ -20,6 +20,9 @@ internal class KalshiPatternLiveWorker(
     private val markets=linkedMapOf<String,KalshiPhoneApi.PatternMarket>()
     private val history=HashMap<String,MutableMap<Int,KalshiPhoneApi.PatternSample>>()
     private val discovered=HashMap<String,Long>()
+    private val upcoming=linkedMapOf<String,KalshiPhoneApi.PatternMarket>()
+    private val prefetched=HashMap<String,Long>()
+    private var prefetchClose=0L
     private var lastMinute=Long.MIN_VALUE
     private data class Funded(val budget:Long,val checked:Long)
     private val fundedShards=HashMap<Int,Funded>()
@@ -62,18 +65,48 @@ internal class KalshiPatternLiveWorker(
         if(exposure()||ledger.hasUnresolvedPattern())alert(reason)
     }
     private fun sleep(ms:Long){try{Thread.sleep(ms)}catch(_:InterruptedException){throw IllegalStateException("WORKER_INTERRUPTED")}}
-    private fun refreshOneMarket(now:Long){
+    private fun rollMarkets(now:Long){
         val instant=Instant.ofEpochMilli(now)
         markets.entries.removeAll{!instant.isBefore(it.value.close)}
-        history.keys.retainAll(markets.values.map{it.ticker}.toSet())
+        for((coin,m) in upcoming.toMap()){
+            if(!instant.isBefore(m.close)){upcoming.remove(coin);continue}
+            if(!instant.isBefore(m.close.minusSeconds(900))){
+                if(coin !in markets){
+                    markets[coin]=m
+                    ledger.log("PATTERN_WATCH","coin=$coin market=${m.ticker} close=${m.close} prefetched=true")
+                }
+                upcoming.remove(coin)
+            }
+        }
+        history.keys.retainAll((markets.values+upcoming.values).map{it.ticker}.toSet())
+    }
+    private fun refreshOneMarket(now:Long){
+        rollMarkets(now)
         val coin=catalog.monitoredCoins.sorted().firstOrNull{
             it !in markets && now-(discovered[it]?:0L)>=15_000L
-        } ?: return
-        discovered[coin]=now
-        val m=api.patternCurrentMarket(coin)
-        if(m!=null && Instant.now().isBefore(m.close)){
-            markets[coin]=m
-            ledger.log("PATTERN_WATCH","coin=$coin market=${m.ticker} close=${m.close}")
+        }
+        if(coin!=null){
+            discovered[coin]=now
+            val m=api.patternCurrentMarket(coin)
+            if(m!=null && Instant.now().isBefore(m.close) && !Instant.now().isBefore(m.close.minusSeconds(900))){
+                markets[coin]=m
+                ledger.log("PATTERN_WATCH","coin=$coin market=${m.ticker} close=${m.close}")
+            }
+            return
+        }
+        // Prepare next-quarter identities throughout the current market, using
+        // the same paced read path. Never use future market quotes early.
+        val nextClose=(now/900_000L+2L)*900_000L
+        if(prefetchClose!=nextClose){prefetchClose=nextClose;prefetched.clear()}
+        val nextCoin=catalog.monitoredCoins.sorted().firstOrNull{
+            upcoming[it]?.close?.toEpochMilli()!=nextClose &&
+                now-(prefetched[it]?:0L)>=60_000L
+        }?:return
+        prefetched[nextCoin]=now
+        val m=api.patternCurrentMarket(nextCoin,nextClose)
+        if(m!=null && m.close.toEpochMilli()==nextClose && Instant.now().isBefore(m.close.minusSeconds(900))){
+            upcoming[nextCoin]=m
+            ledger.log("PATTERN_PREFETCH","coin=$nextCoin market=${m.ticker} close=${m.close}")
         }
     }
     private fun fill(receipt:KalshiPhoneApi.PatternReceipt):KalshiPhoneApi.PatternFill {
@@ -321,7 +354,9 @@ internal class KalshiPatternLiveWorker(
         KalshiPatternCatalog.PaperPosition(rule,ticker,cents)
     private fun capture(targetMs:Long){
         val target=Instant.ofEpochMilli(targetMs)
-        val list=markets.values.filter{target.isBefore(it.close) && !target.isBefore(it.close.minusSeconds(900))}
+        // At a quarter boundary, the advance read can use the next market's
+        // verified proof before rollover; the server still waits for open time.
+        val list=KalshiPatternMonitorTiming.marketsForTarget(markets.values+upcoming.values,target)
         KalshiPhoneTradingService.recordMarketCount(list.size)
         if(list.isEmpty()){
             ledger.log("PATTERN_SCAN","target=$target markets=0 reason=NO_DISCOVERED_MARKETS")
@@ -372,6 +407,15 @@ internal class KalshiPatternLiveWorker(
         ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${r.id} mirrored=${r.mirrored} side=${r.side}")
         enter(m,r,prior,s)
     }
+    private fun captureMinute(minute:Long){
+        val missed=KalshiPatternMonitorTiming.missedMinutes(lastMinute,minute)
+        if(missed>0L){
+            ledger.log("PATTERN_SCAN_GAP","missedMinutes=$missed first=${Instant.ofEpochMilli((lastMinute+1L)*60_000L)} next=${Instant.ofEpochMilli(minute*60_000L)}")
+        }
+        lastMinute=minute
+        capture(minute*60_000L)
+    }
+
     fun run(){
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
@@ -393,12 +437,10 @@ internal class KalshiPatternLiveWorker(
                     // Preserve minute entry history when possible, but do not pre-wait six seconds.
                     position!=null && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
                     phase>=54_000L && lastMinute<minute+1 && position==null -> {
-                        lastMinute=minute+1
-                        capture((minute+1)*60_000L)
+                        captureMinute(minute+1L)
                     }
                     phase<=1200L && lastMinute<minute -> {
-                        lastMinute=minute
-                        capture(minute*60_000L)
+                        captureMinute(minute)
                     }
                     phase in 8000L..42000L && (lastRisk==0L||now-lastRisk>=25_000L) -> {
                         wager=ledger.checkRisk(api.balance())
@@ -410,7 +452,7 @@ internal class KalshiPatternLiveWorker(
                         (ledger.fundingPending()!=null ||
                          (desiredBudget()>0L && markets.values.any{it.exchangeIndex>=0 && !funded(it,now)})) ->
                             prepareFunding(now)
-                    phase in 3000L..42000L && position==null -> refreshOneMarket(now)
+                    phase in 3000L..30_000L && position==null -> refreshOneMarket(now)
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
