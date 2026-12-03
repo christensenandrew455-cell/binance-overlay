@@ -115,6 +115,11 @@ internal class KalshiPhoneLedger(context: Context) :
         writableDatabase.execSQL("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status='OPEN'",arrayOf(ticker))
         log("PATTERN_EXIT_SENT","market=$ticker reason=$reason")
     }
+    /** Only call after a proven pre-submit rejection. No exchange order exists for this attempt. */
+    @Synchronized fun patternExitRejected(ticker:String,reason:String){
+        writableDatabase.execSQL("UPDATE pattern_orders SET status='OPEN' WHERE ticker=? AND status='EXIT_PENDING'",arrayOf(ticker))
+        log("PATTERN_EXIT_RETRY","market=$ticker reason=$reason")
+    }
     @Synchronized fun patternExitApplied(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,fill:KalshiPhoneApi.PatternFill,remaining:java.math.BigDecimal){
         require(remaining.signum()>=0)
         writableDatabase.execSQL("""UPDATE pattern_orders SET status='OPEN',exit_order=?,remaining=?,
