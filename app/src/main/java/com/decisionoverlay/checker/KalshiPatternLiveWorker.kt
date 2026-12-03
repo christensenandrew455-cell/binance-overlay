@@ -293,6 +293,7 @@ internal class KalshiPatternLiveWorker(
     private fun capture(targetMs:Long){
         val target=Instant.ofEpochMilli(targetMs)
         val list=markets.values.filter{target.isBefore(it.close) && !target.isBefore(it.close.minusSeconds(900))}
+        KalshiPhoneTradingService.recordMarketCount(list.size)
         if(list.isEmpty()){
             ledger.log("PATTERN_SCAN","target=$target markets=0 reason=NO_DISCOVERED_MARKETS")
             return
@@ -305,6 +306,7 @@ internal class KalshiPatternLiveWorker(
         var eligible=0
         var missingAnchors=0
         var matched=0
+        var blockedMatches=0
         val candidates=mutableListOf<Triple<KalshiPhoneApi.PatternMarket,KalshiPatternCatalog.Rule,KalshiPhoneApi.PatternSample>>()
         for(s in samples){
             val m=list.singleOrNull{it.ticker==s.quote.market}?:continue
@@ -317,8 +319,13 @@ internal class KalshiPatternLiveWorker(
             val h=history.getOrPut(m.ticker){HashMap()}
             if(h.putIfAbsent(left,s)!=null)continue
             accepted++
+            KalshiPhoneTradingService.recordPositionQuote(m.ticker,s.quote.bid("YES"),s.quote.bid("NO"),s.quote.observedAt.toEpochMilli(),m.close.toEpochMilli())
             if(position?.market?.ticker==m.ticker){managePosition(s);continue}
-            if(position!=null||pendingEntry!=null||pendingExit!=null||ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker))continue
+            if(ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker))continue
+            if(position!=null||pendingEntry!=null||pendingExit!=null){
+                blockedMatches+=catalog.matches(m.ticker,m.close,s.quote.observedAt,h.mapValues{it.value.quote}).size
+                continue
+            }
             val rules=catalog.eligibleRules(m.ticker,m.close,s.quote.observedAt)
             eligible+=rules.size
             missingAnchors+=rules.count{h[it.left+it.duration]==null}
@@ -326,7 +333,7 @@ internal class KalshiPatternLiveWorker(
             matched+=matches.size
             for(r in matches)candidates.add(Triple(m,r,s))
         }
-        ledger.log("PATTERN_SCAN","target=$target markets=${list.size} quotes=${samples.size} accepted=$accepted late=$late eligible=$eligible missingAnchors=$missingAnchors matched=$matched reason=${d?.optString("reason","UNKNOWN")?: "NO_SERVER_DIAGNOSTICS"} requestMs=${d?.optLong("requestMs",-1L)?: -1L} missing=${d?.optJSONArray("missing")?: "[]"} empty=${d?.optJSONArray("empty")?: "[]"}")
+        ledger.log("PATTERN_SCAN","target=$target markets=${list.size} quotes=${samples.size} accepted=$accepted late=$late eligible=$eligible missingAnchors=$missingAnchors matched=$matched blockedMatches=$blockedMatches distinctCandidateMarkets=${candidates.map{it.first.ticker}.distinct().size} reason=${d?.optString("reason","UNKNOWN")?: "NO_SERVER_DIAGNOSTICS"} requestMs=${d?.optLong("requestMs",-1L)?: -1L} missing=${d?.optJSONArray("missing")?: "[]"} empty=${d?.optJSONArray("empty")?: "[]"}")
         if(position!=null||pendingEntry!=null||pendingExit!=null||!active())return
         // Deterministic tie break, no stacking simultaneous 30% trades.
         val choice=candidates.sortedWith(compareBy<Triple<KalshiPhoneApi.PatternMarket,KalshiPatternCatalog.Rule,KalshiPhoneApi.PatternSample>>
