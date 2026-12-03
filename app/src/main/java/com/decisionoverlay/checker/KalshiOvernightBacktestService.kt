@@ -28,13 +28,13 @@ class KalshiOvernightBacktestService:Service(){
         @Volatile private var active:AtomicBoolean?=null
         fun running()=active!=null
         fun cancel()=synchronized(lock){active?.set(true)}
-        fun launch(context:Context,series:String?,first:Long,last:Long){
+        fun launch(context:Context,series:String?,first:Long,last:Long,research:Boolean=false){
             synchronized(lock){
                 if(active!=null)return
                 active=AtomicBoolean(false)
                 try {
                     val intent=Intent(context,KalshiOvernightBacktestService::class.java)
-                        .putExtra("series",series).putExtra("first",first).putExtra("last",last)
+                        .putExtra("series",series).putExtra("first",first).putExtra("last",last).putExtra("research",research)
                     ContextCompat.startForegroundService(context,intent)
                 } catch(e:Exception){active=null;throw e}
             }
@@ -44,7 +44,9 @@ class KalshiOvernightBacktestService:Service(){
         private fun slot(context:Context)=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("slot",null)
         private fun csv(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-$it.csv"}?:EXPORT)
         private fun summary(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-$it.txt"}?:REPORT)
+        private fun results(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-results-$it.csv"}?:"history-results.csv")
         fun exportFile(context:Context):File? = csv(context,slot(context)).takeIf{it.isFile}
+        fun resultsFile(context:Context):File?=results(context,slot(context)).takeIf{it.isFile}
         fun result(context:Context):String? = if(exportFile(context)==null)null else
             runCatching{summary(context,slot(context)).takeIf{it.exists()}?.readText(Charsets.UTF_8)}.getOrNull() ?: "Raw Kalshi CSV saved. Tap DOWNLOAD."
         private fun setProgress(context:Context,text:String){
@@ -77,6 +79,7 @@ class KalshiOvernightBacktestService:Service(){
         val series=intent.getStringExtra("series")
         val first=intent.getLongExtra("first",0)
         val last=intent.getLongExtra("last",0)
+        val research=intent.getBooleanExtra("research",false)
         if(Build.VERSION.SDK_INT>=26)
             manager.createNotificationChannel(NotificationChannel(CHANNEL,"Kalshi historical backtest",NotificationManager.IMPORTANCE_LOW))
         val initial=note("Preparing historical data…",true)
@@ -88,7 +91,7 @@ class KalshiOvernightBacktestService:Service(){
         try{
             wake=getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"Kalshi:OvernightBacktest")
-                .apply{setReferenceCounted(false);acquire(6*60*60*1000L)}
+                .apply{setReferenceCounted(false);acquire()}
         }catch(_:Exception){wake=null}
         Thread({
             var finalStatus="Backtest interrupted; open the app to run again."
@@ -96,23 +99,34 @@ class KalshiOvernightBacktestService:Service(){
             val next=if(previous=="a")"b" else "a"
             val exportTmp=csv(this,next)
             val reportTmp=summary(this,next)
+            val resultsTmp=results(this,next)
+            resultsTmp.delete()
             var published=false
             try{
-                if(ledger.status().active)error("Live trader is active")
+                if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
+                val startingFunds=if(research)KalshiPhoneApi(this).balance() else null
                 KalshiHistoryAuth.authorize()
-                val report=KalshiRawHistoryExport().export(series,first,last,exportTmp,{cancelled.get()||ledger.status().active}){text->
+                val rawReport=KalshiRawHistoryExport().export(series,first,last,exportTmp,{cancelled.get()||ledger.status().active},research){text->
                     setProgress(this,text)
                     runCatching{manager.notify(NOTIFICATION,note(text,true))}
                 }
+                val report=if(research){
+                    val funds=checkNotNull(startingFunds)
+                    setProgress(this,"Simulating four candidate strategies…")
+                    KalshiCandidateBacktest.report(exportTmp,resultsTmp,first,last,funds.equityCents,funds.cashCents){
+                        cancelled.get()||ledger.status().active
+                    }+"\n\nHistory coverage\n"+rawReport
+                }else rawReport
                 synchronized(lock){
-                    if(cancelled.get())error("BACKTEST_CANCELLED")
+                    if(cancelled.get()||ledger.status().active)error("BACKTEST_CANCELLED")
                     reportTmp.writeText(report,Charsets.UTF_8)
                     if(!getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString("slot",next).commit())
                         error("Could not save export")
                     published=true
                     csv(this,previous).delete()
                     summary(this,previous).delete()
+                    results(this,previous).delete()
                     finalStatus="CSV saved. Open BACKTEST to download."
                 }
             }catch(e:Exception){
@@ -123,6 +137,7 @@ class KalshiOvernightBacktestService:Service(){
                     if(!published){
                         exportTmp.delete()
                         reportTmp.delete()
+                        resultsTmp.delete()
                         if(cancelled.get())finalStatus="Backtest stopped. Partial export discarded."
                     }
                     setProgress(this,finalStatus)
