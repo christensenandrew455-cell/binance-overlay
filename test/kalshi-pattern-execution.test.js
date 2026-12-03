@@ -17,6 +17,7 @@ test("risk cap, drawdown, cash, open-position exclusion",()=>{
  a.equal(conservativeBudget({...b,equityCents:50000,cashCents:50000,exchangeCashCents:50000}).locked,true);
  a.equal(conservativeBudget({...b,openExposureCents:1}).maxCount,0);
  a.equal(conservativeBudget({...b,exchangeCashCents:400}).maxCount,3);
+ a.equal(conservativeBudget({...b,limitUnits:5000}).maxCount,500);
  a.equal(conservativeBudget({...b,equityCents:1000000,cashCents:1000000,exchangeCashCents:1000000,anchorCents:800000,wagerCents:240000}).budgetCents,60000);
 });
 test("actual fill quantity, prices, fees and partial IOC; reject inconsistent fills",()=>{
