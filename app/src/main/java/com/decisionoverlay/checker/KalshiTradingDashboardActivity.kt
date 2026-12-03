@@ -194,6 +194,53 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             }.show()
     }
 
+    /** Read-only repair of a confirmed settled buy. Never starts or unlocks the trader. */
+    private fun recoverSettledTrades(){
+        if(!unlocked||isFinishing||checkingBalance||authorizingStart||ledger.status().active)return
+        val targets=ledger.recoveryTargets()
+        if(targets.isEmpty()){
+            Toast.makeText(this,"No confirmed entry awaiting settlement recovery",Toast.LENGTH_LONG).show()
+            return
+        }
+        val field=EditText(this).apply{
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint="Trading password";isSingleLine=true
+        }
+        AlertDialog.Builder(this).setTitle("Recover settled trades")
+            .setMessage("Read actual fills and settlement from Kalshi. No orders will be placed. The safety lock stays in place.")
+            .setView(field).setNegativeButton("Cancel",null).setPositiveButton("Recover"){_,_->
+                val password=field.text.toString();field.text.clear()
+                if(password.isBlank()||ledger.status().active)return@setPositiveButton
+                authorizingStart=true;refresh()
+                Thread{
+                    val api=KalshiPhoneApi(this)
+                    val result=runCatching{
+                        api.authorizeStart(password)
+                        var n=0
+                        for(t in targets){
+                            val recovered=api.recoverSettledEntry(t.ticker,t.orderId,t.side)
+                            ledger.recordRecovered(t,recovered)
+                            n++
+                        }
+                        ledger.updateFunds(api.balance())
+                        n
+                    }
+                    api.clearSession()
+                    val detail=result.exceptionOrNull()?.message.orEmpty().takeIf{
+                        Regex("^HTTP_[0-9]{3}_[A-Z0-9_]{1,120}$").matches(it)
+                    }?:"RECOVERY_REQUIRES_REVIEW"
+                    if(result.isFailure)ledger.log("RECOVERY_PENDING",detail)
+                    runOnUiThread{
+                        authorizingStart=false
+                        if(unlocked&&!isFinishing){
+                            refresh()
+                            Toast.makeText(this,if(result.isSuccess)"Recovered ${result.getOrThrow()} trade(s); lock retained"
+                                else "Recovery pending: $detail",Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
+            }.show()
+    }
     private fun inTradingWindow():Boolean {
         return true // New pattern worker watches 24 hours; entry rules enforce their own windows.
     }
@@ -389,6 +436,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         row.addView(stopButton,LinearLayout.LayoutParams(0,dp(54),1f))
         content.addView(row)
         content.addView(button("REFRESH") { refreshKalshi() })
+        content.addView(button("RECOVER SETTLED TRADES") { recoverSettledTrades() })
         content.addView(button("BACKTEST") { showOvernightBacktest() })
         content.addView(label("TODAY · EASTERN TIME",17f))
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
