@@ -105,3 +105,17 @@ test("FOK liquidity rejection is surfaced without a second write or a claimed pa
  await assert.rejects(enter({...base,kalshi:k}),/FILL_OR_KILL_INSUFFICIENT_RESTING_VOLUME/);
  assert.equal(writes,1);
 });
+
+test("fresh actual balances authorize a funded purchase without a cached preparation proof",async()=>{
+ const f=fake();f.setNextFill("62.00");
+ const marketFunds=async()=>({equityCents:13240,cashCents:13240,exchangeCashCents:3972});
+ const p=await enter({...base,anchorCents:16484,wagerCents:4945,requireFunded:true,marketFunds,kalshi:f.kalshi});
+ assert.equal(p.budgetCents,3972);assert.equal(p.cashCents,13240);
+ assert.equal(p.receipt.requested,"62.00");assert.equal(f.writes.length,1);
+});
+test("fresh destination shortfall still prevents the order write",async()=>{
+ const f=fake();
+ const marketFunds=async()=>({equityCents:13240,cashCents:13240,exchangeCashCents:3971});
+ await assert.rejects(enter({...base,anchorCents:16484,wagerCents:4945,requireFunded:true,marketFunds,kalshi:f.kalshi}),/PATTERN_FUNDING_REQUIRED/);
+ assert.equal(f.writes.length,0);
+});
