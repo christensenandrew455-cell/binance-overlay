@@ -372,8 +372,7 @@ module.exports=async function handler(req,res){
       const timing=require("../lib/kalshi-pattern-sample-timing");
       const plan=timing.planMinuteRead(target,receivedAt);
       if(!plan.ok)return res.status(200).json({samples:[],diagnostics:{reason:plan.reason,receivedAt,target}});
-      if(plan.waitMs>0)await new Promise(resolve=>setTimeout(resolve,plan.waitMs));
-      const started=Date.now();
+      const started=await timing.waitForMinute(target);
       const startReason=timing.startReason(target,started);
       if(startReason)return res.status(200).json({samples:[],diagnostics:{reason:startReason,receivedAt,started,target}});
       if(claims.some(m=>!m||!patternSchedule.coinForTicker(m.ticker)||
