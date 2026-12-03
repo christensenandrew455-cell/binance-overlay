@@ -56,12 +56,23 @@ internal class KalshiPhoneLedger(context: Context) :
         writableDatabase.execSQL("UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND status='CLAIMED'",arrayOf(ticker))
         log("PATTERN_NO_FILL","market=$ticker reason=${reason.take(100)}")
     }
+    @Synchronized fun patternReceiptRecorded(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,exit:Boolean=false){
+        val column=if(exit)"exit_order" else "buy_order"
+        val expected=if(exit)"EXIT_PENDING" else "CLAIMED"
+        writableDatabase.execSQL("UPDATE pattern_orders SET $column=? WHERE ticker=? AND status=?",
+            arrayOf(receipt.orderId,ticker,expected))
+        if(!exit)writableDatabase.execSQL("UPDATE pattern_orders SET quantity=?,remaining=? WHERE ticker=? AND status='CLAIMED'",
+            arrayOf(receipt.filled.toPlainString(),receipt.filled.toPlainString(),ticker))
+    }
+    @Synchronized fun pendingAccounting(reason:String){
+        writableDatabase.execSQL("UPDATE state SET reason=? WHERE id=1 AND active=1 AND locked=0",arrayOf(reason.take(100)))
+    }
     @Synchronized fun patternOpen(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,fill:KalshiPhoneApi.PatternFill){
         require(fill.quantity.signum()>0)
         writableDatabase.execSQL("""UPDATE pattern_orders SET status='OPEN',buy_order=?,quantity=?,remaining=?,paid_micros=?,fees_micros=?
             WHERE ticker=? AND status='CLAIMED'""",
             arrayOf(receipt.orderId,fill.quantity.toPlainString(),fill.quantity.toPlainString(),fill.notionalMicros,fill.feeMicros,ticker))
-        log("PATTERN_OPEN","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} paidMicros=${fill.notionalMicros} feesMicros=${fill.feeMicros}")
+        log("PATTERN_OPEN","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} paidDollars=${java.math.BigDecimal(fill.notionalMicros).movePointLeft(6)} feesDollars=${java.math.BigDecimal(fill.feeMicros).movePointLeft(6)}")
     }
     @Synchronized fun patternExitPending(ticker:String,reason:String){
         writableDatabase.execSQL("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status='OPEN'",arrayOf(ticker))
@@ -124,7 +135,7 @@ internal class KalshiPhoneLedger(context: Context) :
         val safe = reason.take(100)
         if (!status().locked) {
             writableDatabase.execSQL(
-                "UPDATE state SET active=0,equity=NULL,cash=NULL,updated=NULL,reason=? WHERE id=1",
+                "UPDATE state SET active=0,reason=? WHERE id=1",
                 arrayOf(safe))
         }
         log("CONNECTION_FAILED", safe)
@@ -165,7 +176,7 @@ internal class KalshiPhoneLedger(context: Context) :
     }
 
     @Synchronized fun stop(reason: String = "USER_STOP") {
-        writableDatabase.execSQL("UPDATE state SET active=0,reason=? WHERE id=1",
+        writableDatabase.execSQL("UPDATE state SET active=0,reason=CASE WHEN locked=1 THEN reason ELSE ? END WHERE id=1",
             arrayOf(reason.take(100)))
         log("STOP",reason)
     }
