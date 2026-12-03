@@ -162,8 +162,12 @@ class KalshiPhoneTradingService : Service() {
                                 ledger.connectionFailed("TRADING_PASSWORD_REQUIRED")
                                 return@Thread
                             }
-                            if(!api.tradingEnabled()) {
-                                ledger.connectionFailed("PASSWORD_NOT_CONFIGURED")
+                            if(!api.patternLiveEnabled()) {
+                                ledger.connectionFailed("LIVE_PATTERN_EXECUTION_NOT_READY")
+                                return@Thread
+                            }
+                            if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()||ledger.hasUncertainOrders()){
+                                ledger.forceStop("UNRESOLVED_POSITION_REVIEW")
                                 return@Thread
                             }
                             if(stopped.get())return@Thread
@@ -181,8 +185,12 @@ class KalshiPhoneTradingService : Service() {
                         }
                         if(!ledger.status().active) return@Thread
                         foreground(TradingNotifications.activeNotification(this))
-                        ledger.log("WORKER","Foreground trading loop started")
-                        runLoop()
+                        ledger.log("WORKER","New live pattern order worker started")
+                        KalshiPatternLiveWorker(api,ledger,{stopped.get()}) { ticker,pnl ->
+                            val amount=BigDecimal(kotlin.math.abs(pnl)).movePointLeft(2)
+                                .setScale(2,RoundingMode.UNNECESSARY).toPlainString()
+                            TradingNotifications.showSettlement(this,(if(pnl>=0) "+" else "-")+amount,ticker.hashCode())
+                        }.run()
                     } catch(ex: Exception) {
                         val message=ex.message.orEmpty().uppercase()
                         val reason=when {

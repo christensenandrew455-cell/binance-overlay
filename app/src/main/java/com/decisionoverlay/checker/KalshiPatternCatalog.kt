@@ -34,6 +34,26 @@ internal object KalshiPatternCatalog {
         rule(9,60,70,2,11,"NO",tp=60,trail=15,hour=12,width=4,original="BTC ETH SOL XRP DOGE HYPE NEAR ZEC",mirror="DOGE"),
         rule(10,80,90,4,3,"YES",sl=20,original="BTC ETH SOL XRP DOGE BNB HYPE ZEC",mirror="SOL XRP HYPE ZEC")
     ).flatten()
+    // Versioned live schedule contract. The old BTC-only schedule is not a fallback.
+    const val SCHEDULE_VERSION = "coin-pattern-hours-v2"
+    const val SCHEDULE_LABEL = "24h monitoring · entries by strategy (Eastern Time)"
+    val monitoredCoins: Set<String> = rules.flatMap { it.coins }.toSet()
+    fun coinFor(market:String):String? {
+        val series=market.substringBefore("-")
+        if(!market.contains("-") || market.substringAfter("-").isEmpty()) return null
+        return monitoredCoins.firstOrNull { series=="KX${it}15M" }
+    }
+    fun eligibleRules(market:String, close:Instant, now:Instant):List<Rule> {
+        val coin=coinFor(market) ?: return emptyList()
+        if(now.isBefore(close.minusSeconds(900)) || !now.isBefore(close)) return emptyList()
+        return rules.filter { r ->
+            val target=close.minusSeconds(r.left*60L)
+            val hour=target.atZone(ET).hour
+            coin in r.coins && hour in r.hour until (r.hour+r.width) &&
+                !now.isBefore(target) && !now.isAfter(target.plusSeconds(2))
+        }
+    }
+
     private val HUNDRED=BigDecimal(100)
     data class Quote(val market:String,val observedAt:Instant,val yesBid:BigDecimal,val yesAsk:BigDecimal) {
         init { require(yesBid>=BigDecimal.ZERO && yesBid<=yesAsk && yesAsk<=BigDecimal(100)) }
@@ -47,20 +67,13 @@ internal object KalshiPatternCatalog {
      * Live collection latency is an approximation to the historical candle boundary.
      */
     fun matches(market:String, close:Instant, now:Instant, snapshots:Map<Int,Quote>):List<Rule> {
-        val coin=market.substringBefore("-").removePrefix("KX").removeSuffix("15M")
-        if(market.substringBefore("-")!="KX${coin}15M" || !market.contains("-")) return emptyList()
-        if(!now.isBefore(close)) return emptyList()
-        fun get(left:Int):Quote? {
+         fun get(left:Int):Quote? {
             val target=close.minusSeconds(left*60L)
             val q=snapshots[left] ?: return null
             return q.takeIf { it.market==market && !it.observedAt.isBefore(target) &&
                 !it.observedAt.isAfter(target.plusSeconds(2)) && !it.observedAt.isAfter(now) }
         }
-        return rules.filter { r ->
-            val target=close.minusSeconds(r.left*60L)
-            val hour=target.atZone(ET).hour
-            if(coin !in r.coins || hour !in r.hour until (r.hour+r.width) ||
-                now.isBefore(target) || now.isAfter(target.plusSeconds(2))) return@filter false
+        return eligibleRules(market,close,now).filter { r ->
             val previous=get(r.left+r.duration) ?: return@filter false
             val current=get(r.left) ?: return@filter false
             val ask=current.ask(r.side)

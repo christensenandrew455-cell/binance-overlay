@@ -6,6 +6,7 @@ const {validEntryWindow}=require("../lib/kalshi-range-schedule");
 const {startSession,startHistorySession,authenticate} = require("./device-auth");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
+const patternSchedule=require("../lib/kalshi-pattern-schedule");
 // Hard maximum below 70 cents, enforced at matching with an IOC limit order.
 const MAX_ENTRY_CENTS = 69;
 const FEE_RESERVE_CENTS = 10;
@@ -29,6 +30,22 @@ function readPermit(req,token,ticker,count) {
     if(p.ticker!==ticker||!Number.isSafeInteger(p.expiresAt)||p.expiresAt<=Date.now()||p.expiresAt>Date.now()+PREPARED_TTL_MS||!Number.isSafeInteger(p.maxCount)||count>p.maxCount||!Number.isSafeInteger(p.exchangeIndex)||p.exchangeIndex<0)return null;
     return p;
   }catch{return null;}
+}
+// Signed pattern observations and receipts are scoped to the authenticated session.
+function patternProof(req,kind,payload){
+  return issuePermit(req,{kind,...payload});
+}
+function readPatternProof(req,token,kind){
+  if(typeof token!=="string"||token.length>8192)return null;
+  const parts=token.split(".");
+  if(parts.length!==2||parts.some(p=>!p||!/^[A-Za-z0-9_-]+$/.test(p)))return null;
+  const mac=Buffer.from(parts[1],"base64url"),expected=permitMac(parts[0],req);
+  if(mac.length!==expected.length||!crypto.timingSafeEqual(mac,expected))return null;
+  try {const p=JSON.parse(Buffer.from(parts[0],"base64url").toString());return p.kind===kind?p:null;}catch{return null;}
+}
+function patternExecutionEnabled(){
+  // Remain disabled by default; do not set before client build and sandbox review.
+  return process.env.KALSHI_PATTERN_LIVE_ENABLED==="true";
 }
 function reject(res, status, error) {
   res.status(status).json({error});
@@ -284,7 +301,9 @@ module.exports=async function handler(req,res){
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
       scheduleVersion:"original-hours-v1",
-      tradingEnabled:typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
+      patternScheduleVersion:patternSchedule.VERSION,
+      patternLiveExecutionEnabled:patternExecutionEnabled(),
+      tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json(startSession(body));
@@ -296,6 +315,76 @@ module.exports=async function handler(req,res){
       return res.status(200).json(await kalshi("GET",path,undefined,true));
     }
     if(action==="balance") return res.status(200).json(await funds());
+    // New strategy feed, not an order permission. Existing installed clients remain compatible.
+    if(action==="pattern_current_market") {
+      authenticate(req);
+      if(!patternSchedule.COINS.includes(body.coin))return reject(res,400,"INVALID_PATTERN_COIN");
+      const series="KX"+body.coin+"15M";
+      const r=await kalshi("GET","/markets?series_ticker="+series+"&status=open&limit=100");
+      const now=Date.now();
+      const matches=(r.markets||[]).filter(m=>patternSchedule.coinForTicker(m.ticker)===body.coin &&
+        ["active","open"].includes(m.status) && Number.isFinite(Date.parse(m.close_time)) &&
+        Date.parse(m.close_time)-900000<=now && Date.parse(m.close_time)>now);
+      const m=matches.length===1?matches[0]:null;
+      if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return res.status(200).json({market:null});
+      const claim={ticker:m.ticker,closeTime:m.close_time,exchangeIndex:m.exchange_index};
+      return res.status(200).json({market:{...parseMarket(m),marketProof:patternProof(req,"market",claim)}});
+    }
+    if(action==="pattern_market_status"){
+      authenticate(req);
+      if(!patternSchedule.coinForTicker(body.ticker))return reject(res,400,"INVALID_PATTERN_MARKET");
+      const r=await kalshi("GET","/markets/"+body.ticker);
+      if(r.market?.ticker!==body.ticker)return reject(res,503,"PATTERN_MARKET_MISMATCH");
+      return res.status(200).json({market:parseMarket(r.market)});
+    }
+    if(action==="pattern_samples"){
+      authenticate(req);
+      if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>9)
+        return reject(res,400,"INVALID_PATTERN_MARKETS");
+      const claims=body.markets.map(t=>readPatternProof(req,t,"market"));
+      const started=Date.now();
+      if(claims.some(m=>!m||!patternSchedule.coinForTicker(m.ticker)||
+        !Number.isFinite(Date.parse(m.closeTime))||started<Date.parse(m.closeTime)-900000||started>=Date.parse(m.closeTime))||
+        new Set(claims.map(m=>m.ticker)).size!==claims.length)return reject(res,400,"INVALID_PATTERN_MARKETS");
+      const params=new URLSearchParams();for(const m of claims)params.append("tickers",m.ticker);
+      const result=await kalshi("GET","/markets/orderbooks?"+params.toString());
+      const observedAt=Date.now();
+      const gateway=require("../lib/kalshi-pattern-gateway");
+      if(!Array.isArray(result.orderbooks)||observedAt-started>2000)return res.status(200).json({samples:[]});
+      const samples=[];
+      for(const m of claims){
+        const matches=result.orderbooks.filter(b=>b.ticker===m.ticker);
+        if(matches.length!==1||observedAt>=Date.parse(m.closeTime))continue;
+        const q=gateway.bookSample(matches[0].orderbook_fp);
+        if(!q)continue;
+        const sample={ticker:m.ticker,closeTime:m.closeTime,exchangeIndex:m.exchangeIndex,observedAt,...q};
+        samples.push({...sample,proof:patternProof(req,"quote",sample)});
+      }
+      return res.status(200).json({samples});
+    }
+    if(action==="pattern_buy"||action==="pattern_sell"||action==="pattern_fills"){
+      authenticate(req);
+      if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
+      const gateway=require("../lib/kalshi-pattern-gateway");
+      if(action==="pattern_buy"){
+        const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
+        const record=await gateway.enter({kalshi,marketFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
+          anchorCents:body.anchorCents,wagerCents:body.wagerCents});
+        return res.status(200).json({receipt:record.receipt,rule:record.rule,token:patternProof(req,"receipt",record)});
+      }
+      const position=readPatternProof(req,body.position,"receipt");
+      if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");
+      if(action==="pattern_fills")return res.status(200).json(await gateway.fills(kalshi,position));
+      const q=readPatternProof(req,body.quote,"quote");
+      const record=await gateway.exit({kalshi,position,quote:q,attempt:body.attempt});
+      return res.status(200).json({receipt:record.receipt,token:patternProof(req,"receipt",record)});
+    }
+    if(action==="pattern_stream") {
+      authenticate(req);
+      if(!patternSchedule.coinForTicker(body.ticker))return reject(res,400,"INVALID_PATTERN_MARKET");
+      const {streamQuotes}=require("../lib/kalshi-quote-stream");
+      return await streamQuotes(req,res,body.ticker,wsAuthHeaders(),()=>authenticate(req));
+    }
     if(action==="current_market") {
       const r=await kalshi("GET","/markets?series_ticker=KXBTC15M&status=open&limit=100");
       const now=Date.now();
@@ -343,6 +432,7 @@ module.exports=async function handler(req,res){
       return res.status(200).json({ask:quote(r,body.outcome)});
     }
     if(action==="prepare_order"){
+      if(patternExecutionEnabled())return reject(res,409,"LEGACY_TRADING_DISABLED");
       authenticate(req);
       const current=await kalshi("GET","/markets/"+body.ticker);
       const market=current.market;
@@ -356,6 +446,7 @@ module.exports=async function handler(req,res){
       return res.status(200).json({...f,expiresAt,permit:issuePermit(req,{ticker:body.ticker,closeTime:market.close_time,maxCount:f.maxCount,exchangeIndex:f.exchangeIndex,expiresAt})});
     }
     if(action==="order"){
+      if(patternExecutionEnabled())return reject(res,409,"LEGACY_TRADING_DISABLED");
       const receivedAt=Date.now();
       authenticate(req);
       if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||

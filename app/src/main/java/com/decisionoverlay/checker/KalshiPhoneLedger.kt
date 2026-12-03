@@ -10,7 +10,7 @@ import java.util.UUID
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 1) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 2) {
     private val zone = ZoneId.of("America/New_York")
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
@@ -24,8 +24,75 @@ internal class KalshiPhoneLedger(context: Context) :
             settled INTEGER, paid_cents INTEGER, fees_cents INTEGER, pnl_cents INTEGER, returned_cents INTEGER)""")
         db.execSQL("""CREATE TABLE audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, name TEXT NOT NULL, message TEXT NOT NULL)""")
+        createPatternJournal(db)
     }
-    override fun onUpgrade(db: SQLiteDatabase, old: Int, next: Int) = Unit
+    private fun createPatternJournal(db:SQLiteDatabase){
+        db.execSQL("""CREATE TABLE IF NOT EXISTS pattern_orders(
+            ticker TEXT PRIMARY KEY, outcome TEXT NOT NULL, rule_id INTEGER NOT NULL, mirrored INTEGER NOT NULL,
+            status TEXT NOT NULL, created INTEGER NOT NULL, buy_order TEXT, exit_order TEXT,
+            quantity TEXT, remaining TEXT, paid_micros INTEGER NOT NULL DEFAULT 0,
+            fees_micros INTEGER NOT NULL DEFAULT 0, returned_micros INTEGER NOT NULL DEFAULT 0,
+            settled INTEGER, pnl_cents INTEGER)""")
+    }
+    override fun onUpgrade(db: SQLiteDatabase, old: Int, next: Int) {
+        if(old<2)createPatternJournal(db)
+    }
+    @Synchronized fun hasPatternMarket(ticker:String):Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM pattern_orders WHERE ticker=?",arrayOf(ticker))
+            .use {return it.moveToFirst()}
+    }
+    @Synchronized fun hasUnresolvedPattern():Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM pattern_orders WHERE status IN ('CLAIMED','OPEN','EXIT_PENDING') LIMIT 1",null)
+            .use{return it.moveToFirst()}
+    }
+    @Synchronized fun claimPattern(ticker:String,rule:KalshiPatternCatalog.Rule):Boolean {
+        if(!status().active||status().locked||hasMarket(ticker)||hasPatternMarket(ticker)||hasUnresolvedPattern()||pending().isNotEmpty())return false
+        writableDatabase.execSQL("INSERT INTO pattern_orders(ticker,outcome,rule_id,mirrored,status,created) VALUES(?,?,?,?,'CLAIMED',?)",
+            arrayOf(ticker,rule.side,rule.id,if(rule.mirrored)1 else 0,System.currentTimeMillis()))
+        log("PATTERN_CLAIM","market=$ticker rule=${rule.id} mirrored=${rule.mirrored} side=${rule.side}")
+        return true
+    }
+    @Synchronized fun patternNoFill(ticker:String,reason:String){
+        writableDatabase.execSQL("UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND status='CLAIMED'",arrayOf(ticker))
+        log("PATTERN_NO_FILL","market=$ticker reason=${reason.take(100)}")
+    }
+    @Synchronized fun patternOpen(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,fill:KalshiPhoneApi.PatternFill){
+        require(fill.quantity.signum()>0)
+        writableDatabase.execSQL("""UPDATE pattern_orders SET status='OPEN',buy_order=?,quantity=?,remaining=?,paid_micros=?,fees_micros=?
+            WHERE ticker=? AND status='CLAIMED'""",
+            arrayOf(receipt.orderId,fill.quantity.toPlainString(),fill.quantity.toPlainString(),fill.notionalMicros,fill.feeMicros,ticker))
+        log("PATTERN_OPEN","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} paidMicros=${fill.notionalMicros} feesMicros=${fill.feeMicros}")
+    }
+    @Synchronized fun patternExitPending(ticker:String,reason:String){
+        writableDatabase.execSQL("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status='OPEN'",arrayOf(ticker))
+        log("PATTERN_EXIT_SENT","market=$ticker reason=$reason")
+    }
+    @Synchronized fun patternExitApplied(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,fill:KalshiPhoneApi.PatternFill,remaining:java.math.BigDecimal){
+        require(remaining.signum()>=0)
+        writableDatabase.execSQL("""UPDATE pattern_orders SET status='OPEN',exit_order=?,remaining=?,
+            returned_micros=returned_micros+?,fees_micros=fees_micros+?
+            WHERE ticker=? AND status='EXIT_PENDING'""",arrayOf(receipt.orderId,remaining.toPlainString(),fill.notionalMicros,fill.feeMicros,ticker))
+        log("PATTERN_EXIT_FILL","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} remaining=$remaining proceedsMicros=${fill.notionalMicros} feesMicros=${fill.feeMicros}")
+    }
+    @Synchronized fun patternFinish(ticker:String,settlementMicros:Long):Long {
+        require(settlementMicros>=0)
+        val db=writableDatabase
+        db.beginTransaction()
+        var pnl=0L
+        try {
+            db.rawQuery("SELECT paid_micros,fees_micros,returned_micros FROM pattern_orders WHERE ticker=? AND status='OPEN'",arrayOf(ticker)).use{
+                check(it.moveToFirst())
+                val net=it.getLong(2)+settlementMicros-it.getLong(0)-it.getLong(1)
+                pnl=java.math.BigDecimal(net).movePointLeft(4).setScale(0,java.math.RoundingMode.HALF_UP).longValueExact()
+            }
+            db.execSQL("""UPDATE pattern_orders SET status='SETTLED',remaining='0',returned_micros=returned_micros+?,settled=?,pnl_cents=?
+                WHERE ticker=? AND status='OPEN'""",arrayOf(settlementMicros,System.currentTimeMillis(),pnl,ticker))
+            db.setTransactionSuccessful()
+        } finally {db.endTransaction()}
+        log("PATTERN_SETTLED","market=$ticker pnlCents=$pnl settlementMicros=$settlementMicros")
+        return pnl
+    }
+
 
     data class Status(val active: Boolean, val locked: Boolean, val anchor: Long,
         val wager: Long, val equity: Long?, val cash: Long?, val updated: Long, val reason: String)
@@ -73,6 +140,7 @@ internal class KalshiPhoneLedger(context: Context) :
     }
 
     @Synchronized fun hasUncertainOrders(): Boolean {
+        if(hasUnresolvedPattern())return true
         readableDatabase.rawQuery(
             "SELECT 1 FROM orders WHERE status='UNCERTAIN' LIMIT 1",null
         ).use { return it.moveToFirst() }
@@ -112,6 +180,7 @@ internal class KalshiPhoneLedger(context: Context) :
         if(status().active) error("Stop trading before resetting")
         writableDatabase.execSQL("""UPDATE orders SET status='REVIEWED_UNCERTAIN'
             WHERE status='UNCERTAIN'""")
+        writableDatabase.execSQL("UPDATE pattern_orders SET status='REVIEWED_UNCERTAIN' WHERE status IN ('CLAIMED','OPEN','EXIT_PENDING')")
         writableDatabase.execSQL("""UPDATE state SET anchor=0,wager=0,locked=0,
             active=0,reason='REVIEWED_RESET' WHERE id=1""")
         log("MANUAL_RESET","Reviewed lockout; old trade logs retained")
@@ -203,7 +272,7 @@ internal class KalshiPhoneLedger(context: Context) :
         val date=Instant.now().atZone(zone).toLocalDate()
         var w=0;var l=0;var pos=0L;var neg=0L
         readableDatabase.rawQuery(
-            "SELECT settled,pnl_cents FROM orders WHERE status='SETTLED'",null
+            "SELECT settled,pnl_cents FROM orders WHERE status='SETTLED' UNION ALL SELECT settled,pnl_cents FROM pattern_orders WHERE status='SETTLED'",null
         ).use {
             while(it.moveToNext()) {
                 if(Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalDate()!=date) continue
