@@ -198,12 +198,14 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(proof.length in 40..8192)
         return PatternMarket(ticker,close,proof)
     }
-    fun patternSamples(markets:List<PatternMarket>):List<PatternSample> {
-        if(markets.isEmpty())return emptyList()
-        require(markets.size<=9)
-        val array=call(JSONObject().put("action","pattern_samples")
-            .put("markets",JSONArray(markets.map{it.proof}))).getJSONArray("samples")
-        return (0 until array.length()).map { i ->
+    data class PatternBatch(val samples:List<PatternSample>,val diagnostics:JSONObject?)
+    fun patternSamples(markets:List<PatternMarket>,targetMs:Long):PatternBatch {
+        if(markets.isEmpty())return PatternBatch(emptyList(),null)
+        require(markets.size<=9 && targetMs%60_000L==0L)
+        val response=call(JSONObject().put("action","pattern_samples")
+            .put("targetMs",targetMs).put("markets",JSONArray(markets.map{it.proof})))
+        val array=response.getJSONArray("samples")
+        val samples=(0 until array.length()).map { i ->
             val j=array.getJSONObject(i)
             val ticker=j.getString("ticker")
             val close=Instant.parse(j.getString("closeTime"))
@@ -214,6 +216,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             require(proof.length in 40..8192 && bid>BigDecimal.ZERO && ask<BigDecimal(100) && bid<ask)
             PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(j.getLong("observedAt")),bid,ask),proof,close)
         }.also { require(it.map{q->q.quote.market}.distinct().size==it.size) }
+        return PatternBatch(samples,response.optJSONObject("diagnostics"))
     }
     private fun patternReceipt(j:JSONObject):PatternReceipt {
         val r=j.getJSONObject("receipt")
