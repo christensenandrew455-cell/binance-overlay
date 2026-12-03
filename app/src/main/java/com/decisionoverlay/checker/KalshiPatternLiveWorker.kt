@@ -295,7 +295,7 @@ internal class KalshiPatternLiveWorker(
             val receipt=api.patternBuy(rule,prior,entry,state.anchor,state.wager)
             ledger.log("PATTERN_ENTRY_RECEIPT","market=${m.ticker} order=${receipt.orderId} requested=${receipt.requested} filled=${receipt.filled}")
             ledger.log("PATTERN_ORDER_BUDGET","budgetCents=${receipt.budgetCents} equityCents=${receipt.equityCents} cashCents=${receipt.cashCents} shardCashCents=${receipt.exchangeCashCents} limitUnits=${receipt.limitUnits}")
-            if(receipt.filled.signum()==0){ledger.patternNoFill(m.ticker,"FOK_NO_FILL");return}
+            if(receipt.filled.signum()==0){ledger.patternNoFill(m.ticker,"IOC_NO_FILL");return}
             ledger.patternReceiptRecorded(m.ticker,receipt)
             fundedShards.clear();fundingPlan=null
             pendingEntry=PendingEntry(m,rule,receipt)

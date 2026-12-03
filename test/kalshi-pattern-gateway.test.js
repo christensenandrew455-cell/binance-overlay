@@ -38,7 +38,7 @@ test("live gateway mock: buy NO, actual fills, reduce-only sell NO, net fees",as
  assert.equal(p.limitUnits,5400);
  assert.equal(f.writes[0].count,"2.00");
  assert.equal(p.receipt.filled,"2.00");
- assert.equal(f.writes[0].time_in_force,"fill_or_kill");
+ assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
  f.setFills([{fill_id:"buy1",ticker,order_id:"order1",book_side:"ask",count_fp:"2.00",yes_price_dollars:"0.4900",fee_cost:"0.0400"}]);
  assert.deepEqual(await fills(f.kalshi,p),{quantity:"2.00",notionalMicros:1020000,feeMicros:40000});
  f.setPositions([{ticker,exchange_index:2,position_fp:"-2.00"}]);
@@ -96,14 +96,31 @@ test("partial IOC exit retries only the actual remaining held quantity with a fr
  assert.equal(f.writes.length,3);
 });
 
-test("FOK liquidity rejection is surfaced without a second write or a claimed partial execution",async()=>{
- const f=fake();let writes=0;
- const k=async(method,path,body)=>{
-  if(method==="POST"){writes++;assert.equal(body.time_in_force,"fill_or_kill");throw Object.assign(Error("KALSHI_ORDER_REJECTED_409_FILL_OR_KILL_INSUFFICIENT_RESTING_VOLUME"),{status:409});}
-  return f.kalshi(method,path,body);
- };
- await assert.rejects(enter({...base,kalshi:k}),/FILL_OR_KILL_INSUFFICIENT_RESTING_VOLUME/);
- assert.equal(writes,1);
+test("IOC requests full budget and accepts 40 of 60 contracts, then exits actual held quantity",async()=>{
+ const f=fake();f.setNextFill("40.00");
+ const p=await enter({...base,wagerCents:3840,kalshi:f.kalshi});
+ assert.equal(p.receipt.requested,"60.00");assert.equal(p.receipt.filled,"40.00");
+ assert.equal(f.writes.length,1);assert.equal(f.writes[0].count,"60.00");
+ assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
+ assert.equal(f.writes[0].price,"0.4600");
+ f.setFills([{fill_id:"entry40",ticker,order_id:"order1",book_side:"ask",count_fp:"40.00",yes_price_dollars:"0.4900",fee_cost:"0.70"}]);
+ assert.deepEqual(await fills(f.kalshi,p),{quantity:"40.00",notionalMicros:20400000,feeMicros:700000});
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-40.00"}]);f.setNextFill("10.00");
+ const q={...entry,observedAt:entryAt+60000,yesBid:900,yesAsk:1000};
+ const first=await exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>q.observedAt+100});
+ assert.equal(f.writes[1].count,"40.00");assert.equal(first.receipt.filled,"10.00");
+ assert.equal(f.writes[1].reduce_only,true);
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-30.00"}]);f.setNextFill("30.00");
+ const fresh={...q,observedAt:q.observedAt+3000};
+ const second=await exit({kalshi:f.kalshi,position:p,quote:fresh,attempt:2,now:()=>fresh.observedAt+100});
+ assert.equal(f.writes[2].count,"30.00");assert.equal(second.receipt.filled,"30.00");
+ assert.equal(f.writes[2].reduce_only,true);
+});
+test("IOC with no executable liquidity returns a confirmed zero fill",async()=>{
+ const f=fake();f.setNextFill("0.00");
+ const p=await enter({...base,wagerCents:3840,kalshi:f.kalshi});
+ assert.equal(p.receipt.requested,"60.00");assert.equal(p.receipt.filled,"0.00");
+ assert.equal(f.writes.length,1);
 });
 
 test("fresh actual balances authorize a funded purchase without a cached preparation proof",async()=>{
