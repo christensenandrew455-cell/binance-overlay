@@ -30,3 +30,16 @@ test("actual fill quantity, prices, fees and partial IOC; reject inconsistent fi
  a.throws(()=>reconcileFills([{...f,book_side:"ask"}],p,rc,"NO"));
  a.throws(()=>confirmedIOC({order_id:"order1",client_order_id:p.client_order_id,fill_count:"1.25",remaining_count:"1.75"},p));
 });
+
+test("delayed fill history and precise fees are not treated as an ambiguous purchase",()=>{
+ const p=orderPayload({...base,side:"NO",action:"BUY",limit:"0.5100",count:"10.00"});
+ const rc=confirmedIOC({order_id:"order-bnb",client_order_id:p.client_order_id,fill_count:"10.00",remaining_count:"0.00"},p);
+ a.equal(rc.requested,"10.00");
+ a.throws(()=>reconcileFills([],p,rc,"NO"),/FILL_HISTORY_PENDING/);
+ const row={fill_id:"f1",order_id:rc.orderId,ticker:p.ticker,exchange_index:2,outcome_side:"no",action:"buy",count_fp:"10.00",no_price_dollars:"0.5000",fee_cost:"0.175001"};
+ a.deepEqual(reconcileFills([row],p,rc,"NO"),{quantity:"10.00",notionalMicros:5000000,feeMicros:175001});
+ a.throws(()=>reconcileFills([{...row,exchange_index:1}],p,rc,"NO"),/FILL_IDENTITY_MISMATCH/);
+ a.throws(()=>reconcileFills([{...row,no_price_dollars:"0.5200"}],p,rc,"NO"),/FILL_LIMIT_MISMATCH/);
+ a.throws(()=>reconcileFills([{...row,action:"sell"}],p,rc,"NO"),/FILL_SIDE_MISMATCH/);
+ a.throws(()=>reconcileFills([{...row,count_fp:"11.00"}],p,rc,"NO"),/FILL_COUNT_MISMATCH/);
+});
