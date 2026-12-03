@@ -1,0 +1,27 @@
+package com.decisionoverlay.checker
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class KalshiPositionSafetyTest {
+    @Test fun entryLockDoesNotAbandonKnownPosition(){
+        assertTrue(KalshiPositionSafety.keepMonitoring(false,false,true))
+        assertTrue(KalshiPositionSafety.keepMonitoring(false,true,false))
+        assertFalse(KalshiPositionSafety.keepMonitoring(false,false,false))
+        assertFalse(KalshiPositionSafety.keepMonitoring(true,true,true))
+    }
+    @Test fun onlyDefinitePreSubmitRejectionsPermitRetry(){
+        assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_409_PATTERN_QUOTE_STALE"))
+        assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_503_POSITIONS_INCOMPLETE"))
+        for(code in listOf("HTTP_502_PATTERN_ORDER_UNCERTAIN","HTTP_504_TIMEOUT","HTTP_409_PATTERN_POSITION_NOT_FOUND","HTTP_409_PATTERN_POSITION_MISMATCH","HTTP_429_KALSHI_RATE_LIMITED"))
+            assertFalse(KalshiPositionSafety.exitDefinitelyNotSubmitted(code))
+    }
+    @Test fun temporaryReadErrorsAreNotPermanentShutdowns(){
+        assertTrue(KalshiPositionSafety.mayRetryRead("HTTP_429_KALSHI_RATE_LIMITED",false))
+        assertTrue(KalshiPositionSafety.mayRetryRead("HTTP_503_UPSTREAM",false))
+        assertTrue(KalshiPositionSafety.mayRetryRead("HTTP_409_PATTERN_FILL_HISTORY_PENDING",false))
+        assertTrue(KalshiPositionSafety.mayRetryRead("",true))
+        assertFalse(KalshiPositionSafety.mayRetryRead("HTTP_403_TRADING_SESSION_EXPIRED",false))
+        assertFalse(KalshiPositionSafety.mayRetryRead("HTTP_409_PATTERN_FILL_SIDE_MISMATCH",false))
+    }
+}
