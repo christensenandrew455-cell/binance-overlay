@@ -29,6 +29,18 @@ class KalshiPhoneTradingService : Service() {
         private const val FGS_ID = 4182
         private val workerAlive = AtomicBoolean(false)
         fun isWorkerRunning():Boolean=workerAlive.get()
+        private var runtimeStart:Long?=null
+        private var lastRuntime:Long?=null
+        @Synchronized private fun beginRuntime(){
+            runtimeStart=SystemClock.elapsedRealtime()
+            lastRuntime=null
+        }
+        @Synchronized private fun endRuntime(){
+            runtimeStart?.let { lastRuntime=(SystemClock.elapsedRealtime()-it).coerceAtLeast(0L) }
+            runtimeStart=null
+        }
+        @Synchronized fun runtimeMillis():Long? =
+            runtimeStart?.let { (SystemClock.elapsedRealtime()-it).coerceAtLeast(0L) } ?: lastRuntime
         private val ET = ZoneId.of("America/New_York")
         private val ZERO = BigDecimal.ZERO
         private val FIFTY = BigDecimal("0.50")
@@ -189,6 +201,7 @@ class KalshiPhoneTradingService : Service() {
                         if(!ledger.status().active) return@Thread
                         foreground(TradingNotifications.activeNotification(this))
                         ledger.log("WORKER","New live pattern order worker started")
+                        beginRuntime()
                         KalshiPatternLiveWorker(api,ledger,{stopped.get()},
                             {reason->TradingNotifications.showPositionWarning(this,reason)}) { ticker,pnl ->
                             val amount=BigDecimal(kotlin.math.abs(pnl)).movePointLeft(2)
@@ -229,6 +242,7 @@ class KalshiPhoneTradingService : Service() {
                         }
                         ledger.connectionFailed(reason)
                     } finally {
+                        endRuntime()
                         closeStream()
                         if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
                             "Worker ended with unresolved exposure. Check and manage it directly in Kalshi.")
