@@ -178,7 +178,7 @@ internal class KalshiPatternLiveWorker(
         nextExitPoll=now+2000L
         val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
         if(q==null){
-            if(p.exitReason!=null)alert("Exit still pending: no executable bid for ${p.market.ticker}.")
+            alert("No fresh executable bid for ${p.market.ticker}; position remains open.")
             return
         }
         if(System.currentTimeMillis()-q.quote.observedAt.toEpochMilli() !in 0L..6000L)return
@@ -291,7 +291,7 @@ internal class KalshiPatternLiveWorker(
             val receipt=api.patternBuy(rule,prior,entry,state.anchor,state.wager)
             ledger.log("PATTERN_ENTRY_RECEIPT","market=${m.ticker} order=${receipt.orderId} requested=${receipt.requested} filled=${receipt.filled}")
             ledger.log("PATTERN_ORDER_BUDGET","budgetCents=${receipt.budgetCents} equityCents=${receipt.equityCents} cashCents=${receipt.cashCents} shardCashCents=${receipt.exchangeCashCents} limitUnits=${receipt.limitUnits}")
-            if(receipt.filled.signum()==0){ledger.patternNoFill(m.ticker,"IOC_NO_FILL");return}
+            if(receipt.filled.signum()==0){ledger.patternNoFill(m.ticker,"FOK_NO_FILL");return}
             ledger.patternReceiptRecorded(m.ticker,receipt)
             fundedShards.clear();fundingPlan=null
             pendingEntry=PendingEntry(m,rule,receipt)
@@ -300,7 +300,8 @@ internal class KalshiPatternLiveWorker(
             recoverAccounting(System.currentTimeMillis())
         } catch(ex:Exception){
             val code=errorCode(ex)
-            val definite=code in setOf("HTTP_409_PATTERN_QUOTE_STALE","HTTP_409_PATTERN_NOT_MATCHED",
+            val definite=code in setOf("HTTP_409_KALSHI_ORDER_REJECTED_409_FILL_OR_KILL_INSUFFICIENT_RESTING_VOLUME",
+                "HTTP_409_PATTERN_QUOTE_STALE","HTTP_409_PATTERN_NOT_MATCHED",
                 "HTTP_409_PATTERN_BUDGET_UNAVAILABLE","HTTP_409_PATTERN_FUNDING_REQUIRED","HTTP_409_PATTERN_EXECUTION_DISABLED",
                 "HTTP_409_OPEN_POSITION_EXISTS","HTTP_409_PATTERN_DRAWDOWN_LOCK")
             if(definite){
