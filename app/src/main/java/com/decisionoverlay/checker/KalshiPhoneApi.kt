@@ -178,7 +178,8 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternLiveEnabled():Boolean {
         val j=call(JSONObject().put("action","capabilities"))
-        if(j.optString("patternScheduleVersion")!=KalshiPatternCatalog.SCHEDULE_VERSION)
+        if(j.optString("patternScheduleVersion")!=KalshiPatternCatalog.SCHEDULE_VERSION ||
+            j.optString("patternExitVersion")!="off-minute-fok-entry-v1")
             error("VERCEL_SERVER_UPDATE_PENDING")
         return j.optBoolean("patternLiveExecutionEnabled",false)
     }
