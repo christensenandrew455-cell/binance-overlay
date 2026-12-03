@@ -20,7 +20,7 @@ function fake(){
    throw Error("unexpected path");
   }};
 }
-const base={marketFunds:funds,prior,entry,id:1,mirrored:false,anchorCents:100000,wagerCents:122,now:()=>entryAt+1000};
+const base={marketFunds:funds,prior,entry,id:1,mirrored:false,anchorCents:100000,wagerCents:128,now:()=>entryAt+1000};
 test("signed evidence: exact time, direction, same coin, no mirrored assumption",()=>{
  assert.equal(matchesEvidence(prior,entry,1,false).side,"NO");
  assert.equal(matchesEvidence(prior,entry,1,true),null);
@@ -34,7 +34,9 @@ test("live gateway mock: buy NO, actual fills, reduce-only sell NO, net fees",as
  const f=fake();
  const p=await enter({...base,kalshi:f.kalshi});
  assert.equal(f.writes.length,1);
- assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.4900");
+ assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.4600");
+ assert.equal(p.limitUnits,5400);
+ assert.equal(f.writes[0].count,"2.00");
  assert.equal(p.receipt.filled,"2.00");
  assert.equal(f.writes[0].time_in_force,"fill_or_kill");
  f.setFills([{fill_id:"buy1",ticker,order_id:"order1",book_side:"ask",count_fp:"2.00",yes_price_dollars:"0.4900",fee_cost:"0.0400"}]);
@@ -42,7 +44,7 @@ test("live gateway mock: buy NO, actual fills, reduce-only sell NO, net fees",as
  f.setPositions([{ticker,exchange_index:2,position_fp:"-2.00"}]);
  const q={...entry,observedAt:entryAt+60000,yesBid:900,yesAsk:1000};
  const sale=await exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>q.observedAt+100});
- assert.equal(f.writes[1].side,"bid");assert.equal(f.writes[1].price,"0.1000");
+ assert.equal(f.writes[1].side,"bid");assert.equal(f.writes[1].price,"0.1300");
  assert.equal(f.writes[1].reduce_only,true);
  f.setFills([{fill_id:"sell1",ticker,order_id:"order2",book_side:"bid",count_fp:"2.00",yes_price_dollars:"0.1000",fee_cost:"0.0200"}]);
  assert.deepEqual(await fills(f.kalshi,sale),{quantity:"2.00",notionalMicros:1800000,feeMicros:20000});
@@ -73,7 +75,7 @@ test("exit-only bid does not require an opposite book",()=>{
 });
 test("partial IOC exit retries only the actual remaining held quantity with a fresh bid",async()=>{
  const f=fake();f.setNextFill("109.00");
- const p=await enter({...base,wagerCents:6649,kalshi:f.kalshi});
+ const p=await enter({...base,wagerCents:6976,kalshi:f.kalshi});
  f.setPositions([{ticker,exchange_index:2,position_fp:"-109.00"}]);
  f.setNextFill("19.89");
  const q={...entry,...exitBookSample({no_dollars:[["0.52","19.89"]]},"NO"),observedAt:entryAt+60000};
@@ -86,7 +88,8 @@ test("partial IOC exit retries only the actual remaining held quantity with a fr
  const second=await exit({kalshi:f.kalshi,position:p,quote:fresh,attempt:2,now:()=>fresh.observedAt+100});
  assert.equal(second.receipt.filled,"89.11");
  assert.equal(f.writes[2].count,"89.11");
- assert.equal(f.writes[2].price,"0.4900");
+ assert.equal(f.writes[1].price,"0.5100");
+ assert.equal(f.writes[2].price,"0.5200");
  assert.equal(f.writes[2].reduce_only,true);
  assert.notEqual(f.writes[1].client_order_id,f.writes[2].client_order_id);
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:{...fresh,yesAsk:10000},attempt:3,now:()=>fresh.observedAt+100}),/PATTERN_EXIT_NO_BID/);
