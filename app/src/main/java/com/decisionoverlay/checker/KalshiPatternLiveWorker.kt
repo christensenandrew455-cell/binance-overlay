@@ -216,6 +216,9 @@ internal class KalshiPatternLiveWorker(
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
+                if((pendingEntry!=null||pendingExit!=null)&&temporaryRead(ex)){
+                    ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");sleep(1000);continue
+                }
                 if(ledger.hasUnresolvedPattern()||errorCode(ex).contains("TRADING_SESSION_")||
                     errorCode(ex).contains("TRADING_PASSWORD_REQUIRED")){force("PATTERN_WORKER_REVIEW");break}
                 sleep(1000)
