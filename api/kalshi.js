@@ -31,6 +31,22 @@ function readPermit(req,token,ticker,count) {
     return p;
   }catch{return null;}
 }
+// Signed pattern observations and receipts are scoped to the authenticated session.
+function patternProof(req,kind,payload){
+  return issuePermit(req,{kind,...payload});
+}
+function readPatternProof(req,token,kind){
+  if(typeof token!=="string"||token.length>8192)return null;
+  const parts=token.split(".");
+  if(parts.length!==2||parts.some(p=>!p||!/^[A-Za-z0-9_-]+$/.test(p)))return null;
+  const mac=Buffer.from(parts[1],"base64url"),expected=permitMac(parts[0],req);
+  if(mac.length!==expected.length||!crypto.timingSafeEqual(mac,expected))return null;
+  try {const p=JSON.parse(Buffer.from(parts[0],"base64url").toString());return p.kind===kind?p:null;}catch{return null;}
+}
+function patternExecutionEnabled(){
+  // Remain disabled by default; do not set before client build and sandbox review.
+  return process.env.KALSHI_PATTERN_LIVE_ENABLED==="true";
+}
 function reject(res, status, error) {
   res.status(status).json({error});
 }
@@ -286,7 +302,7 @@ module.exports=async function handler(req,res){
       kalshiReadEnabled:true,
       scheduleVersion:"original-hours-v1",
       patternScheduleVersion:patternSchedule.VERSION,
-      patternLiveExecutionEnabled:false,
+      patternLiveExecutionEnabled:patternExecutionEnabled(),
       tradingEnabled:typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
@@ -309,7 +325,52 @@ module.exports=async function handler(req,res){
       const matches=(r.markets||[]).filter(m=>patternSchedule.coinForTicker(m.ticker)===body.coin &&
         ["active","open"].includes(m.status) && Number.isFinite(Date.parse(m.close_time)) &&
         Date.parse(m.close_time)-900000<=now && Date.parse(m.close_time)>now);
-      return res.status(200).json({market:matches.length===1?parseMarket(matches[0]):null});
+      const m=matches.length===1?matches[0]:null;
+      if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return res.status(200).json({market:null});
+      const claim={ticker:m.ticker,closeTime:m.close_time,exchangeIndex:m.exchange_index};
+      return res.status(200).json({market:{...parseMarket(m),marketProof:patternProof(req,"market",claim)}});
+    }
+    if(action==="pattern_samples"){
+      authenticate(req);
+      if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>9)
+        return reject(res,400,"INVALID_PATTERN_MARKETS");
+      const claims=body.markets.map(t=>readPatternProof(req,t,"market"));
+      const started=Date.now();
+      if(claims.some(m=>!m||!patternSchedule.coinForTicker(m.ticker)||
+        !Number.isFinite(Date.parse(m.closeTime))||started<Date.parse(m.closeTime)-900000||started>=Date.parse(m.closeTime))||
+        new Set(claims.map(m=>m.ticker)).size!==claims.length)return reject(res,400,"INVALID_PATTERN_MARKETS");
+      const params=new URLSearchParams();for(const m of claims)params.append("tickers",m.ticker);
+      const result=await kalshi("GET","/markets/orderbooks?"+params.toString());
+      const observedAt=Date.now();
+      const gateway=require("../lib/kalshi-pattern-gateway");
+      if(!Array.isArray(result.orderbooks)||observedAt-started>2000)return res.status(200).json({samples:[]});
+      const samples=[];
+      for(const m of claims){
+        const matches=result.orderbooks.filter(b=>b.ticker===m.ticker);
+        if(matches.length!==1||observedAt>=Date.parse(m.closeTime))continue;
+        const q=gateway.bookSample(matches[0].orderbook_fp);
+        if(!q)continue;
+        const sample={ticker:m.ticker,closeTime:m.closeTime,exchangeIndex:m.exchangeIndex,observedAt,...q};
+        samples.push({...sample,proof:patternProof(req,"quote",sample)});
+      }
+      return res.status(200).json({samples});
+    }
+    if(action==="pattern_buy"||action==="pattern_sell"||action==="pattern_fills"){
+      authenticate(req);
+      if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
+      const gateway=require("../lib/kalshi-pattern-gateway");
+      if(action==="pattern_buy"){
+        const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
+        const record=await gateway.enter({kalshi,marketFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
+          anchorCents:body.anchorCents,wagerCents:body.wagerCents});
+        return res.status(200).json({receipt:record.receipt,rule:record.rule,token:patternProof(req,"receipt",record)});
+      }
+      const position=readPatternProof(req,body.position,"receipt");
+      if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");
+      if(action==="pattern_fills")return res.status(200).json(await gateway.fills(kalshi,position));
+      const q=readPatternProof(req,body.quote,"quote");
+      const record=await gateway.exit({kalshi,position,quote:q,attempt:body.attempt});
+      return res.status(200).json({receipt:record.receipt,token:patternProof(req,"receipt",record)});
     }
     if(action==="pattern_stream") {
       authenticate(req);
