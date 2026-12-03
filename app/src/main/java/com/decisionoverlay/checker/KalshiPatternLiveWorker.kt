@@ -28,6 +28,7 @@ internal class KalshiPatternLiveWorker(
     private var lastRisk=0L
     private var wager:Long?=null
     private var lastSettlement=0L
+    private var nextExitPoll=0L
     private data class Position(
         val market:KalshiPhoneApi.PatternMarket,val rule:KalshiPatternCatalog.Rule,
         val receipt:KalshiPhoneApi.PatternReceipt,val exit:KalshiPatternCatalog.PaperPosition,
@@ -92,6 +93,7 @@ internal class KalshiPatternLiveWorker(
                 ledger.patternOpen(e.market.ticker,e.receipt,f)
                 position=Position(e.market,e.rule,e.receipt,catalogPosition(e.rule,e.market.ticker,cents),f.quantity)
                 pendingEntry=null
+                nextExitPoll=0L
                 wager=null;lastRisk=0L
             }else if(x!=null){
                 val p=checkNotNull(position)
@@ -102,6 +104,10 @@ internal class KalshiPatternLiveWorker(
                 p.remaining=remaining
                 pendingExit=null
                 if(remaining.signum()==0)finish(p,0)
+                else {
+                    ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
+                    nextExitPoll=0L
+                }
             }
             ledger.pendingAccounting("TRADING_ACTIVE")
         }catch(ex:Exception){
@@ -150,6 +156,7 @@ internal class KalshiPatternLiveWorker(
             ledger.patternReceiptRecorded(p.market.ticker,receipt,exit=true)
             pendingExit=receipt
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
+            lastFillRead=0L
             recoverAccounting(System.currentTimeMillis())
         } catch(ex:Exception){
             val code=errorCode(ex)
@@ -163,6 +170,21 @@ internal class KalshiPatternLiveWorker(
                 force("PATTERN_EXIT_REVIEW: "+code)
             }
         }
+    }
+    private fun pollPosition(now:Long){
+        val p=position?:return
+        if(stopped()||pendingEntry!=null||pendingExit!=null||uncertainExit||now>=p.market.close.toEpochMilli())return
+        // Pace reads; after an accounted partial exit immediately request a fresh bid.
+        nextExitPoll=now+2000L
+        val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
+        if(q==null){
+            if(p.exitReason!=null)alert("Exit still pending: no executable bid for ${p.market.ticker}.")
+            return
+        }
+        if(System.currentTimeMillis()-q.quote.observedAt.toEpochMilli() !in 0L..6000L)return
+        KalshiPhoneTradingService.recordPositionQuote(p.market.ticker,q.quote.bid("YES"),q.quote.bid("NO"),
+            q.quote.observedAt.toEpochMilli(),p.market.close.toEpochMilli())
+        managePosition(q)
     }
     private fun desiredBudget():Long {
         val s=ledger.status()
@@ -274,6 +296,7 @@ internal class KalshiPatternLiveWorker(
             fundedShards.clear();fundingPlan=null
             pendingEntry=PendingEntry(m,rule,receipt)
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
+            lastFillRead=0L
             recoverAccounting(System.currentTimeMillis())
         } catch(ex:Exception){
             val code=errorCode(ex)
@@ -347,7 +370,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","24-hour monitor; one open position; strategy-specific entry minutes")
+        ledger.log("PATTERN_LIVE","24-hour monitor; one open position; off-minute exit polls")
         while(KalshiPositionSafety.keepMonitoring(stopped(),active(),exposure())){
             try{
                 if(KalshiPhoneApi.inRateLimitCooldown()){
@@ -358,13 +381,12 @@ internal class KalshiPatternLiveWorker(
                 val minute=now/60_000L
                 val phase=now%60_000L
                 when{
-                    pendingEntry!=null || pendingExit!=null -> {
-                        if(lastRisk==0L||now-lastRisk>=25_000L){
-                            ledger.updateFunds(api.balance());lastRisk=System.currentTimeMillis()
-                        }else recoverAccounting(now)
-                    }
+                    pendingEntry!=null || pendingExit!=null -> recoverAccounting(now)
                     position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
-                    phase>=54_000L && lastMinute<minute+1 -> {
+                    // An open position must not wait at the minute boundary for an exit.
+                    // Preserve minute entry history when possible, but do not pre-wait six seconds.
+                    position!=null && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
+                    phase>=54_000L && lastMinute<minute+1 && position==null -> {
                         lastMinute=minute+1
                         capture((minute+1)*60_000L)
                     }
@@ -382,7 +404,7 @@ internal class KalshiPatternLiveWorker(
                         (ledger.fundingPending()!=null ||
                          (desiredBudget()>0L && markets.values.any{it.exchangeIndex>=0 && !funded(it,now)})) ->
                             prepareFunding(now)
-                    phase in 3000L..42000L -> refreshOneMarket(now)
+                    phase in 3000L..42000L && position==null -> refreshOneMarket(now)
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
