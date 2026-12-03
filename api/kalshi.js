@@ -6,6 +6,7 @@ const {validEntryWindow}=require("../lib/kalshi-range-schedule");
 const {startSession,startHistorySession,authenticate} = require("./device-auth");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
+const patternSchedule=require("../lib/kalshi-pattern-schedule");
 // Hard maximum below 70 cents, enforced at matching with an IOC limit order.
 const MAX_ENTRY_CENTS = 69;
 const FEE_RESERVE_CENTS = 10;
@@ -284,6 +285,8 @@ module.exports=async function handler(req,res){
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
       scheduleVersion:"original-hours-v1",
+      patternScheduleVersion:patternSchedule.VERSION,
+      patternLiveExecutionEnabled:false,
       tradingEnabled:typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
@@ -296,6 +299,24 @@ module.exports=async function handler(req,res){
       return res.status(200).json(await kalshi("GET",path,undefined,true));
     }
     if(action==="balance") return res.status(200).json(await funds());
+    // New strategy feed, not an order permission. Existing installed clients remain compatible.
+    if(action==="pattern_current_market") {
+      authenticate(req);
+      if(!patternSchedule.COINS.includes(body.coin))return reject(res,400,"INVALID_PATTERN_COIN");
+      const series="KX"+body.coin+"15M";
+      const r=await kalshi("GET","/markets?series_ticker="+series+"&status=open&limit=100");
+      const now=Date.now();
+      const matches=(r.markets||[]).filter(m=>patternSchedule.coinForTicker(m.ticker)===body.coin &&
+        ["active","open"].includes(m.status) && Number.isFinite(Date.parse(m.close_time)) &&
+        Date.parse(m.close_time)-900000<=now && Date.parse(m.close_time)>now);
+      return res.status(200).json({market:matches.length===1?parseMarket(matches[0]):null});
+    }
+    if(action==="pattern_stream") {
+      authenticate(req);
+      if(!patternSchedule.coinForTicker(body.ticker))return reject(res,400,"INVALID_PATTERN_MARKET");
+      const {streamQuotes}=require("../lib/kalshi-quote-stream");
+      return await streamQuotes(req,res,body.ticker,wsAuthHeaders(),()=>authenticate(req));
+    }
     if(action==="current_market") {
       const r=await kalshi("GET","/markets?series_ticker=KXBTC15M&status=open&limit=100");
       const now=Date.now();
