@@ -257,7 +257,7 @@ internal class KalshiPatternLiveWorker(
         require(result.getInt("destination")==m.exchangeIndex)
         val budget=result.getLong("budgetCents")
         val local=result.getLong("localCents")
-        ledger.log("FUNDING_CHECK","shard=${m.exchangeIndex} budgetCents=$budget localCents=$local state=${result.getString("state")}")
+        ledger.log("FUNDING_CHECK","totalEquityCents=${result.optLong("equityCents",-1)} totalCashCents=${result.optLong("cashCents",-1)} budgetCents=$budget shard=${m.exchangeIndex} localCents=$local state=${result.getString("state")}")
         when(result.getString("state")){
             "ready"->{
                 require(budget>0 && local>=budget)
@@ -272,8 +272,10 @@ internal class KalshiPatternLiveWorker(
     private fun enter(m:KalshiPhoneApi.PatternMarket,rule:KalshiPatternCatalog.Rule,
                       prior:KalshiPhoneApi.PatternSample,entry:KalshiPhoneApi.PatternSample){
         if(!active()||position!=null)return
-        if(ledger.fundingPending()!=null || !funded(m,System.currentTimeMillis())){
-            ledger.log("PATTERN_SKIP","market=${m.ticker} reason=FUNDING_NOT_VERIFIED")
+        // A cached funding plan is only a preparation hint, never an entry authorization.
+        // The bridge re-reads total equity, total cash and the destination cash before any buy.
+        if(ledger.fundingPending()!=null){
+            ledger.log("PATTERN_SKIP","market=${m.ticker} reason=TRANSFER_UNRESOLVED")
             return
         }
         if(wager==null||System.currentTimeMillis()-lastRisk>45_000L){

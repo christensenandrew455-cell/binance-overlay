@@ -47,3 +47,10 @@ test("unknown transfer does not count as funded; history is read only",async()=>
   source_exchange_shard:0,destination_exchange_shard:2,status:"complete",amount:"40.9600"}]}};
  assert.equal((await fundingStatus(complete,id)).amountCents,4096);
 });
+
+test("total account balance remains distinct from the trade budget and shard cash",()=>{
+ const p=planFunding({...input,total:{equityCents:13240,cashCents:13240},
+ balances:{subaccount_balances:[{subaccount_number:0,exchange_index:0,balance:"92.6800"},{subaccount_number:0,exchange_index:2,balance:"39.7200"}]}});
+ assert.equal(p.state,"ready");assert.equal(p.equityCents,13240);
+ assert.equal(p.cashCents,13240);assert.equal(p.budgetCents,3972);assert.equal(p.localCents,3972);
+});
