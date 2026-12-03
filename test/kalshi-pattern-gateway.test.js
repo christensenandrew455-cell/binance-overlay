@@ -1,21 +1,21 @@
 "use strict";
 const test=require("node:test"),assert=require("node:assert/strict");
 const {matchesEvidence}=require("../lib/kalshi-pattern-schedule");
-const {enter,exit,fills,bookSample}=require("../lib/kalshi-pattern-gateway");
+const {enter,exit,fills,bookSample,exitBookSample}=require("../lib/kalshi-pattern-gateway");
 const closeTime="2026-12-02T15:15:00Z",close=Date.parse(closeTime),entryAt=close-9*60000;
 const ticker="KXBTC15M-TEST";
 const prior={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:6900,yesAsk:7100};
 const entry={ticker,closeTime,exchangeIndex:2,observedAt:entryAt,yesBid:4900,yesAsk:5100};
 const funds=async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:100000});
 function fake(){
- const writes=[];let positions=[],fillRows=[];
- return {writes,setPositions:p=>{positions=p;},setFills:f=>{fillRows=f;},
+ const writes=[];let positions=[],fillRows=[],nextFill="2.00";
+ return {writes,setNextFill:q=>{nextFill=q;},setPositions:p=>{positions=p;},setFills:f=>{fillRows=f;},
   async kalshi(method,path,body){
    if(method==="GET"&&path.startsWith("/portfolio/positions"))return {market_positions:positions,cursor:""};
    if(method==="GET"&&path.startsWith("/portfolio/fills"))return {fills:fillRows,cursor:""};
    if(method==="POST"&&path==="/portfolio/events/orders"){
     writes.push(body);
-    return {order_id:"order"+writes.length,client_order_id:body.client_order_id,fill_count:"2.00",remaining_count:"0.00"};
+    return {order_id:"order"+writes.length,client_order_id:body.client_order_id,fill_count:nextFill,remaining_count:"0.00"};
    }
    throw Error("unexpected path");
   }};
@@ -62,4 +62,32 @@ test("no exit may open an opposing or oversized position",async()=>{
  f.setPositions([{ticker,exchange_index:2,position_fp:"-3.00"}]);
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>q.observedAt+100}),/PATTERN_POSITION_MISMATCH/);
  assert.equal(f.writes.length,1);
+});
+
+test("exit-only bid does not require an opposite book",()=>{
+ assert.deepEqual(exitBookSample({yes_dollars:[["0.52","19.89"]]},"YES"),{yesBid:5200,yesAsk:10000});
+ assert.deepEqual(exitBookSample({no_dollars:[["0.52","19.89"]]},"NO"),{yesBid:0,yesAsk:4800});
+ assert.equal(exitBookSample({yes_dollars:[["0.52","19.89"]]},"NO"),null);
+ assert.equal(bookSample({no_dollars:[["0.52","19.89"]]}),null);
+});
+test("partial IOC exit retries only the actual remaining held quantity with a fresh bid",async()=>{
+ const f=fake();f.setNextFill("109.00");
+ const p=await enter({...base,kalshi:f.kalshi});
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-109.00"}]);
+ f.setNextFill("19.89");
+ const q={...entry,...exitBookSample({no_dollars:[["0.52","19.89"]]},"NO"),observedAt:entryAt+60000};
+ const first=await exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>q.observedAt+100});
+ assert.equal(first.receipt.filled,"19.89");
+ assert.equal(f.writes[1].count,"109.00");
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-89.11"}]);
+ f.setNextFill("89.11");
+ const fresh={...q,...exitBookSample({no_dollars:[["0.51","89.11"]]},"NO"),observedAt:q.observedAt+3000};
+ const second=await exit({kalshi:f.kalshi,position:p,quote:fresh,attempt:2,now:()=>fresh.observedAt+100});
+ assert.equal(second.receipt.filled,"89.11");
+ assert.equal(f.writes[2].count,"89.11");
+ assert.equal(f.writes[2].price,"0.4900");
+ assert.equal(f.writes[2].reduce_only,true);
+ assert.notEqual(f.writes[1].client_order_id,f.writes[2].client_order_id);
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:{...fresh,yesAsk:10000},attempt:3,now:()=>fresh.observedAt+100}),/PATTERN_EXIT_NO_BID/);
+ assert.equal(f.writes.length,3);
 });
