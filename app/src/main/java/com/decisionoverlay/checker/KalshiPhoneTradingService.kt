@@ -27,6 +27,8 @@ class KalshiPhoneTradingService : Service() {
         const val ACTION_STOP = "com.decisionoverlay.checker.TRADER_STOP"
         const val ACTION_CONNECT = "com.decisionoverlay.checker.TRADER_CONNECT"
         private const val FGS_ID = 4182
+        private val workerAlive = AtomicBoolean(false)
+        fun isWorkerRunning():Boolean=workerAlive.get()
         private val ET = ZoneId.of("America/New_York")
         private val ZERO = BigDecimal.ZERO
         private val FIFTY = BigDecimal("0.50")
@@ -34,7 +36,6 @@ class KalshiPhoneTradingService : Service() {
         private val SEVENTY = BigDecimal("0.70")
     }
 
-    private val workerAlive = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
     private lateinit var ledger: KalshiPhoneLedger
     private lateinit var api: KalshiPhoneApi
