@@ -162,10 +162,11 @@ class KalshiPhoneTradingService : Service() {
                                 ledger.connectionFailed("TRADING_PASSWORD_REQUIRED")
                                 return@Thread
                             }
-                            if(!api.tradingEnabled()) {
-                                ledger.connectionFailed("PASSWORD_NOT_CONFIGURED")
-                                return@Thread
-                            }
+                            // The new pattern mode must not fall through to legacy BTC execution.
+                            // Its multi-market order/exit executor is not installed yet.
+                            ledger.connectionFailed("LIVE_PATTERN_EXECUTION_NOT_READY")
+                            ledger.log("START_REJECTED",KalshiPatternCatalog.SCHEDULE_LABEL)
+                            return@Thread
                             if(stopped.get())return@Thread
                             val started = ledger.activate(funds)
                             if(started!="ACTIVE") {
