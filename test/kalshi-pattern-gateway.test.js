@@ -1,26 +1,26 @@
 "use strict";
 const test=require("node:test"),assert=require("node:assert/strict");
 const {matchesEvidence}=require("../lib/kalshi-pattern-schedule");
-const {enter,exit,fills,bookSample}=require("../lib/kalshi-pattern-gateway");
+const {enter,exit,fills,bookSample,exitBookSample}=require("../lib/kalshi-pattern-gateway");
 const closeTime="2026-12-02T15:15:00Z",close=Date.parse(closeTime),entryAt=close-9*60000;
 const ticker="KXBTC15M-TEST";
 const prior={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:6900,yesAsk:7100};
 const entry={ticker,closeTime,exchangeIndex:2,observedAt:entryAt,yesBid:4900,yesAsk:5100};
 const funds=async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:100000});
 function fake(){
- const writes=[];let positions=[],fillRows=[];
- return {writes,setPositions:p=>{positions=p;},setFills:f=>{fillRows=f;},
+ const writes=[];let positions=[],fillRows=[],nextFill="2.00";
+ return {writes,setNextFill:q=>{nextFill=q;},setPositions:p=>{positions=p;},setFills:f=>{fillRows=f;},
   async kalshi(method,path,body){
    if(method==="GET"&&path.startsWith("/portfolio/positions"))return {market_positions:positions,cursor:""};
    if(method==="GET"&&path.startsWith("/portfolio/fills"))return {fills:fillRows,cursor:""};
    if(method==="POST"&&path==="/portfolio/events/orders"){
     writes.push(body);
-    return {order_id:"order"+writes.length,client_order_id:body.client_order_id,fill_count:"2.00",remaining_count:"0.00"};
+    return {order_id:"order"+writes.length,client_order_id:body.client_order_id,fill_count:nextFill,remaining_count:"0.00"};
    }
    throw Error("unexpected path");
   }};
 }
-const base={marketFunds:funds,prior,entry,id:1,mirrored:false,anchorCents:100000,wagerCents:30000,now:()=>entryAt+1000};
+const base={marketFunds:funds,prior,entry,id:1,mirrored:false,anchorCents:100000,wagerCents:128,now:()=>entryAt+1000};
 test("signed evidence: exact time, direction, same coin, no mirrored assumption",()=>{
  assert.equal(matchesEvidence(prior,entry,1,false).side,"NO");
  assert.equal(matchesEvidence(prior,entry,1,true),null);
@@ -34,14 +34,17 @@ test("live gateway mock: buy NO, actual fills, reduce-only sell NO, net fees",as
  const f=fake();
  const p=await enter({...base,kalshi:f.kalshi});
  assert.equal(f.writes.length,1);
- assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.4900");
+ assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.4600");
+ assert.equal(p.limitUnits,5400);
+ assert.equal(f.writes[0].count,"2.00");
  assert.equal(p.receipt.filled,"2.00");
+ assert.equal(f.writes[0].time_in_force,"fill_or_kill");
  f.setFills([{fill_id:"buy1",ticker,order_id:"order1",book_side:"ask",count_fp:"2.00",yes_price_dollars:"0.4900",fee_cost:"0.0400"}]);
  assert.deepEqual(await fills(f.kalshi,p),{quantity:"2.00",notionalMicros:1020000,feeMicros:40000});
  f.setPositions([{ticker,exchange_index:2,position_fp:"-2.00"}]);
  const q={...entry,observedAt:entryAt+60000,yesBid:900,yesAsk:1000};
  const sale=await exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>q.observedAt+100});
- assert.equal(f.writes[1].side,"bid");assert.equal(f.writes[1].price,"0.1000");
+ assert.equal(f.writes[1].side,"bid");assert.equal(f.writes[1].price,"0.1300");
  assert.equal(f.writes[1].reduce_only,true);
  f.setFills([{fill_id:"sell1",ticker,order_id:"order2",book_side:"bid",count_fp:"2.00",yes_price_dollars:"0.1000",fee_cost:"0.0200"}]);
  assert.deepEqual(await fills(f.kalshi,sale),{quantity:"2.00",notionalMicros:1800000,feeMicros:20000});
@@ -62,4 +65,43 @@ test("no exit may open an opposing or oversized position",async()=>{
  f.setPositions([{ticker,exchange_index:2,position_fp:"-3.00"}]);
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>q.observedAt+100}),/PATTERN_POSITION_MISMATCH/);
  assert.equal(f.writes.length,1);
+});
+
+test("exit-only bid does not require an opposite book",()=>{
+ assert.deepEqual(exitBookSample({yes_dollars:[["0.52","19.89"]]},"YES"),{yesBid:5200,yesAsk:10000});
+ assert.deepEqual(exitBookSample({no_dollars:[["0.52","19.89"]]},"NO"),{yesBid:0,yesAsk:4800});
+ assert.equal(exitBookSample({yes_dollars:[["0.52","19.89"]]},"NO"),null);
+ assert.equal(bookSample({no_dollars:[["0.52","19.89"]]}),null);
+});
+test("partial IOC exit retries only the actual remaining held quantity with a fresh bid",async()=>{
+ const f=fake();f.setNextFill("109.00");
+ const p=await enter({...base,wagerCents:6976,kalshi:f.kalshi});
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-109.00"}]);
+ f.setNextFill("19.89");
+ const q={...entry,...exitBookSample({no_dollars:[["0.52","19.89"]]},"NO"),observedAt:entryAt+60000};
+ const first=await exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>q.observedAt+100});
+ assert.equal(first.receipt.filled,"19.89");
+ assert.equal(f.writes[1].count,"109.00");
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-89.11"}]);
+ f.setNextFill("89.11");
+ const fresh={...q,...exitBookSample({no_dollars:[["0.51","89.11"]]},"NO"),observedAt:q.observedAt+3000};
+ const second=await exit({kalshi:f.kalshi,position:p,quote:fresh,attempt:2,now:()=>fresh.observedAt+100});
+ assert.equal(second.receipt.filled,"89.11");
+ assert.equal(f.writes[2].count,"89.11");
+ assert.equal(f.writes[1].price,"0.5100");
+ assert.equal(f.writes[2].price,"0.5200");
+ assert.equal(f.writes[2].reduce_only,true);
+ assert.notEqual(f.writes[1].client_order_id,f.writes[2].client_order_id);
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:{...fresh,yesAsk:10000},attempt:3,now:()=>fresh.observedAt+100}),/PATTERN_EXIT_NO_BID/);
+ assert.equal(f.writes.length,3);
+});
+
+test("FOK liquidity rejection is surfaced without a second write or a claimed partial execution",async()=>{
+ const f=fake();let writes=0;
+ const k=async(method,path,body)=>{
+  if(method==="POST"){writes++;assert.equal(body.time_in_force,"fill_or_kill");throw Object.assign(Error("KALSHI_ORDER_REJECTED_409_FILL_OR_KILL_INSUFFICIENT_RESTING_VOLUME"),{status:409});}
+  return f.kalshi(method,path,body);
+ };
+ await assert.rejects(enter({...base,kalshi:k}),/FILL_OR_KILL_INSUFFICIENT_RESTING_VOLUME/);
+ assert.equal(writes,1);
 });

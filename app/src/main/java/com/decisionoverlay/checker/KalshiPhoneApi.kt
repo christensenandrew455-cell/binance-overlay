@@ -178,7 +178,8 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternLiveEnabled():Boolean {
         val j=call(JSONObject().put("action","capabilities"))
-        if(j.optString("patternScheduleVersion")!=KalshiPatternCatalog.SCHEDULE_VERSION)
+        if(j.optString("patternScheduleVersion")!=KalshiPatternCatalog.SCHEDULE_VERSION ||
+            j.optString("patternExitVersion")!="off-minute-fok-entry-v1")
             error("VERCEL_SERVER_UPDATE_PENDING")
         return j.optBoolean("patternLiveExecutionEnabled",false)
     }
@@ -217,6 +218,21 @@ internal class KalshiPhoneApi(private val context: Context) {
             PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(j.getLong("observedAt")),bid,ask),proof,close)
         }.also { require(it.map{q->q.quote.market}.distinct().size==it.size) }
         return PatternBatch(samples,response.optJSONObject("diagnostics"))
+    }
+    // Exit-only observation: never insert these quotes into minute entry history.
+    fun patternExitSample(market:PatternMarket,side:String,position:PatternReceipt):PatternSample? {
+        require(side=="YES"||side=="NO")
+        val j=call(JSONObject().put("action","pattern_exit_sample").put("position",position.token))
+            .optJSONObject("sample")?:return null
+        val ticker=j.getString("ticker")
+        val close=Instant.parse(j.getString("closeTime"))
+        require(ticker==market.ticker && close==market.close && j.getInt("exchangeIndex")==market.exchangeIndex)
+        val bid=BigDecimal(j.getInt("yesBid")).movePointLeft(2)
+        val ask=BigDecimal(j.getInt("yesAsk")).movePointLeft(2)
+        val proof=j.getString("proof")
+        val q=KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(j.getLong("observedAt")),bid,ask)
+        require(proof.length in 40..8192 && q.bid(side)>BigDecimal.ZERO && q.bid(side)<BigDecimal(100))
+        return PatternSample(q,proof,close)
     }
     private fun patternReceipt(j:JSONObject):PatternReceipt {
         val r=j.getJSONObject("receipt")
