@@ -297,9 +297,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,"Logs copied",Toast.LENGTH_SHORT).show()
     }
 
-    private fun saveBacktestReport(){
-        val source=KalshiOvernightBacktestService.exportFile(this)?:return
-        val filename="Kalshi-history-"+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+    private fun saveBacktestReport(results:Boolean=false){
+        val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this))?:return
+        val filename=(if(results)"Kalshi-100-day-results-" else "Kalshi-history-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -347,16 +347,16 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             val ticker=input("15-minute series (for example, KXBTC15M)")
             val from=input("First UTC date (YYYY-MM-DD)")
             val through=input("Last UTC date (YYYY-MM-DD)")
-            val dialog=AlertDialog.Builder(this).setTitle("Export Kalshi history")
-                .setMessage("Choose ALL COINS for the previous ten full UTC days, or enter a custom series and dates below.")
-                .setView(form).setNegativeButton("Cancel",null).setPositiveButton("ALL COINS",null)
+            val dialog=AlertDialog.Builder(this).setTitle("Historical backtest")
+                .setMessage("100-DAY TEST: all nine coins, four new candidates, current cash balance, daily results. Custom run exports raw data only.")
+                .setView(form).setNegativeButton("Cancel",null).setPositiveButton("100-DAY TEST",null)
                 .setNeutralButton("Custom run",null).create()
             dialog.setOnShowListener{
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
                     if(!unlocked || authorizingStart || ledger.status().active || service.running())return@setOnClickListener
-                    val closes=TenDayCoins.closes(java.time.Instant.now())
+                    val closes=KalshiCandidateBacktest.closes(java.time.Instant.now())
                     try {
-                        service.launch(this,null,closes.first,closes.last)
+                        service.launch(this,null,closes.first,closes.last,research=true)
                         dialog.dismiss()
                         showOvernightBacktest()
                         refresh()
@@ -398,6 +398,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){if(resultText!=null)saveBacktestReport()}
         download.isEnabled=existing!=null
         panel.addView(download)
+        val downloadResults=button("DOWNLOAD RESULTS"){if(resultText!=null)saveBacktestReport(results=true)}
+        downloadResults.visibility=if(existing!=null&&service.resultsFile(this)!=null)android.view.View.VISIBLE else android.view.View.GONE
+        panel.addView(downloadResults)
         val dialog=AlertDialog.Builder(this).setTitle("BACKTEST")
             .setView(panel).create()
         if(existing!=null){
@@ -410,6 +413,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                     val saved=service.result(this@KalshiTradingDashboardActivity)
                     if(saved!=null && service.progress(this@KalshiTradingDashboardActivity).startsWith("CSV saved")){
                         resultText=saved;report.text=backtestPreview(saved);download.isEnabled=true
+                        downloadResults.visibility=if(service.resultsFile(this@KalshiTradingDashboardActivity)!=null)android.view.View.VISIBLE else android.view.View.GONE
                         scroll.scrollTo(0,0)
                         return
                     }

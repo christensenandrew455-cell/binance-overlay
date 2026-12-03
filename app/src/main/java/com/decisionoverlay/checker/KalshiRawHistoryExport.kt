@@ -18,7 +18,8 @@ internal object KalshiHistoryAuth {
     private const val URL="https://binance-overlay.vercel.app/api/kalshi"
     private val client=OkHttpClient.Builder().callTimeout(35,TimeUnit.SECONDS).followRedirects(false).build()
     @Volatile private var token:String?=null
-    fun clear(){token=null}
+    @Volatile private var expiresAt:Long=0L
+    fun clear(){token=null;expiresAt=0L}
     private fun post(payload:JSONObject,bearer:String?=null):Request {
         val b=Request.Builder().url(URL).post(payload.toString().toRequestBody("text/plain; charset=utf-8".toMediaType()))
         if(bearer!=null)b.header("Authorization","Bearer $bearer")
@@ -26,14 +27,18 @@ internal object KalshiHistoryAuth {
     }
     fun authorize(){
         clear()
-        val t=client.newCall(post(JSONObject().put("action","history_session"))).execute().use{r->
+        val session=client.newCall(post(JSONObject().put("action","history_session"))).execute().use{r->
             if(!r.isSuccessful)error("HISTORY_AUTH_HTTP_"+r.code)
-            JSONObject(r.body?.string().orEmpty()).getString("sessionToken")
+            JSONObject(r.body?.string().orEmpty())
         }
-        require(t.length in 60..2048){"INVALID_HISTORY_SESSION"}
+        val t=session.getString("sessionToken")
+        val expiry=session.getLong("expiresAt")
+        require(t.length in 60..2048&&expiry>System.currentTimeMillis()+60_000L){"INVALID_HISTORY_SESSION"}
         token=t
+        expiresAt=expiry
     }
     fun request(path:String):Request {
+        if(token!=null&&System.currentTimeMillis()>=expiresAt-60_000L)authorize()
         val t=token?:error("HISTORY_AUTH_REQUIRED")
         return post(JSONObject().put("action","history_get").put("path",path),t)
     }
@@ -179,8 +184,10 @@ internal class KalshiRawHistoryExport {
         return quotes
     }
 
-    fun export(series:String?,first:Long,last:Long,destination:File,cancel:()->Boolean,progress:(String)->Unit):String {
-        val coins=if(series==null) TenDayCoins.series(get("/series?category=Crypto",cancel,progress).getJSONArray("series")) else listOf(series)
+    fun export(series:String?,first:Long,last:Long,destination:File,cancel:()->Boolean,research:Boolean=false,progress:(String)->Unit):String {
+        // Include all nine currently monitored coins, even when a series has no historical rows.
+        val coins=if(research) KalshiPatternCatalog.monitoredCoins.sorted().map{"KX${it}15M"}
+            else if(series==null) TenDayCoins.series(get("/series?category=Crypto",cancel,progress).getJSONArray("series")) else listOf(series)
         val cutoff=Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond
         val reports=mutableListOf<String>()
         destination.bufferedWriter().use { out ->
