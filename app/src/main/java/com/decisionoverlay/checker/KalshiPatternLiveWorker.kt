@@ -106,7 +106,7 @@ internal class KalshiPatternLiveWorker(
                 if(remaining.signum()==0)finish(p,0)
                 else {
                     ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
-                    nextExitPoll=0L
+                    nextExitPoll=if(f.quantity.signum()>0)0L else System.currentTimeMillis()+2000L
                 }
             }
             ledger.pendingAccounting("TRADING_ACTIVE")
