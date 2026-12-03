@@ -356,8 +356,7 @@ internal class KalshiPatternLiveWorker(
         val target=Instant.ofEpochMilli(targetMs)
         // At a quarter boundary, the advance read can use the next market's
         // verified proof before rollover; the server still waits for open time.
-        val list=(markets.values+upcoming.values).filter{target.isBefore(it.close) && !target.isBefore(it.close.minusSeconds(900))}
-            .groupBy{catalog.coinFor(it.ticker)}.values.mapNotNull{it.distinctBy{m->m.ticker}.singleOrNull()}
+        val list=KalshiPatternMonitorTiming.marketsForTarget(markets.values+upcoming.values,target)
         KalshiPhoneTradingService.recordMarketCount(list.size)
         if(list.isEmpty()){
             ledger.log("PATTERN_SCAN","target=$target markets=0 reason=NO_DISCOVERED_MARKETS")
@@ -409,8 +408,9 @@ internal class KalshiPatternLiveWorker(
         enter(m,r,prior,s)
     }
     private fun captureMinute(minute:Long){
-        if(lastMinute!=Long.MIN_VALUE && minute>lastMinute+1L){
-            ledger.log("PATTERN_SCAN_GAP","missedMinutes=${minute-lastMinute-1L} first=${Instant.ofEpochMilli((lastMinute+1L)*60_000L)} next=${Instant.ofEpochMilli(minute*60_000L)}")
+        val missed=KalshiPatternMonitorTiming.missedMinutes(lastMinute,minute)
+        if(missed>0L){
+            ledger.log("PATTERN_SCAN_GAP","missedMinutes=$missed first=${Instant.ofEpochMilli((lastMinute+1L)*60_000L)} next=${Instant.ofEpochMilli(minute*60_000L)}")
         }
         lastMinute=minute
         capture(minute*60_000L)
