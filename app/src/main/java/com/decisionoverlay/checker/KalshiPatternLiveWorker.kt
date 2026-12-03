@@ -13,6 +13,7 @@ internal class KalshiPatternLiveWorker(
     private val api:KalshiPhoneApi,
     private val ledger:KalshiPhoneLedger,
     private val stopped:()->Boolean,
+    private val warning:(String)->Unit = {},
     private val settled:(String,Long)->Unit
 ) {
     private val catalog=KalshiPatternCatalog
@@ -33,15 +34,34 @@ internal class KalshiPatternLiveWorker(
     private var pendingEntry:PendingEntry?=null
     private var pendingExit:KalshiPhoneApi.PatternReceipt?=null
     private var lastFillRead=0L
+    private var uncertainExit=false
+    private var lastWarning=""
+    private var lastWarningAt=0L
+    private fun exposure()=position!=null || pendingEntry!=null || pendingExit!=null
+    private fun alert(reason:String){
+        val now=System.currentTimeMillis()
+        if(reason!=lastWarning || now-lastWarningAt>=60_000L){
+            lastWarning=reason;lastWarningAt=now
+            ledger.log("POSITION_WARNING",reason)
+            runCatching{warning(reason)}
+        }
+    }
     private fun temporaryRead(e:Exception):Boolean {
         val code=errorCode(e)
         return e is java.io.IOException || code in setOf("HTTP_409_PATTERN_FILL_HISTORY_PENDING","HTTP_409_PATTERN_FILLS_NOT_RECONCILED",
             "HTTP_429_KALSHI_RATE_LIMITED","HTTP_503_PATTERN_FILLS_INCOMPLETE") ||
-            code.startsWith("HTTP_502_") || code.startsWith("HTTP_504_")
+            code.startsWith("HTTP_500_") || code.startsWith("HTTP_502_") ||
+            code.startsWith("HTTP_503_") || code.startsWith("HTTP_504_")
     }
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
     private fun errorCode(ex:Exception)=ex.message.orEmpty().take(120)
-    private fun force(reason:String){ledger.forceStop(reason);wager=null}
+    // Entry lock is not permission to abandon known exposure.
+    private fun force(reason:String){
+        val s=ledger.status()
+        if(!s.locked || s.reason!=reason.take(100))ledger.forceStop(reason)
+        wager=null
+        if(exposure()||ledger.hasUnresolvedPattern())alert(reason)
+    }
     private fun sleep(ms:Long){try{Thread.sleep(ms)}catch(_:InterruptedException){throw IllegalStateException("WORKER_INTERRUPTED")}}
     private fun refreshOneMarket(now:Long){
         val instant=Instant.ofEpochMilli(now)
@@ -62,7 +82,7 @@ internal class KalshiPatternLiveWorker(
         return api.patternFills(receipt)
     }
     private fun recoverAccounting(now:Long){
-        if(now-lastFillRead<3000L)return
+        if(now-lastFillRead<(if(ledger.status().locked)10_000L else 3000L))return
         lastFillRead=now
         val e=pendingEntry
         val x=pendingExit
@@ -88,8 +108,10 @@ internal class KalshiPatternLiveWorker(
             ledger.pendingAccounting("TRADING_ACTIVE")
         }catch(ex:Exception){
             ledger.log("PATTERN_FILL_READ",errorCode(ex))
-            if(temporaryRead(ex))ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
-            else force("PATTERN_ACCOUNTING_REVIEW: "+errorCode(ex))
+            if(temporaryRead(ex)){
+                ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
+                alert("Confirmed order awaiting fill details; exits may be delayed. Check Kalshi.")
+            }else force("PATTERN_ACCOUNTING_REVIEW: "+errorCode(ex))
         }
     }
     private fun finish(p:Position,settlementMicros:Long){
@@ -106,17 +128,22 @@ internal class KalshiPatternLiveWorker(
         val status=market.optString("status").lowercase()
         val result=market.optString("result").lowercase()
         if(status !in setOf("settled","finalized"))return
+        if(uncertainExit){
+            alert("Market settled after uncertain exit; verify actual fills and P&L manually.")
+            position=null
+            return
+        }
         if(result !in setOf("yes","no")){force("PATTERN_SETTLEMENT_REVIEW");return}
         val paid=if(result==p.rule.side.lowercase())p.remaining.movePointRight(6).longValueExact() else 0L
         finish(p,paid)
     }
     private fun managePosition(q:KalshiPhoneApi.PatternSample){
         val p=position?:return
-        if(q.quote.market!=p.market.ticker || !q.quote.observedAt.isBefore(p.market.close)||!active())return
-        if(pendingExit!=null || pendingEntry!=null)return
+        if(q.quote.market!=p.market.ticker || !q.quote.observedAt.isBefore(p.market.close)||stopped())return
+        if(pendingExit!=null || pendingEntry!=null || uncertainExit)return
         val reason=p.exitReason ?: p.exit.observe(q.quote) ?: return
         p.exitReason=reason
-        if(!active())return
+        if(stopped())return
         p.attempt++
         ledger.patternExitPending(p.market.ticker,reason)
         try {
@@ -127,8 +154,16 @@ internal class KalshiPatternLiveWorker(
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
             recoverAccounting(System.currentTimeMillis())
         } catch(ex:Exception){
-            // Never resend an uncertain exit. Even a partial fill must be reconciled first.
-            force("PATTERN_EXIT_REVIEW: "+errorCode(ex))
+            val code=errorCode(ex)
+            // These exact errors originate before the gateway submits an order.
+            if(code in setOf("HTTP_409_PATTERN_QUOTE_STALE","HTTP_503_POSITIONS_INCOMPLETE")){
+                ledger.patternExitRejected(p.market.ticker,code)
+                alert("Exit not submitted; fresh quote or position read required.")
+            }else{
+                // Unknown writes are not retried blindly. Keep monitoring and alert.
+                uncertainExit=true
+                force("PATTERN_EXIT_REVIEW: "+code)
+            }
         }
     }
     private fun enter(m:KalshiPhoneApi.PatternMarket,rule:KalshiPatternCatalog.Rule,
@@ -219,9 +254,12 @@ internal class KalshiPatternLiveWorker(
             force("UNRESOLVED_POSITION_REVIEW");return
         }
         ledger.log("PATTERN_LIVE","24-hour monitor; one open position; strategy-specific entry minutes")
-        while(active()){
+        while(!stopped() && (active() || exposure())){
             try{
-                if(KalshiPhoneApi.inRateLimitCooldown()){sleep(1000);continue}
+                if(KalshiPhoneApi.inRateLimitCooldown()){
+                    if(exposure())alert("API cooldown with open or unverified position; check Kalshi directly.")
+                    sleep(1000);continue
+                }
                 val now=System.currentTimeMillis()
                 val minute=now/60_000L
                 val phase=now%60_000L
@@ -231,6 +269,7 @@ internal class KalshiPatternLiveWorker(
                             ledger.updateFunds(api.balance());lastRisk=System.currentTimeMillis()
                         }else recoverAccounting(now)
                     }
+                    position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
                     phase>=54_000L && lastMinute<minute+1 -> {
                         lastMinute=minute+1
                         capture((minute+1)*60_000L)
@@ -241,15 +280,21 @@ internal class KalshiPatternLiveWorker(
                     }
                     phase in 8000L..42000L && (lastRisk==0L||now-lastRisk>=25_000L) -> {
                         wager=ledger.checkRisk(api.balance())
+                        if(ledger.status().locked && exposure())alert("New entries locked; existing position remains under exit monitoring.")
                         lastRisk=System.currentTimeMillis()
                     }
-                    phase in 3000L..42000L && position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
                     phase in 3000L..42000L -> refreshOneMarket(now)
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
-                if((pendingEntry!=null||pendingExit!=null)&&temporaryRead(ex)){
-                    ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");sleep(1000);continue
+                if(exposure()){
+                    wager=null
+                    if(temporaryRead(ex)){
+                        alert("Temporary read failure with open position; retrying. Check Kalshi if exits are urgent.")
+                    }else{
+                        force("PATTERN_WORKER_REVIEW: "+errorCode(ex))
+                    }
+                    sleep(3000);continue
                 }
                 if(ledger.hasUnresolvedPattern()||errorCode(ex).contains("TRADING_SESSION_")||
                     errorCode(ex).contains("TRADING_PASSWORD_REQUIRED")){force("PATTERN_WORKER_REVIEW");break}
