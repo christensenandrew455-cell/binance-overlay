@@ -342,7 +342,17 @@ module.exports=async function handler(req,res){
       if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>9)
         return reject(res,400,"INVALID_PATTERN_MARKETS");
       const claims=body.markets.map(t=>readPatternProof(req,t,"market"));
+      // An advance request avoids mobile round-trip latency at the minute boundary.
+      // Still sign the actual observation time, never the intended time.
+      const receivedAt=Date.now();
+      const target=body.targetMs;
+      const timing=require("../lib/kalshi-pattern-sample-timing");
+      const plan=timing.planMinuteRead(target,receivedAt);
+      if(!plan.ok)return res.status(200).json({samples:[],diagnostics:{reason:plan.reason,receivedAt,target}});
+      if(plan.waitMs>0)await new Promise(resolve=>setTimeout(resolve,plan.waitMs));
       const started=Date.now();
+      const startReason=timing.startReason(target,started);
+      if(startReason)return res.status(200).json({samples:[],diagnostics:{reason:startReason,receivedAt,started,target}});
       if(claims.some(m=>!m||!patternSchedule.coinForTicker(m.ticker)||
         !Number.isFinite(Date.parse(m.closeTime))||started<Date.parse(m.closeTime)-900000||started>=Date.parse(m.closeTime))||
         new Set(claims.map(m=>m.ticker)).size!==claims.length)return reject(res,400,"INVALID_PATTERN_MARKETS");
@@ -350,17 +360,23 @@ module.exports=async function handler(req,res){
       const result=await kalshi("GET","/markets/orderbooks?"+params.toString());
       const observedAt=Date.now();
       const gateway=require("../lib/kalshi-pattern-gateway");
-      if(!Array.isArray(result.orderbooks)||observedAt-started>2000)return res.status(200).json({samples:[]});
+      const diagnostics={receivedAt,started,observedAt,target:target??null,
+        requestMs:observedAt-started,requested:claims.length,received:Array.isArray(result.orderbooks)?result.orderbooks.length:0};
+      if(!Array.isArray(result.orderbooks))return res.status(200).json({samples:[],diagnostics:{...diagnostics,reason:"INVALID_BOOK_RESPONSE"}});
+      const observationReason=timing.observationReason(target,started,observedAt);
+      if(observationReason)return res.status(200).json({samples:[],diagnostics:{...diagnostics,reason:observationReason}});
       const samples=[];
+      const missing=[],empty=[];
       for(const m of claims){
         const matches=result.orderbooks.filter(b=>b.ticker===m.ticker);
-        if(matches.length!==1||observedAt>=Date.parse(m.closeTime))continue;
-        const q=gateway.bookSample(matches[0].orderbook_fp);
-        if(!q)continue;
+        if(matches.length!==1||observedAt>=Date.parse(m.closeTime)){missing.push(m.ticker);continue;}
+        let q;
+        try{q=gateway.bookSample(matches[0].orderbook_fp);}catch{q=null;}
+        if(!q){empty.push(m.ticker);continue;}
         const sample={ticker:m.ticker,closeTime:m.closeTime,exchangeIndex:m.exchangeIndex,observedAt,...q};
         samples.push({...sample,proof:patternProof(req,"quote",sample)});
       }
-      return res.status(200).json({samples});
+      return res.status(200).json({samples,diagnostics:{...diagnostics,reason:"OK",accepted:samples.length,missing,empty}});
     }
     if(action==="pattern_recover_settled"){
       authenticate(req);
