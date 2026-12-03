@@ -5,7 +5,7 @@ const base={ticker:"KXSOL15M-TEST",count:"3.00",limit:"0.2300",clientId:"client-
 test("all four V2 directions; exits are reduce-only IOC",()=>{
  for(const [side,action,book,price] of [["YES","BUY","bid","0.2300"],["NO","BUY","ask","0.7700"],["YES","SELL","ask","0.2300"],["NO","SELL","bid","0.7700"]]){
   const p=orderPayload({...base,side,action});
-  a.equal(p.side,book);a.equal(p.price,price);a.equal(p.reduce_only,action==="SELL");a.equal(p.time_in_force,"immediate_or_cancel");
+  a.equal(p.side,book);a.equal(p.price,price);a.equal(p.reduce_only,action==="SELL");a.equal(p.time_in_force,action==="BUY"?"fill_or_kill":"immediate_or_cancel");
   a.equal(p.exchange_index,2);
  }
  a.throws(()=>orderPayload({...base,side:"YES",action:"SELL",count:"0.00"}));
@@ -42,4 +42,12 @@ test("delayed fill history and precise fees are not treated as an ambiguous purc
  a.throws(()=>reconcileFills([{...row,no_price_dollars:"0.5200"}],p,rc,"NO"),/FILL_LIMIT_MISMATCH/);
  a.throws(()=>reconcileFills([{...row,action:"sell"}],p,rc,"NO"),/FILL_SIDE_MISMATCH/);
  a.throws(()=>reconcileFills([{...row,count_fp:"11.00"}],p,rc,"NO"),/FILL_COUNT_MISMATCH/);
+});
+
+test("all-or-none entry receipt rejects a partial result rather than treating it as a normal fill",()=>{
+ const p=orderPayload({...base,side:"YES",action:"BUY"});
+ const raw={order_id:"entry",client_order_id:p.client_order_id,remaining_count:"0.00"};
+ a.equal(confirmedIOC({...raw,fill_count:"3.00"},p).filled,"3.00");
+ a.equal(confirmedIOC({...raw,fill_count:"0.00"},p).filled,"0.00");
+ a.throws(()=>confirmedIOC({...raw,fill_count:"1.25"},p),/ORDER_STATUS_UNCERTAIN/);
 });
