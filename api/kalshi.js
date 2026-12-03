@@ -328,7 +328,7 @@ module.exports=async function handler(req,res){
       const m=matches.length===1?matches[0]:null;
       if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return res.status(200).json({market:null});
       const claim={ticker:m.ticker,closeTime:m.close_time,exchangeIndex:m.exchange_index};
-      return res.status(200).json({market:{...parseMarket(m),marketProof:patternProof(req,"market",claim)}});
+      return res.status(200).json({market:{...parseMarket(m),exchangeIndex:m.exchange_index,marketProof:patternProof(req,"market",claim)}});
     }
     if(action==="pattern_market_status"){
       authenticate(req);
@@ -378,6 +378,29 @@ module.exports=async function handler(req,res){
       }
       return res.status(200).json({samples,diagnostics:{...diagnostics,reason:"OK",accepted:samples.length,missing,empty}});
     }
+    if(action==="pattern_funding_plan"||action==="pattern_funding_submit"||action==="pattern_funding_status"){
+      authenticate(req);
+      const funding=require("../lib/kalshi-pattern-funding");
+      if(action==="pattern_funding_status")
+        return res.status(200).json(await funding.fundingStatus(kalshi,body.clientId));
+      if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
+      if(action==="pattern_funding_plan"){
+        const m=readPatternProof(req,body.market,"market");
+        if(!m||!patternSchedule.coinForTicker(m.ticker)||!Number.isSafeInteger(m.exchangeIndex)||
+          !Number.isFinite(Date.parse(m.closeTime))||Date.now()>=Date.parse(m.closeTime)||
+          Date.now()<Date.parse(m.closeTime)-900000)return reject(res,409,"FUNDING_MARKET_STALE");
+        const total=await funds();
+        const balances=await kalshi("GET","/portfolio/subaccounts/balances");
+        const result=funding.planFunding({total,balances,destination:m.exchangeIndex,anchor:body.anchorCents,wager:body.wagerCents});
+        if(result.plan)return res.status(200).json({...result,proof:patternProof(req,"funding",result.plan)});
+        return res.status(200).json(result);
+      }
+      const plan=readPatternProof(req,body.proof,"funding");
+      if(!plan)return reject(res,400,"FUNDING_INVALID_PLAN");
+      const gateway=require("../lib/kalshi-pattern-gateway");
+      if((await gateway.accountPositions(kalshi)).length)return reject(res,409,"FUNDING_OPEN_POSITION");
+      return res.status(200).json(await funding.submitFunding({kalshi,readTotal:()=>funds(),plan}));
+    }
     if(action==="pattern_recover_settled"){
       authenticate(req);
       const gateway=require("../lib/kalshi-pattern-gateway");
@@ -390,7 +413,7 @@ module.exports=async function handler(req,res){
       if(action==="pattern_buy"){
         const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         const record=await gateway.enter({kalshi,marketFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
-          anchorCents:body.anchorCents,wagerCents:body.wagerCents});
+          anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
         return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.rule.limitUnits,token:patternProof(req,"receipt",record)});
       }
       const position=readPatternProof(req,body.position,"receipt");
