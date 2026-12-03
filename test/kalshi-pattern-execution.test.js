@@ -1,6 +1,6 @@
 "use strict";
 const test=require("node:test"),a=require("node:assert/strict");
-const {orderPayload,conservativeBudget,confirmedIOC,reconcileFills}=require("../lib/kalshi-pattern-execution");
+const {executionLimit,orderPayload,conservativeBudget,confirmedIOC,reconcileFills}=require("../lib/kalshi-pattern-execution");
 const base={ticker:"KXSOL15M-TEST",count:"3.00",limit:"0.2300",clientId:"client-test-001",exchangeIndex:2};
 test("all four V2 directions; exits are reduce-only IOC",()=>{
  for(const [side,action,book,price] of [["YES","BUY","bid","0.2300"],["NO","BUY","ask","0.7700"],["YES","SELL","ask","0.2300"],["NO","SELL","bid","0.7700"]]){
@@ -50,4 +50,20 @@ test("all-or-none entry receipt rejects a partial result rather than treating it
  a.equal(confirmedIOC({...raw,fill_count:"3.00"},p).filled,"3.00");
  a.equal(confirmedIOC({...raw,fill_count:"0.00"},p).filled,"0.00");
  a.throws(()=>confirmedIOC({...raw,fill_count:"1.25"},p),/ORDER_STATUS_UNCERTAIN/);
+});
+
+test("three-cent tolerance stays within bounds and preserves valid observed extreme prices",()=>{
+ a.equal(executionLimit(5000,"BUY"),5300);
+ a.equal(executionLimit(5000,"SELL"),4700);
+ a.equal(executionLimit(9850,"BUY"),9900);
+ a.equal(executionLimit(150,"SELL"),100);
+ a.equal(executionLimit(9990,"BUY"),9990);
+ a.equal(executionLimit(10,"SELL"),10);
+ for(let px=1;px<10000;px++){
+  const buy=executionLimit(px,"BUY"),sell=executionLimit(px,"SELL");
+  a.ok(buy>=px&&buy-px<=300&&buy<=9999);
+  a.ok(sell<=px&&px-sell<=300&&sell>=1);
+ }
+ const budget=conservativeBudget({equityCents:100000,cashCents:100000,exchangeCashCents:100000,anchorCents:100000,wagerCents:30000,openExposureCents:0,limitUnits:executionLimit(5000,"BUY")});
+ a.ok(budget.maxCount*6300<=budget.budgetCents*100);
 });
