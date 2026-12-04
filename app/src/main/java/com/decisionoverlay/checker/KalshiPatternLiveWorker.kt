@@ -17,6 +17,7 @@ internal class KalshiPatternLiveWorker(
     private val settled:(String,Long)->Unit
 ) {
     private val catalog=KalshiPatternCatalog
+    private val microRecorder=KalshiBtcMicroRecorder(api,ledger)
     private val markets=linkedMapOf<String,KalshiPhoneApi.PatternMarket>()
     private val history=HashMap<String,MutableMap<Int,KalshiPhoneApi.PatternSample>>()
     private val discovered=HashMap<String,Long>()
@@ -421,6 +422,8 @@ internal class KalshiPatternLiveWorker(
             force("UNRESOLVED_POSITION_REVIEW");return
         }
         ledger.log("PATTERN_LIVE","24-hour monitor; one open position; off-minute exit polls")
+        microRecorder.start()
+        try {
         while(KalshiPositionSafety.keepMonitoring(stopped(),active(),exposure())){
             try{
                 if(KalshiPhoneApi.inRateLimitCooldown()){
@@ -428,6 +431,7 @@ internal class KalshiPatternLiveWorker(
                     sleep(1000);continue
                 }
                 val now=System.currentTimeMillis()
+                microRecorder.market=markets["BTC"]
                 val minute=now/60_000L
                 val phase=now%60_000L
                 when{
@@ -471,5 +475,6 @@ internal class KalshiPatternLiveWorker(
             }
             sleep(100)
         }
+        } finally { microRecorder.close() }
     }
 }

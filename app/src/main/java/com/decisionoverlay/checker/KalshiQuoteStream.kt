@@ -64,9 +64,9 @@ internal class KalshiQuoteStream(val ticker:String,private val call:Call):AutoCl
         } finally {close()}
     },"KalshiLiveOrderbook").apply {start()}
 
-    fun next():Quote? {
+    fun next(timeoutMs:Long=250L):Quote? {
         if(closed)return null
-        val quote=queue.poll(250,TimeUnit.MILLISECONDS)
+        val quote=queue.poll(timeoutMs,TimeUnit.MILLISECONDS)
         return if(closed)null else quote
     }
 

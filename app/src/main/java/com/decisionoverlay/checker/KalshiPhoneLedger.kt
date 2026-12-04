@@ -418,7 +418,7 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun recentEvents(): String {
         val result=mutableListOf<String>()
         readableDatabase.rawQuery(
-            "SELECT at,name,message FROM audit ORDER BY id DESC LIMIT 22",null
+            "SELECT at,name,message FROM audit WHERE name!='BTC_MICRO_QUOTES' ORDER BY id DESC LIMIT 22",null
         ).use {
             while (it.moveToNext()) {
                 val local=Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalTime()
