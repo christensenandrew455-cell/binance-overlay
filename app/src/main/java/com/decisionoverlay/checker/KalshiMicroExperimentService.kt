@@ -143,7 +143,7 @@ class KalshiMicroExperimentService:Service(){
                 if(synchronized(lock){model.finished}){reason="Paper budget exhausted or all price levels paused";break}
                 val now=System.currentTimeMillis()
                 val close=(now/900000+1)*900000
-                val until=close-122000-now
+                val until=close-180000-now
                 if(until>0){status("PAPER ONLY · waiting for final two minutes");pause(until,run,deadline)}
                 if(run.stop.get()||SystemClock.elapsedRealtime()>=deadline)break
                 if(System.currentTimeMillis()>=close-3000){pause((close+1000-System.currentTimeMillis()).coerceAtLeast(1),run,deadline);continue}
@@ -155,6 +155,8 @@ class KalshiMicroExperimentService:Service(){
                     pause(200,run,deadline)
                 }
                 if(run.stop.get())break
+                pause((close-122000-System.currentTimeMillis()).coerceAtLeast(0),run,deadline)
+                if(run.stop.get()||SystemClock.elapsedRealtime()>=deadline)break
                 val futures=group.map{m->pool.submit{
                     var call:Call?=null
                     var ending="market_close"
@@ -219,7 +221,7 @@ class KalshiMicroExperimentService:Service(){
         finally{
             run.cancel();pool.shutdownNow()
             runCatching{pool.awaitTermination(25,TimeUnit.SECONDS)}
-            synchronized(lock){runCatching{save()};runCatching{writer?.close()}}
+            synchronized(lock){if(writer!=null){runCatching{save()};runCatching{writer?.close()}}}
             KalshiHistoryAuth.clear();runCatching{ledger.close()}
             runCatching{wake?.let{if(it.isHeld)it.release()}};wake=null
             status(reason,false);stopForeground(STOP_FOREGROUND_REMOVE);stopSelf(startId)
