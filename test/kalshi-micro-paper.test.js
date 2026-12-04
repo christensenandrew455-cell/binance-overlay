@@ -20,7 +20,8 @@ test("resting target touch is not a fill, strict crossing with depth is separate
  x.observe(q(500,210,200));assert.equal(x.stat(100).quoteTouches,1);assert.equal(x.stat(100).exits,0);
  x.observe(q(501,220,210,"KXBTC15M-TEST",1));assert.equal(x.stat(100).exits,0);
  x.observe(q(502,220,210));assert.equal(x.stat(100).exits,1);
- assert.equal(x.cash,1070000);
+ // Nine contracts at 2c return 18c less 2c conservative exit fee.
+ assert.equal(x.cash,1060000);
 });
 test("shared dollar budget cannot be overdrawn by concurrent entries",()=>{
  const x=new PaperExperiment();
