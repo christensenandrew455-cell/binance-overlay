@@ -57,6 +57,14 @@ internal object BtcRawHistory {
     }
 }
 
+internal object MultiCoinRawHistory {
+    // Internal export selector, never sent to Kalshi as a series ticker.
+    const val SELECTOR="ETH_SOL_XRP_RAW"
+    const val TITLE="ETH/SOL/XRP 100-day raw Kalshi history (UTC)"
+    val SERIES=listOf("KXETH15M","KXSOL15M","KXXRP15M")
+    fun closes(now:Instant):LongRange = BtcRawHistory.closes(now)
+}
+
 internal object TenDayCoins {
     fun closes(now:Instant):LongRange {
         val midnight=now.truncatedTo(java.time.temporal.ChronoUnit.DAYS).epochSecond
@@ -280,8 +288,11 @@ internal class KalshiRawHistoryExport {
         }
     }
     fun export(series:String?,first:Long,last:Long,destination:File,cancel:()->Boolean,research:Boolean=false,progress:(String)->Unit):String {
+        val multiRaw=!research&&series==MultiCoinRawHistory.SELECTOR
         val btcRaw=!research&&series==BtcRawHistory.SERIES
+        val raw=btcRaw||multiRaw
         val coins=if(research)KalshiPatternCatalog.monitoredCoins.sorted().map{"KX${it}15M"}
+            else if(multiRaw)MultiCoinRawHistory.SERIES
             else if(series==null)TenDayCoins.series(get("/series?category=Crypto",cancel,progress).getJSONArray("series")) else listOf(series)
         val cutoff=Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond
         // Shared rate gate remains in get(); concurrency hides network latency, not rate limits.
@@ -296,7 +307,7 @@ internal class KalshiRawHistoryExport {
                 try{future.get()}catch(e:ExecutionException){throw (e.cause?:e)}
             progress("Finding markets: 0/${coins.size} coins")
             for(coin in coins)indexes.submit(Callable{
-                index(coin,first,last,cutoff,series==null||btcRaw,stopped,retryNotice)
+                index(coin,first,last,cutoff,series==null||raw,stopped,retryNotice)
             })
             val all=mutableListOf<Indexed>()
             while(all.size<coins.size){
@@ -335,10 +346,10 @@ internal class KalshiRawHistoryExport {
             destination.bufferedWriter().use{out->
                 out.appendLine((listOf("series","market_close_epoch","settlement_epoch","official_result","status")+
                     (14 downTo 1).flatMap{listOf("yes_bid_${it}_c","yes_ask_${it}_c")}+
-                    (if(btcRaw)listOf("market_ticker","raw_market_json","raw_candlesticks_json") else emptyList())).joinToString(","))
+                    (if(raw)listOf("market_ticker","raw_market_json","raw_candlesticks_json") else emptyList())).joinToString(","))
                 for(i in all)for(close in i.missing){
                     if(stopped())error("BACKTEST_CANCELLED")
-                    out.appendLine(Row(i.series,close,null,emptyMap()).csv(btcRaw))
+                    out.appendLine(Row(i.series,close,null,emptyMap()).csv(raw))
                     missing++;processed++
                 }
                 update(true)
@@ -361,7 +372,7 @@ internal class KalshiRawHistoryExport {
                     lastRetry.set(null)
                     inflight--
                     for(row in rows){
-                        out.appendLine(row.csv(btcRaw))
+                        out.appendLine(row.csv(raw))
                         processed++
                         if(row.complete){
                             complete++;completeByCoin[row.series]=(completeByCoin[row.series]?:0)+1
@@ -375,7 +386,7 @@ internal class KalshiRawHistoryExport {
                 check(processed==total){"HISTORY_COUNT_MISMATCH"}
                 update(true)
             }
-            return (if(btcRaw)BtcRawHistory.TITLE+"\nExpected scheduled markets: $total\nRaw market and one-minute candle JSON included; COMPLETE means all 14 interior bid/ask closes, not tick-level coverage.\n" else "")+"Market closes: ${Instant.ofEpochSecond(first)} through ${Instant.ofEpochSecond(last)}\n"+
+            return (if(raw)(if(multiRaw)MultiCoinRawHistory.TITLE else BtcRawHistory.TITLE)+"\nExpected scheduled markets: $total\nRaw market and one-minute candle JSON included; COMPLETE means all 14 interior bid/ask closes, not tick-level coverage.\n" else "")+"Market closes: ${Instant.ofEpochSecond(first)} through ${Instant.ofEpochSecond(last)}\n"+
                 coins.joinToString("\n"){coin->
                     val i=all.single{it.series==coin}
                     "$coin • ${completeByCoin[coin]?:0} complete, ${incompleteByCoin[coin]?:0} incomplete, ${i.missing.size} missing"
