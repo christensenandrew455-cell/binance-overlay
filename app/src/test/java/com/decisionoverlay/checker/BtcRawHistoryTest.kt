@@ -1,0 +1,15 @@
+package com.decisionoverlay.checker
+
+import java.time.Instant
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class BtcRawHistoryTest {
+    @Test fun fullUtcDaysAlwaysHave9600ScheduledMarkets(){
+        val range=BtcRawHistory.closes(Instant.parse("2026-12-04T07:00:00Z"))
+        assertEquals(9600L,(range.last-range.first)/900+1)
+        assertEquals(Instant.parse("2026-08-26T00:15:00Z").epochSecond,range.first)
+        assertEquals(Instant.parse("2026-12-04T00:00:00Z").epochSecond,range.last)
+        assertEquals("KXBTC15M",BtcRawHistory.SERIES)
+    }
+}

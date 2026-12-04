@@ -48,6 +48,15 @@ internal object KalshiHistoryAuth {
     }
 }
 
+internal object BtcRawHistory {
+    const val SERIES="KXBTC15M"
+    const val TITLE="BTC 100-day raw Kalshi history (UTC)"
+    fun closes(now:Instant):LongRange {
+        val end=now.truncatedTo(java.time.temporal.ChronoUnit.DAYS).epochSecond
+        return (end-100L*86400+900)..end
+    }
+}
+
 internal object TenDayCoins {
     fun closes(now:Instant):LongRange {
         val midnight=now.truncatedTo(java.time.temporal.ChronoUnit.DAYS).epochSecond
@@ -89,7 +98,7 @@ internal object KalshiHistoryBatchPlan {
 }
 internal class KalshiRawHistoryExport {
     private val http=OkHttpClient.Builder().callTimeout(30,TimeUnit.SECONDS).followRedirects(false).build()
-    private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean,val settlementEpoch:Long?)
+    private data class Market(val ticker:String,val close:Long,val result:String,val archived:Boolean,val settlementEpoch:Long?,val raw:JSONObject)
     private companion object {
         const val MIN_SPACING=100L
         const val MAX_SPACING=4000L
@@ -174,7 +183,7 @@ internal class KalshiRawHistoryExport {
                 val close=runCatching{Instant.parse(m.getString("close_time")).epochSecond}.getOrNull()?:continue
                 val side=m.optString("result").lowercase(Locale.US)
                 if(close in first..last&&ticker.matches(Regex(Regex.escape(series)+"-[A-Z0-9-]+"))&&side in setOf("yes","no")){
-                    result[ticker]=Market(ticker,close,side,archived,runCatching{Instant.parse(m.getString("settlement_ts")).epochSecond}.getOrNull()?.takeIf{it>=close})
+                    result[ticker]=Market(ticker,close,side,archived,runCatching{Instant.parse(m.getString("settlement_ts")).epochSecond}.getOrNull()?.takeIf{it>=close},m)
                 }
             }
             cursor=r.optString("cursor")
@@ -214,14 +223,17 @@ internal class KalshiRawHistoryExport {
     }
 
     private data class Indexed(val series:String,val selected:List<Market>,val missing:List<Long>)
-    private data class Row(val series:String,val close:Long,val market:Market?,val quotes:Map<Int,Pair<Double,Double>>){
+    private data class Row(val series:String,val close:Long,val market:Market?,val quotes:Map<Int,Pair<Double,Double>>,val candles:JSONArray=JSONArray()){
         val complete get()=market!=null&&quotes.size==14
-        fun csv():String {
+        fun csv(raw:Boolean):String {
             val m=market
             val status=if(m==null)"MISSING_MARKET" else if(complete)"COMPLETE" else "MISSING_OR_INCOMPLETE"
-            return (listOf(series,close,m?.settlementEpoch,m?.result,status)+
+            val base=(listOf(series,close,m?.settlementEpoch,m?.result,status)+
                 (14 downTo 1).flatMap{listOf(quotes[it]?.first,quotes[it]?.second)})
                 .joinToString(","){it?.toString().orEmpty()}
+            if(!raw)return base
+            fun csvCell(value:String)="\""+value.replace("\"","\"\"")+"\""
+            return base+","+listOf(m?.ticker.orEmpty(),m?.raw?.toString().orEmpty(),candles.toString()).joinToString(","){csvCell(it)}
         }
     }
     private data class Job(val path:String,val markets:List<Market>,val archived:Boolean)
@@ -236,12 +248,23 @@ internal class KalshiRawHistoryExport {
         val missing=if(allCoins)(first..last step 900L).filter{it !in byClose} else emptyList()
         return Indexed(series,selected,missing)
     }
+    // Batch requests span multiple markets; retain only this market's own 15-minute window.
+    internal fun rawWindow(candles:JSONArray,close:Long):JSONArray {
+        val result=JSONArray()
+        for(i in 0 until candles.length()){
+            val candle=candles.getJSONObject(i)
+            val end=candle.optLong("end_period_ts",-1)
+            if(end in (close-900)..close)result.put(candle)
+        }
+        return result
+    }
     private fun download(job:Job,cancel:()->Boolean,progress:(String)->Unit):List<Row>{
         val data=get(job.path,cancel,progress)
         if(job.archived){
             val m=job.markets.single()
             require(data.optString("ticker")==m.ticker){"Unexpected historical market ticker"}
-            return listOf(Row(m.ticker.substringBefore("-"),m.close,m,minuteQuotes(data.getJSONArray("candlesticks"),m.close,true)))
+            val candles=data.getJSONArray("candlesticks")
+            return listOf(Row(m.ticker.substringBefore("-"),m.close,m,minuteQuotes(candles,m.close,true),rawWindow(candles,m.close)))
         }
         val expected=job.markets.associateBy{it.ticker}
         val batch=mutableMapOf<String,JSONArray>()
@@ -252,10 +275,12 @@ internal class KalshiRawHistoryExport {
             require(ticker in expected&&batch.put(ticker,entry.getJSONArray("candlesticks"))==null){"Unexpected or duplicate batch market"}
         }
         return job.markets.map{m->
-            Row(m.ticker.substringBefore("-"),m.close,m,minuteQuotes(batch[m.ticker]?:JSONArray(),m.close,false))
+            val candles=batch[m.ticker]?:JSONArray()
+            Row(m.ticker.substringBefore("-"),m.close,m,minuteQuotes(candles,m.close,false),rawWindow(candles,m.close))
         }
     }
     fun export(series:String?,first:Long,last:Long,destination:File,cancel:()->Boolean,research:Boolean=false,progress:(String)->Unit):String {
+        val btcRaw=!research&&series==BtcRawHistory.SERIES
         val coins=if(research)KalshiPatternCatalog.monitoredCoins.sorted().map{"KX${it}15M"}
             else if(series==null)TenDayCoins.series(get("/series?category=Crypto",cancel,progress).getJSONArray("series")) else listOf(series)
         val cutoff=Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond
@@ -271,7 +296,7 @@ internal class KalshiRawHistoryExport {
                 try{future.get()}catch(e:ExecutionException){throw (e.cause?:e)}
             progress("Finding markets: 0/${coins.size} coins")
             for(coin in coins)indexes.submit(Callable{
-                index(coin,first,last,cutoff,series==null,stopped,retryNotice)
+                index(coin,first,last,cutoff,series==null||btcRaw,stopped,retryNotice)
             })
             val all=mutableListOf<Indexed>()
             while(all.size<coins.size){
@@ -309,10 +334,11 @@ internal class KalshiRawHistoryExport {
             }
             destination.bufferedWriter().use{out->
                 out.appendLine((listOf("series","market_close_epoch","settlement_epoch","official_result","status")+
-                    (14 downTo 1).flatMap{listOf("yes_bid_${it}_c","yes_ask_${it}_c")}).joinToString(","))
+                    (14 downTo 1).flatMap{listOf("yes_bid_${it}_c","yes_ask_${it}_c")}+
+                    (if(btcRaw)listOf("market_ticker","raw_market_json","raw_candlesticks_json") else emptyList())).joinToString(","))
                 for(i in all)for(close in i.missing){
                     if(stopped())error("BACKTEST_CANCELLED")
-                    out.appendLine(Row(i.series,close,null,emptyMap()).csv())
+                    out.appendLine(Row(i.series,close,null,emptyMap()).csv(btcRaw))
                     missing++;processed++
                 }
                 update(true)
@@ -335,7 +361,7 @@ internal class KalshiRawHistoryExport {
                     lastRetry.set(null)
                     inflight--
                     for(row in rows){
-                        out.appendLine(row.csv())
+                        out.appendLine(row.csv(btcRaw))
                         processed++
                         if(row.complete){
                             complete++;completeByCoin[row.series]=(completeByCoin[row.series]?:0)+1
@@ -349,7 +375,7 @@ internal class KalshiRawHistoryExport {
                 check(processed==total){"HISTORY_COUNT_MISMATCH"}
                 update(true)
             }
-            return "Market closes: ${Instant.ofEpochSecond(first)} through ${Instant.ofEpochSecond(last)}\n"+
+            return (if(btcRaw)BtcRawHistory.TITLE+"\nExpected scheduled markets: $total\nRaw market and one-minute candle JSON included; COMPLETE means all 14 interior bid/ask closes, not tick-level coverage.\n" else "")+"Market closes: ${Instant.ofEpochSecond(first)} through ${Instant.ofEpochSecond(last)}\n"+
                 coins.joinToString("\n"){coin->
                     val i=all.single{it.series==coin}
                     "$coin • ${completeByCoin[coin]?:0} complete, ${incompleteByCoin[coin]?:0} incomplete, ${i.missing.size} missing"

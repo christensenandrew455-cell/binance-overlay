@@ -299,7 +299,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
 
     private fun saveBacktestReport(results:Boolean=false){
         val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this))?:return
-        val filename=(if(results)"Kalshi-100-day-results-" else "Kalshi-history-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+        val filename=(if(results)"Kalshi-100-day-results-" else "Kalshi-BTC-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -329,67 +329,29 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun backtestPreview(report:String):String = report
     private fun showOvernightBacktest(newExport:Boolean=false){
         val service=KalshiOvernightBacktestService.Companion
-        val existing=if(service.running())null else service.result(this)
+        val existing=if(service.running())null else service.result(this)?.takeIf{it.startsWith(BtcRawHistory.TITLE)}
         val starting=!service.running() && (existing==null || newExport)
         if(starting){
             if(ledger.status().active || authorizingStart){
                 Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
                 return
             }
-            val form=LinearLayout(this).apply{
-                orientation=LinearLayout.VERTICAL
-                setPadding(dp(16),0,dp(16),0)
+            if(!unlocked || authorizingStart || service.running())return
+            val closes=BtcRawHistory.closes(java.time.Instant.now())
+            try {
+                service.launch(this,BtcRawHistory.SERIES,closes.first,closes.last,research=false)
+                showOvernightBacktest()
+                refresh()
+            } catch(e:Exception){
+                Toast.makeText(this,"Could not start Bitcoin raw export: "+(e.message?:"unknown error"),Toast.LENGTH_LONG).show()
             }
-            fun input(prompt:String):EditText {
-                form.addView(label(prompt,14f))
-                return EditText(this).also{it.isSingleLine=true;form.addView(it)}
-            }
-            val ticker=input("15-minute series (for example, KXBTC15M)")
-            val from=input("First UTC date (YYYY-MM-DD)")
-            val through=input("Last UTC date (YYYY-MM-DD)")
-            val dialog=AlertDialog.Builder(this).setTitle("Historical backtest")
-                .setMessage("100-DAY TEST: all nine coins, four new candidates, current cash balance, daily results. Custom run exports raw data only.")
-                .setView(form).setNegativeButton("Cancel",null).setPositiveButton("100-DAY TEST",null)
-                .setNeutralButton("Custom run",null).create()
-            dialog.setOnShowListener{
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
-                    if(!unlocked || authorizingStart || ledger.status().active || service.running())return@setOnClickListener
-                    val closes=KalshiCandidateBacktest.closes(java.time.Instant.now())
-                    try {
-                        service.launch(this,null,closes.first,closes.last,research=true)
-                        dialog.dismiss()
-                        showOvernightBacktest()
-                        refresh()
-                    } catch(e:Exception){Toast.makeText(this,"Could not start backtest",Toast.LENGTH_LONG).show()}
-                }
-                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener{
-                    val series=ticker.text.toString().trim().uppercase(java.util.Locale.US)
-                    if(!series.matches(Regex("KX[A-Z0-9]{1,16}15M"))){ticker.error="Enter a 15-minute series ticker";return@setOnClickListener}
-                    val start=runCatching{java.time.LocalDate.parse(from.text.toString().trim())}.getOrNull()
-                    val end=runCatching{java.time.LocalDate.parse(through.text.toString().trim())}.getOrNull()
-                    if(start==null){from.error="Use YYYY-MM-DD";return@setOnClickListener}
-                    if(end==null || end<start || end>java.time.LocalDate.now(java.time.ZoneOffset.UTC)){
-                        through.error="Choose a date from the first date through today";return@setOnClickListener
-                    }
-                    if(!unlocked || authorizingStart || ledger.status().active || service.running())return@setOnClickListener
-                    try{
-                        val first=start.atStartOfDay(java.time.ZoneOffset.UTC).toEpochSecond()
-                        val last=end.plusDays(1).atStartOfDay(java.time.ZoneOffset.UTC).toEpochSecond()-1
-                        service.launch(this,series,first,minOf(last,java.time.Instant.now().epochSecond))
-                        dialog.dismiss()
-                        showOvernightBacktest()
-                        refresh()
-                    }catch(e:Exception){Toast.makeText(this,"Could not start backtest",Toast.LENGTH_LONG).show()}
-                }
-            }
-            dialog.show()
             return
         }
         val panel=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("Kalshi historical market quotes",16f))
+        panel.addView(label("Bitcoin • 100 full UTC days • raw Kalshi data",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -398,6 +360,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val download=button("DOWNLOAD"){if(resultText!=null)saveBacktestReport()}
         download.isEnabled=existing!=null
         panel.addView(download)
+        panel.addView(button("STOP BACKTEST"){service.cancel()})
         val downloadResults=button("DOWNLOAD RESULTS"){if(resultText!=null)saveBacktestReport(results=true)}
         downloadResults.visibility=if(existing!=null&&service.resultsFile(this)!=null)android.view.View.VISIBLE else android.view.View.GONE
         panel.addView(downloadResults)
@@ -411,7 +374,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 if(!dialog.isShowing || isFinishing || isDestroyed)return
                 if(!service.running()){
                     val saved=service.result(this@KalshiTradingDashboardActivity)
-                    if(saved!=null && service.progress(this@KalshiTradingDashboardActivity).startsWith("CSV saved")){
+                    if(saved!=null && saved.startsWith(BtcRawHistory.TITLE) && service.progress(this@KalshiTradingDashboardActivity).startsWith("CSV saved")){
                         resultText=saved;report.text=backtestPreview(saved);download.isEnabled=true
                         downloadResults.visibility=if(service.resultsFile(this@KalshiTradingDashboardActivity)!=null)android.view.View.VISIBLE else android.view.View.GONE
                         scroll.scrollTo(0,0)
