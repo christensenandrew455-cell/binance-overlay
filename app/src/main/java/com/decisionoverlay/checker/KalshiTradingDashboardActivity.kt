@@ -299,7 +299,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
 
     private fun saveBacktestReport(results:Boolean=false){
         val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this))?:return
-        val filename=(if(results)"Kalshi-100-day-results-" else "Kalshi-BTC-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+        val filename=(if(results)"Kalshi-100-day-results-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -329,7 +329,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun backtestPreview(report:String):String = report
     private fun showOvernightBacktest(newExport:Boolean=false){
         val service=KalshiOvernightBacktestService.Companion
-        val existing=if(service.running())null else service.result(this)?.takeIf{it.startsWith(BtcRawHistory.TITLE)}
+        val existing=if(service.running())null else service.result(this)?.takeIf{it.startsWith(MultiCoinRawHistory.TITLE)}
         val starting=!service.running() && (existing==null || newExport)
         if(starting){
             if(ledger.status().active || authorizingStart){
@@ -337,13 +337,13 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 return
             }
             if(!unlocked || authorizingStart || service.running())return
-            val closes=BtcRawHistory.closes(java.time.Instant.now())
+            val closes=MultiCoinRawHistory.closes(java.time.Instant.now())
             try {
-                service.launch(this,BtcRawHistory.SERIES,closes.first,closes.last,research=false)
+                service.launch(this,MultiCoinRawHistory.SELECTOR,closes.first,closes.last,research=false)
                 showOvernightBacktest()
                 refresh()
             } catch(e:Exception){
-                Toast.makeText(this,"Could not start Bitcoin raw export: "+(e.message?:"unknown error"),Toast.LENGTH_LONG).show()
+                Toast.makeText(this,"Could not start ETH/SOL/XRP raw export: "+(e.message?:"unknown error"),Toast.LENGTH_LONG).show()
             }
             return
         }
@@ -351,7 +351,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("Bitcoin • 100 full UTC days • raw Kalshi data",16f))
+        panel.addView(label("ETH, SOL, XRP • 100 full UTC days each • raw Kalshi data",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -374,7 +374,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 if(!dialog.isShowing || isFinishing || isDestroyed)return
                 if(!service.running()){
                     val saved=service.result(this@KalshiTradingDashboardActivity)
-                    if(saved!=null && saved.startsWith(BtcRawHistory.TITLE) && service.progress(this@KalshiTradingDashboardActivity).startsWith("CSV saved")){
+                    if(saved!=null && saved.startsWith(MultiCoinRawHistory.TITLE) && service.progress(this@KalshiTradingDashboardActivity).startsWith("CSV saved")){
                         resultText=saved;report.text=backtestPreview(saved);download.isEnabled=true
                         downloadResults.visibility=if(service.resultsFile(this@KalshiTradingDashboardActivity)!=null)android.view.View.VISIBLE else android.view.View.GONE
                         scroll.scrollTo(0,0)
