@@ -164,7 +164,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     /** Ask for the Vercel `PASSWORD` on every Start, never persist it on the phone. */
     private fun startDirect() {
         if(!unlocked || isFinishing || authorizingStart || checkingBalance || KalshiPhoneTradingService.isWorkerRunning() ||
-            ledger.status().active || ledger.status().locked || KalshiOvernightBacktestService.running()) return
+            ledger.status().active || ledger.status().locked || KalshiOvernightBacktestService.running() || KalshiMicroExperimentService.running()) return
         val field=EditText(this).apply {
             inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             hint="Trading password"
@@ -193,7 +193,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                             return@runOnUiThread
                         }
                         authorizingStart=false
-                        if(attempt.isSuccess) {
+                        if(attempt.isSuccess && !KalshiMicroExperimentService.running() && !KalshiOvernightBacktestService.running()) {
                             command(KalshiPhoneTradingService.ACTION_START)
                         } else {
                             val error=attempt.exceptionOrNull()?.message.orEmpty()
@@ -300,11 +300,14 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun saveBacktestReport(results:Boolean=false){
         val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this))?:return
         val filename=(if(results)"Kalshi-100-day-results-" else "Kalshi-history-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+        saveExport(source,filename,"text/csv")
+    }
+    private fun saveExport(source:java.io.File,filename:String,mime:String){
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
                     put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
-                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE,mime)
                     put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS)
                     put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
                 }
@@ -326,13 +329,49 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
+    private fun showMicroExperiment(){
+        if(!unlocked)return
+        val svc=KalshiMicroExperimentService.Companion
+        val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
+        panel.addView(label("PAPER ONLY · $1 simulated wallet · 10¢ max per entry · 8 hours",14f))
+        val progress=label("",13f);panel.addView(progress)
+        val report=label("",12f).apply{setTextIsSelectable(true)}
+        panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(260)))
+        val start=button("RUN PAPER EXPERIMENT"){
+            if(!unlocked||authorizingStart||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()||KalshiOvernightBacktestService.running()||svc.running())return@button
+            try{svc.launch(this);refresh()}catch(e:Exception){Toast.makeText(this,"Unable to start experiment",Toast.LENGTH_LONG).show()}
+        };panel.addView(start)
+        val stop=button("STOP EXPERIMENT"){svc.cancel()};panel.addView(stop)
+        val download=button("DOWNLOAD REPORT"){
+            if(!svc.running())svc.reportFile(this)?.let{saveExport(it,"Kalshi-paper-report-"+System.currentTimeMillis()+".txt","text/plain")}
+        };panel.addView(download)
+        val raw=button("DOWNLOAD RAW DATA"){
+            if(!svc.running())svc.rawFile(this)?.let{saveExport(it,"Kalshi-paper-events-"+System.currentTimeMillis()+".ndjson","application/x-ndjson")}
+        };panel.addView(raw)
+        val dialog=AlertDialog.Builder(this).setTitle("SUB-CENT EXPERIMENT").setView(panel).setNegativeButton("Close",null).create()
+        val poll=object:Runnable{
+            override fun run(){
+                if(!dialog.isShowing||isFinishing||isDestroyed)return
+                val running=svc.running()
+                progress.text=if(running)"RUNNING · "+svc.progress(this@KalshiTradingDashboardActivity) else svc.progress(this@KalshiTradingDashboardActivity)
+                report.text=runCatching{svc.reportFile(this@KalshiTradingDashboardActivity)?.readText()}.getOrNull()?:"No report yet."
+                start.isEnabled=!running&&!authorizingStart&&!ledger.status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!KalshiOvernightBacktestService.running()
+                stop.isEnabled=running
+                download.isEnabled=!running&&svc.reportFile(this@KalshiTradingDashboardActivity)!=null
+                raw.isEnabled=!running&&svc.rawFile(this@KalshiTradingDashboardActivity)!=null
+                handler.postDelayed(this,1000)
+            }
+        }
+        dialog.setOnDismissListener{handler.removeCallbacks(poll)}
+        dialog.show();handler.post(poll)
+    }
     private fun backtestPreview(report:String):String = report
     private fun showOvernightBacktest(newExport:Boolean=false){
         val service=KalshiOvernightBacktestService.Companion
         val existing=if(service.running())null else service.result(this)
         val starting=!service.running() && (existing==null || newExport)
         if(starting){
-            if(ledger.status().active || authorizingStart){
+            if(ledger.status().active || authorizingStart || KalshiMicroExperimentService.running()){
                 Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
                 return
             }
@@ -353,7 +392,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 .setNeutralButton("Custom run",null).create()
             dialog.setOnShowListener{
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
-                    if(!unlocked || authorizingStart || ledger.status().active || service.running())return@setOnClickListener
+                    if(!unlocked || authorizingStart || ledger.status().active || service.running() || KalshiMicroExperimentService.running())return@setOnClickListener
                     val closes=KalshiCandidateBacktest.closes(java.time.Instant.now())
                     try {
                         service.launch(this,null,closes.first,closes.last,research=true)
@@ -371,7 +410,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                     if(end==null || end<start || end>java.time.LocalDate.now(java.time.ZoneOffset.UTC)){
                         through.error="Choose a date from the first date through today";return@setOnClickListener
                     }
-                    if(!unlocked || authorizingStart || ledger.status().active || service.running())return@setOnClickListener
+                    if(!unlocked || authorizingStart || ledger.status().active || service.running() || KalshiMicroExperimentService.running())return@setOnClickListener
                     try{
                         val first=start.atStartOfDay(java.time.ZoneOffset.UTC).toEpochSecond()
                         val last=end.plusDays(1).atStartOfDay(java.time.ZoneOffset.UTC).toEpochSecond()-1
@@ -447,6 +486,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         startButton=button("START") { startDirect() }
         stopButton=button("STOP") {
             KalshiOvernightBacktestService.cancel()
+            KalshiMicroExperimentService.cancel()
             startRequestId++
             authorizingStart=false
             KalshiPhoneApi(this).clearSession()
@@ -460,6 +500,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             it.visibility=android.view.View.GONE;content.addView(it)
         }
         content.addView(button("BACKTEST") { showOvernightBacktest() })
+        content.addView(button("START EXPERIMENT") { showMicroExperiment() })
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
         gainLabel=label("MONEY MADE —",13f,green).also{content.addView(it)}
         gainBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
@@ -585,7 +626,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val budget=if(s.wager>0 && s.equity!=null && s.cash!=null)
             minOf(s.wager,s.equity*30L/100L,s.cash,60000L) else null
         wager.text="MAX TRADE AMOUNT  "+(budget?.let{money(it)}?:"—")
-        startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
+        startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()&&!KalshiMicroExperimentService.running()
         stopButton.isEnabled=true
         recoveryButton.visibility=if(!s.active && !KalshiPhoneTradingService.isWorkerRunning() && ledger.hasUnresolvedPattern() && ledger.recoveryTargets().isNotEmpty()) android.view.View.VISIBLE else android.view.View.GONE
         recoveryButton.isEnabled=!checkingBalance&&!authorizingStart
