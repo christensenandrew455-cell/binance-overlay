@@ -69,7 +69,7 @@ class KalshiMicroExperimentService:Service(){
     }
     private data class Market(val ticker:String,val close:Long)
     private fun find(coin:String,close:Long,run:Run):Market? {
-        val path="/markets?series_ticker=KX${coin}15M&limit=100&min_close_ts=${close/1000}&max_close_ts=${close/1000}"
+        val path="/markets?series_ticker=KX${coin}15M&limit=100&min_close_ts=${close/1000-1}&max_close_ts=${close/1000+1}"
         val call=http.newCall(KalshiHistoryAuth.request(path))
         run.calls.add(call)
         try{
@@ -114,6 +114,8 @@ class KalshiMicroExperimentService:Service(){
         var bytes=0L
         var observations=0L
         var windows=0
+        var interrupted=0
+        var missing=0
         var reason="8-hour limit reached"
         var engine:KalshiMicroPaper?=null
         val ledger=KalshiPhoneLedger(this)
@@ -127,7 +129,7 @@ class KalshiMicroExperimentService:Service(){
         fun save(){
             writer?.flush()
             val temp=File(filesDir,"micro-paper-report.tmp")
-            temp.writeText("Markets streamed: $windows | Book updates: $observations\n"+(engine?.report()?:"No observations")+"\n")
+            temp.writeText("Streams ended: $windows | Interrupted: $interrupted | Missing discoveries: $missing | Book updates: $observations\n"+(engine?.report()?:"No observations")+"\n")
             if(!temp.renameTo(report))error("REPORT_SAVE_FAILED")
         }
         try{
@@ -144,14 +146,14 @@ class KalshiMicroExperimentService:Service(){
                 val now=System.currentTimeMillis()
                 val close=(now/900000+1)*900000
                 val until=close-180000-now
-                if(until>0){status("PAPER ONLY · waiting for final two minutes");pause(until,run,deadline)}
+                if(until>0){status("PAPER ONLY · waiting for final two minutes · $windows streams · $observations updates");pause(until,run,deadline)}
                 if(run.stop.get()||SystemClock.elapsedRealtime()>=deadline)break
                 if(System.currentTimeMillis()>=close-3000){pause((close+1000-System.currentTimeMillis()).coerceAtLeast(1),run,deadline);continue}
                 val group=mutableListOf<Market>()
                 for(coin in KalshiPatternCatalog.monitoredCoins.sorted()){
                     if(run.stop.get())break
-                    try{find(coin,close,run)?.let{group.add(it)}}
-                    catch(e:Exception){synchronized(lock){write(JSONObject().put("type","discovery_failure").put("coin",coin).put("at",System.currentTimeMillis()))}}
+                    try{val found=find(coin,close,run);if(found==null)missing++ else group.add(found)}
+                    catch(e:Exception){missing++;synchronized(lock){write(JSONObject().put("type","discovery_failure").put("coin",coin).put("at",System.currentTimeMillis()))}}
                     pause(200,run,deadline)
                 }
                 if(run.stop.get())break
@@ -196,7 +198,7 @@ class KalshiMicroExperimentService:Service(){
                     }catch(e:Exception){ending="stream_interrupted"}
                     finally{
                         call?.let{run.calls.remove(it);it.cancel()}
-                        synchronized(lock){latest.remove(m.ticker);model.expire(m.ticker,ending);windows++
+                        synchronized(lock){latest.remove(m.ticker);model.expire(m.ticker,ending);windows++;if(ending!="market_close"&&System.currentTimeMillis()<m.close)interrupted++
                             write(JSONObject().put("type","stream_end").put("ticker",m.ticker).put("reason",ending).put("at",System.currentTimeMillis()))}
                     }
                 }}
