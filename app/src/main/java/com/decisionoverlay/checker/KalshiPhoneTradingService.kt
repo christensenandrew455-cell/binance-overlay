@@ -174,6 +174,9 @@ class KalshiPhoneTradingService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_CONNECT, ACTION_START -> {
+                if(intent.action==ACTION_START && KalshiMicroExperimentService.running()){
+                    stopSelf(startId);return START_NOT_STICKY
+                }
                 if (workerAlive.getAndSet(true)) return START_NOT_STICKY
                 stopped.set(false)
                 foreground(preparingNotification())
@@ -189,6 +192,7 @@ class KalshiPhoneTradingService : Service() {
                         ledger.connectionVerified(funds)
                         if(command==ACTION_CONNECT) return@Thread
                         if(command==ACTION_START) {
+                            if(KalshiMicroExperimentService.running())return@Thread
                             if(!api.hasSession()) {
                                 ledger.connectionFailed("TRADING_PASSWORD_REQUIRED")
                                 return@Thread

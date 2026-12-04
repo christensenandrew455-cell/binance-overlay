@@ -30,7 +30,7 @@ class KalshiOvernightBacktestService:Service(){
         fun cancel()=synchronized(lock){active?.set(true)}
         fun launch(context:Context,series:String?,first:Long,last:Long,research:Boolean=false){
             synchronized(lock){
-                if(active!=null)return
+                if(active!=null||KalshiMicroExperimentService.running())return
                 active=AtomicBoolean(false)
                 try {
                     val intent=Intent(context,KalshiOvernightBacktestService::class.java)

@@ -447,6 +447,13 @@ module.exports=async function handler(req,res){
       const record=await gateway.exit({kalshi,position,quote:q,attempt:body.attempt});
       return res.status(200).json({receipt:record.receipt,token:patternProof(req,"receipt",record)});
     }
+    // History-scope token cannot authorize trading. Research receives market data only.
+    if(action==="micro_stream") {
+      authenticate(req,"kalshi-history-v1");
+      if(!patternSchedule.coinForTicker(body.ticker))return reject(res,400,"INVALID_PATTERN_MARKET");
+      const {streamQuotes}=require("../lib/kalshi-quote-stream");
+      return await streamQuotes(req,res,body.ticker,wsAuthHeaders(),()=>authenticate(req,"kalshi-history-v1"),true);
+    }
     if(action==="pattern_stream") {
       authenticate(req);
       if(!patternSchedule.coinForTicker(body.ticker))return reject(res,400,"INVALID_PATTERN_MARKET");

@@ -41,6 +41,12 @@ internal object KalshiHistoryAuth {
         token=t
         expiresAt=expiry
     }
+    @Synchronized fun microStream(ticker:String):Request {
+        require(KalshiPatternCatalog.coinFor(ticker)!=null)
+        if(token!=null&&System.currentTimeMillis()>=expiresAt-240_000L)authorize()
+        return post(JSONObject().put("action","micro_stream").put("ticker",ticker),
+            token?:error("HISTORY_AUTH_REQUIRED"))
+    }
     @Synchronized fun request(path:String):Request {
         if(token!=null&&System.currentTimeMillis()>=expiresAt-60_000L)authorize()
         val t=token?:error("HISTORY_AUTH_REQUIRED")
