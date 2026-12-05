@@ -242,11 +242,11 @@ internal class KalshiPatternLiveWorker(
         range.exitChecks++
         val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
         if(q==null){
-            range.missing++
+            range.reject("NO_HELD_SIDE_BID")
             alert("No fresh executable bid for ${p.market.ticker}; position remains open.")
             return
         }
-        if(System.currentTimeMillis()-q.quote.observedAt.toEpochMilli() !in 0L..6000L){range.missing++;return}
+        if(System.currentTimeMillis()-q.quote.observedAt.toEpochMilli() !in 0L..6000L){range.reject("PHONE_STALE_QUOTE");return}
         range.addHeldBid(p.rule.side,q.quote.bid(p.rule.side))
         KalshiPhoneTradingService.recordPositionQuote(p.market.ticker,q.quote.bid("YES"),q.quote.bid("NO"),
             q.quote.observedAt.toEpochMilli(),p.market.close.toEpochMilli())
@@ -455,11 +455,20 @@ internal class KalshiPatternLiveWorker(
         ranges.values.forEach{it.entryChecks++}
         val batch=api.patternSamples(list,0L,direct=true)
         val fresh=batch.samples.filter{System.currentTimeMillis()-it.quote.observedAt.toEpochMilli() in 0L..6000L}
-        for(m in list)if(fresh.none{it.quote.market==m.ticker})ranges.getValue(m.ticker).missing++
+        for(m in list)if(fresh.none{it.quote.market==m.ticker}){
+            val d=batch.diagnostics
+            val reason=if(batch.samples.any{it.quote.market==m.ticker})"PHONE_STALE_QUOTE"
+                else d?.optJSONObject("rejections")?.optString(m.ticker)?.takeIf{it.isNotBlank()}
+                    ?:d?.optString("reason")?.takeIf{it.isNotBlank()&&it!="OK"}
+                    ?:"NO_SAMPLE"
+            ranges.getValue(m.ticker).reject(reason)
+        }
         for(s in fresh){
             val m=list.singleOrNull{it.ticker==s.quote.market}?:continue
-            if(s.quote.observedAt.isBefore(m.close.minusSeconds(120))||!s.quote.observedAt.isBefore(m.close))continue
             val range=ranges.getValue(m.ticker)
+            if(s.quote.observedAt.isBefore(m.close.minusSeconds(120))||!s.quote.observedAt.isBefore(m.close)){
+                range.reject("OUTSIDE_MARKET_WINDOW");continue
+            }
             range.addAsks(s.quote.ask("YES"),s.quote.ask("NO"))
             val anchors=reversalAnchors.getOrPut(m.ticker){HashMap()}
             for(side in listOf("YES","NO")){

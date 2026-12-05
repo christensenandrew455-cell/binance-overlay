@@ -215,7 +215,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         if(markets.isEmpty())return PatternBatch(emptyList(),null)
         require(markets.size<=9 && targetMs%60_000L==0L)
         val response=call(JSONObject().put("action",if(direct)"pattern_live_samples" else "pattern_samples")
-            .put("targetMs",targetMs).put("markets",JSONArray(markets.map{it.proof})))
+            .put("targetMs",targetMs).put("allowOneSided",direct).put("markets",JSONArray(markets.map{it.proof})))
         val array=response.getJSONArray("samples")
         val samples=(0 until array.length()).map { i ->
             val j=array.getJSONObject(i)
@@ -225,7 +225,10 @@ internal class KalshiPhoneApi(private val context: Context) {
             val bid=BigDecimal(j.getInt("yesBid")).movePointLeft(2)
             val ask=BigDecimal(j.getInt("yesAsk")).movePointLeft(2)
             val proof=j.getString("proof")
-            require(proof.length in 40..8192 && bid>BigDecimal.ZERO && ask<BigDecimal(100) && bid<ask)
+            require(proof.length in 40..8192 && bid<ask &&
+                if(direct) bid>=BigDecimal.ZERO && ask<=BigDecimal(100) &&
+                    (bid>BigDecimal.ZERO || ask<BigDecimal(100))
+                else bid>BigDecimal.ZERO && ask<BigDecimal(100))
             PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(j.getLong("observedAt")),bid,ask),proof,close)
         }.also { require(it.map{q->q.quote.market}.distinct().size==it.size) }
         return PatternBatch(samples,response.optJSONObject("diagnostics"))

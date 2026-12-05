@@ -21,3 +21,11 @@ test("25-cent budget can buy a 20c contract including fee reserve",()=>{
  assert.equal(conservativeBudget({...b,limitUnits:2000}).maxCount,1);
  assert.equal(conservativeBudget({...b,limitUnits:2400}).maxCount,0);
 });
+
+test("one-sided signed evidence can only buy the real executable ask",()=>{
+ assert.equal(directEvidence(q(100000,9000,10000),q(50000,8000,10000),RULE_ID,true).limitUnits,2000);
+ assert.equal(directEvidence(q(100000,0,1000),q(50000,0,2000),RULE_ID,false).limitUnits,2000);
+ assert.equal(directEvidence(q(100000,0,1000),q(50000,8000,10000),RULE_ID,false),null);
+ assert.equal(directEvidence(q(100000,9000,10000),q(50000,0,2000),RULE_ID,true),null);
+ assert.equal(directEvidence(q(100000,9000,10000),q(50000,0,10000),RULE_ID,true),null);
+});

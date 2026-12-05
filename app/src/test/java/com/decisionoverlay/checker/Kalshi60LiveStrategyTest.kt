@@ -20,6 +20,12 @@ class Kalshi60LiveStrategyTest {
         assertTrue(Kalshi60LiveStrategy.matches(market,close,prior,q(50,"81","82")).isEmpty())
         assertTrue(Kalshi60LiveStrategy.matches(market,close,entry,entry).isEmpty())
     }
+    @Test fun oneSidedAskIsTradableButMissingAskIsNot(){
+        assertEquals("NO",Kalshi60LiveStrategy.matches(market,close,q(100,"90","100"),q(50,"80","100")).single().side)
+        assertEquals("YES",Kalshi60LiveStrategy.matches(market,close,q(100,"0","10"),q(50,"0","20")).single().side)
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,q(100,"0","10"),q(50,"80","100")).isEmpty())
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,q(100,"90","100"),q(50,"0","20")).isEmpty())
+    }
     @Test fun fixedStopFromActualFillAndNoTakeProfit(){
         val r=Kalshi60LiveStrategy.matches(market,close,q(100,"90","91"),q(50,"80","81")).single()
         val p=KalshiPatternCatalog.PaperPosition(r,market,BigDecimal(22))

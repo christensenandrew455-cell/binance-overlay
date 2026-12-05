@@ -365,6 +365,8 @@ module.exports=async function handler(req,res){
     if(action==="pattern_samples"||action==="pattern_live_samples"){
       authenticate(req);
       const direct=action==="pattern_live_samples";
+      // Explicit opt-in keeps installed older clients compatible during rollout.
+      const partial=direct&&body.allowOneSided===true;
       if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>9)
         return reject(res,400,"INVALID_PATTERN_MARKETS");
       const claims=body.markets.map(t=>readPatternProof(req,t,"market"));
@@ -392,17 +394,28 @@ module.exports=async function handler(req,res){
       const observationReason=direct?(observedAt-started>2000?"STALE_BOOK":null):timing.observationReason(target,started,observedAt);
       if(observationReason)return res.status(200).json({samples:[],diagnostics:{...diagnostics,reason:observationReason}});
       const samples=[];
-      const missing=[],empty=[];
+      const missing=[],empty=[],rejections={};
       for(const m of claims){
         const matches=result.orderbooks.filter(b=>b.ticker===m.ticker);
-        if(matches.length!==1||observedAt>=Date.parse(m.closeTime)){missing.push(m.ticker);continue;}
+        if(matches.length!==1||observedAt>=Date.parse(m.closeTime)){
+          missing.push(m.ticker);
+          rejections[m.ticker]=observedAt>=Date.parse(m.closeTime)?"MARKET_CLOSED":matches.length===0?"MISSING_BOOK":"DUPLICATE_BOOK";
+          continue;
+        }
         let q;
-        try{q=gateway.bookSample(matches[0].orderbook_fp);}catch{q=null;}
+        if(partial){
+          const parsed=gateway.liveBookSample(matches[0].orderbook_fp);
+          q=parsed.quote;
+          if(!q)rejections[m.ticker]=parsed.reason;
+        }else{
+          try{q=gateway.bookSample(matches[0].orderbook_fp);}catch{q=null;}
+          if(!q)rejections[m.ticker]="TWO_SIDED_BOOK_UNAVAILABLE";
+        }
         if(!q){empty.push(m.ticker);continue;}
         const sample={ticker:m.ticker,closeTime:m.closeTime,exchangeIndex:m.exchangeIndex,observedAt,...q};
         samples.push({...sample,proof:patternProof(req,"quote",sample)});
       }
-      return res.status(200).json({samples,diagnostics:{...diagnostics,reason:"OK",accepted:samples.length,missing,empty}});
+      return res.status(200).json({samples,diagnostics:{...diagnostics,reason:"OK",accepted:samples.length,missing,empty,rejections}});
     }
     if(action==="pattern_funding_plan"||action==="pattern_funding_submit"||action==="pattern_funding_status"){
       authenticate(req);
