@@ -69,3 +69,10 @@ test("three-cent tolerance stays within bounds and preserves valid observed extr
  const budget=conservativeBudget({equityCents:100000,cashCents:100000,exchangeCashCents:100000,anchorCents:100000,wagerCents:30000,openExposureCents:0,limitUnits:executionLimit(5000,"BUY")});
  a.ok(budget.maxCount*6300<=budget.budgetCents*100);
 });
+
+ test("manual stake is user-defined, never rounded up to a whole contract or capped by equity percentage",()=>{
+ const b={equityCents:10000,cashCents:10000,exchangeCashCents:10000,anchorCents:10000,openExposureCents:0,limitUnits:6000,manual:true};
+ a.deepEqual(conservativeBudget({...b,wagerCents:30}),{locked:false,budgetCents:30,maxCount:0});
+ a.equal(conservativeBudget({...b,wagerCents:6000}).budgetCents,6000);
+ a.equal(conservativeBudget({...b,wagerCents:12000}).budgetCents,10000);
+ });

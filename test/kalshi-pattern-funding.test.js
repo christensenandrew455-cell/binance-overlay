@@ -54,3 +54,9 @@ test("total account balance remains distinct from the trade budget and shard cas
  assert.equal(p.state,"ready");assert.equal(p.equityCents,13240);
  assert.equal(p.cashCents,13240);assert.equal(p.budgetCents,3972);assert.equal(p.localCents,3972);
 });
+
+ test("manual funding uses the chosen stake, bounded by actual cash",()=>{
+ assert.equal(planFunding({...input,wager:30,manual:true}).budgetCents,30);
+ assert.equal(planFunding({...input,wager:9000,manual:true}).budgetCents,9000);
+ assert.equal(planFunding({...input,wager:999999,manual:true}).budgetCents,total.cashCents);
+ });

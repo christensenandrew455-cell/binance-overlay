@@ -32,6 +32,19 @@ class Kalshi60LiveStrategyTest {
         assertNull(custom.observe(q(130,"63","64")))
         assertEquals("trailing_stop",custom.observe(q(120,"62","63")))
         assertEquals(3000L,Kalshi60LiveStrategy.stake(10000))
+        assertEquals(30L,Kalshi60LiveStrategy.stake(100))
+        assertEquals(0L,Kalshi60LiveStrategy.stake(1))
+    }
+    @Test fun compoundOnlyNetRealizedPnl(){
+        val start=100L
+        val won=Kalshi60LiveStrategy.balanceAfterTrade(start,100L)
+        assertEquals(200L,won)
+        assertEquals(60L,Kalshi60LiveStrategy.stake(won))
+        val lost=Kalshi60LiveStrategy.balanceAfterTrade(won,-50L)
+        assertEquals(150L,lost)
+        assertEquals(45L,Kalshi60LiveStrategy.stake(lost))
+        assertEquals(150L,Kalshi60LiveStrategy.balanceAfterTrade(lost,0L))
+        assertEquals(0L,Kalshi60LiveStrategy.balanceAfterTrade(lost,-200L))
     }
     private fun KalshiCatalogPosition(r:KalshiPatternCatalog.Rule)=KalshiPatternCatalog.PaperPosition(r,market,BigDecimal(60))
 }
