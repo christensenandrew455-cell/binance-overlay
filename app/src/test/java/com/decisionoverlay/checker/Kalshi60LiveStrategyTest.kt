@@ -32,6 +32,8 @@ class Kalshi60LiveStrategyTest {
         assertNull(custom.observe(q(130,"63","64")))
         assertEquals("trailing_stop",custom.observe(q(120,"62","63")))
         assertEquals(3000L,Kalshi60LiveStrategy.stake(10000))
+        assertEquals(30L,Kalshi60LiveStrategy.stake(100))
+        assertEquals(0L,Kalshi60LiveStrategy.stake(1))
     }
     private fun KalshiCatalogPosition(r:KalshiPatternCatalog.Rule)=KalshiPatternCatalog.PaperPosition(r,market,BigDecimal(60))
 }

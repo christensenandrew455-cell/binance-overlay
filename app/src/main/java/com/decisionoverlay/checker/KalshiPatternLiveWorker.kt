@@ -228,7 +228,7 @@ internal class KalshiPatternLiveWorker(
         val equity=s.equity?:return 0L
         val cash=s.cash?:return 0L
         if(wager==null||s.anchor<=0L||equity<=s.anchor/2L)return 0L
-        return minOf(s.wager,equity*30L/100L,cash)
+        return minOf(s.wager,cash).takeIf{it>=70L}?:0L
     }
     private fun funded(m:KalshiPhoneApi.PatternMarket,now:Long):Boolean {
         val f=fundedShards[m.exchangeIndex]?:return false

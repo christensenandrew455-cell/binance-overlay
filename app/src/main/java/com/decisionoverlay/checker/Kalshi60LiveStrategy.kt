@@ -9,7 +9,7 @@ internal object Kalshi60LiveStrategy {
     const val RULE_ID = 60
     const val DEFAULT_TRAIL = 5
     fun stake(balanceCents:Long):Long {
-        require(balanceCents in 0L..1_000_000_000L)
+        require(balanceCents in 0L..9_007_199_254_740_991L)
         return balanceCents*30L/100L
     }
     fun matches(market:String, close:Instant, q:KalshiPatternCatalog.Quote, trail:Int):List<KalshiPatternCatalog.Rule> {

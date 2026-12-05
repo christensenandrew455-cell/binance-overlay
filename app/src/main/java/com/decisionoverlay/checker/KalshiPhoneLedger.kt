@@ -17,7 +17,7 @@ internal class KalshiPhoneLedger(context: Context) :
     fun liveTrail():Int=livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)
     @Synchronized fun saveLiveSettings(balance:Long,trail:Int){
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
-        require(balance in 234L..1_000_000_000L && trail in 1..30)
+        require(balance in 1L..9_007_199_254_740_991L && trail in 1..30)
         check(livePrefs.edit().putLong("balanceCents",balance).putInt("trailCents",trail).commit())
     }
     override fun onCreate(db: SQLiteDatabase) {
@@ -260,14 +260,13 @@ internal class KalshiPhoneLedger(context: Context) :
         }
         val manual=liveBalance()
         if(manual<=0L)return "Set trading balance first"
-        if(manual>funds.equityCents)return "Trading balance exceeds verified account equity"
         val anchor=if(s.anchor == 0L) funds.equityCents else s.anchor
         val wager=Kalshi60LiveStrategy.stake(manual)
-        if(wager<70L)return "Trading budget cannot cover one contract and fee reserve"
         writableDatabase.execSQL("""UPDATE state SET active=1,anchor=?,wager=?,reason='TRADING_ACTIVE',
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
+        if(wager<70L)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the 60c price and 10c fee reserve.")
         return "ACTIVE"
     }
 
@@ -303,7 +302,7 @@ internal class KalshiPhoneLedger(context: Context) :
             return null
         }
         // Fixed 30% of the user-entered balance until settings are changed while stopped.
-        if(s.wager<=0L || funds.cashCents<70L)return null
+        if(s.wager<70L || funds.cashCents<70L)return null
         return s.wager
     }
 
