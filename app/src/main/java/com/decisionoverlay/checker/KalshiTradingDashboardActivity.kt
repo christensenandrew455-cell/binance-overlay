@@ -164,7 +164,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
     }
     /** Ask for the Vercel `PASSWORD` on every Start, never persist it on the phone. */
-    private fun editLiveSettings(){
+    private fun editLiveSettings(startAfterSave:Boolean=false){
         if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()||authorizingStart)return
         val layout=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(8),dp(20),0)}
         val balanceInput=EditText(this).apply{
@@ -172,29 +172,26 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             hint="Trading balance ($)"
             if(ledger.liveBalance()>0)setText(BigDecimal(ledger.liveBalance()).movePointLeft(2).toPlainString())
         }
-        val trailInput=EditText(this).apply{
-            inputType=InputType.TYPE_CLASS_NUMBER
-            hint="Trailing distance (cents)"
-            setText(ledger.liveTrail().toString())
-        }
-        layout.addView(label("Trading balance ($)",14f));layout.addView(balanceInput)
-        layout.addView(label("Trailing distance (1–30 cents)",14f));layout.addView(trailInput)
-        AlertDialog.Builder(this).setTitle("Live trading settings").setMessage("Set your own balance. Confirmed net profits and losses update it after every closed trade; the next trade uses 30%. Orders cannot exceed available cash.")
+        layout.addView(label("Session balance ($)",14f));layout.addView(balanceInput)
+        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 5% of the running session balance. Fixed 5¢ stop below fill. Orders cannot exceed available cash.")
             .setView(layout).setNegativeButton("Cancel",null)
             .setPositiveButton("Save"){_,_->
                 val result=runCatching{
                     val cents=balanceInput.text.toString().toBigDecimal().movePointRight(2).longValueExact()
-                    val trail=trailInput.text.toString().toInt()
-                    ledger.saveLiveSettings(cents,trail)
+                    ledger.saveLiveSettings(cents)
                 }
-                if(result.isFailure)Toast.makeText(this,"Enter a positive dollar amount (even $0.01) and a 1–30 cent trail while stopped.",Toast.LENGTH_LONG).show()
+                if(result.isFailure)Toast.makeText(this,"Enter a positive dollar amount while stopped.",Toast.LENGTH_LONG).show()
+                else if(startAfterSave)authorizeLiveStart()
                 refresh()
             }.show()
     }
     private fun startDirect() {
         if(!unlocked || isFinishing || authorizingStart || checkingBalance || KalshiPhoneTradingService.isWorkerRunning() ||
             ledger.status().active || ledger.status().locked || KalshiOvernightBacktestService.running()) return
-        if(ledger.liveBalance()<=0L){editLiveSettings();return}
+        editLiveSettings(startAfterSave=true)
+    }
+    private fun authorizeLiveStart(){
+        if(ledger.liveBalance()<=0L)return
         val field=EditText(this).apply {
             inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             hint="Trading password"
@@ -437,7 +434,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         balanceAge=label("BALANCE NOT YET VERIFIED",11f,muted).also{content.addView(it)}
         wager=label("MAX TRADE AMOUNT —",14f,muted).also{content.addView(it)}
         liveSettingsLabel=label("TRADING BALANCE —",14f,muted).also{content.addView(it)}
-        liveSettingsButton=button("SET TRADING BALANCE / TRAIL"){editLiveSettings()}.also{content.addView(it)}
+        liveSettingsButton=button("SET SESSION BALANCE"){editLiveSettings()}.also{content.addView(it)}
         val row=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL}
         startButton=button("START") { startDirect() }
         stopButton=button("STOP") {
@@ -580,8 +577,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val manual=ledger.liveBalance()
         val target=Kalshi60LiveStrategy.stake(manual)
         wager.text="MAX TRADE AMOUNT  "+(if(manual>0)money(target) else "—")+
-            (if(manual>0 && target<69L)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
-        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  TRAIL ${ledger.liveTrail()}¢"
+            (if(manual>0 && target<Kalshi60LiveStrategy.MIN_BUDGET_CENTS)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
+        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  5% COMPOUNDING · 5¢ STOP"
         liveSettingsButton.isEnabled=!s.active&&!KalshiPhoneTradingService.isWorkerRunning()&&!authorizingStart&&!ledger.hasUnresolvedPattern()
         startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
