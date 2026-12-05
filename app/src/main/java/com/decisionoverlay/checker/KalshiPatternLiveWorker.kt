@@ -27,23 +27,32 @@ internal class KalshiPatternLiveWorker(
     private var lastMinute=Long.MIN_VALUE
     private val livePollMs=500L
     private var lastEntryPoll=0L
-    private var lastScanLogAt=0L
-    private var lastScanKey=""
     private var lastCooldownLogAt=0L
-    private fun scanLog(now:Long,key:String,message:String){
-        if(key!=lastScanKey || now-lastScanLogAt>=30_000L){
-            ledger.log("PATTERN_LIVE_SCAN",message)
-            lastScanKey=key;lastScanLogAt=now
+    private var minuteRange:KalshiLiveMinuteRange?=null
+    private fun flushMinute(now:Long,force:Boolean=false){
+        val r=minuteRange?:return
+        if(force||now>=r.minuteStart+60_000L){
+            ledger.log("PATTERN_MINUTE_RANGE",r.summary())
+            minuteRange=null
         }
+    }
+    private fun rangeFor(ticker:String,at:Long):KalshiLiveMinuteRange{
+        val minute=at/60_000L*60_000L
+        val old=minuteRange
+        if(old!=null&&(old.ticker!=ticker||old.minuteStart!=minute))flushMinute(at,true)
+        return minuteRange?:KalshiLiveMinuteRange(ticker,minute).also{minuteRange=it}
     }
     private var lastDiscoveryCheck=0L
     private val liveTrail=ledger.liveTrail()
-    private data class Funded(val budget:Long,val checked:Long)
-    private val fundedShards=HashMap<Int,Funded>()
+    private val fundedShards=HashMap<Int,Long>()
+    private val unavailableShards=HashSet<Int>()
     private var fundingPlan:org.json.JSONObject?=null
     private var lastFundingCheck=0L
-    private var lastRisk=0L
-    private var wager:Long?=null
+    private var balanceRefreshNeeded=false
+    private var lastBalanceAttempt=0L
+    private var wager:Long?=ledger.status().let{s->
+        s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=69L&&(s.cash?:0L)>=69L}
+    }
     private var lastSettlement=0L
     private var nextExitPoll=0L
     private data class Position(
@@ -141,7 +150,7 @@ internal class KalshiPatternLiveWorker(
                 position=Position(e.market,e.rule,e.receipt,catalogPosition(e.rule,e.market.ticker,cents),f.quantity)
                 pendingEntry=null
                 nextExitPoll=0L
-                wager=null;lastRisk=0L
+                wager=null
             }else if(x!=null){
                 val p=checkNotNull(position)
                 val f=fill(x)
@@ -168,8 +177,8 @@ internal class KalshiPatternLiveWorker(
     private fun finish(p:Position,settlementMicros:Long){
         val pnl=ledger.patternFinish(p.market.ticker,settlementMicros)
         position=null
-        wager=null;lastRisk=0L
-        fundedShards.clear();fundingPlan=null;lastFundingCheck=0L
+        wager=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L
+        fundedShards.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
         settled(p.market.ticker,pnl)
     }
     private fun checkSettlement(now:Long){
@@ -224,12 +233,16 @@ internal class KalshiPatternLiveWorker(
         if(stopped()||pendingEntry!=null||pendingExit!=null||uncertainExit||now>=p.market.close.toEpochMilli())return
         // Pace reads; after an accounted partial exit immediately request a fresh bid.
         nextExitPoll=now+livePollMs
+        val range=rangeFor(p.market.ticker,now)
+        range.exitChecks++
         val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
         if(q==null){
+            range.missing++
             alert("No fresh executable bid for ${p.market.ticker}; position remains open.")
             return
         }
-        if(System.currentTimeMillis()-q.quote.observedAt.toEpochMilli() !in 0L..6000L)return
+        if(System.currentTimeMillis()-q.quote.observedAt.toEpochMilli() !in 0L..6000L){range.missing++;return}
+        range.addHeldBid(p.rule.side,q.quote.bid(p.rule.side))
         KalshiPhoneTradingService.recordPositionQuote(p.market.ticker,q.quote.bid("YES"),q.quote.bid("NO"),
             q.quote.observedAt.toEpochMilli(),p.market.close.toEpochMilli())
         managePosition(q)
@@ -241,10 +254,10 @@ internal class KalshiPatternLiveWorker(
         if(wager==null||s.anchor<=0L||equity<=s.anchor/2L)return 0L
         return minOf(s.wager,cash).takeIf{it>=69L}?:0L
     }
-    private fun funded(m:KalshiPhoneApi.PatternMarket,now:Long):Boolean {
-        val f=fundedShards[m.exchangeIndex]?:return false
+    private fun needsFunding(m:KalshiPhoneApi.PatternMarket):Boolean {
         val budget=desiredBudget()
-        return budget>0L && f.budget>=budget && now-f.checked in 0L..90_000L
+        return m.exchangeIndex>=0&&budget>0L&&m.exchangeIndex !in unavailableShards&&
+            (fundedShards[m.exchangeIndex]?:0L)<budget
     }
     /** Only run without exposure, outside the minute observation/exit path.
      * The journal is written before an internal transfer and survives restart.
@@ -254,7 +267,7 @@ internal class KalshiPatternLiveWorker(
         lastFundingCheck=now
         val pending=ledger.fundingPending()
         if(pending!=null){
-            fundedShards.clear()
+            fundedShards.remove(pending.destination)
             ledger.pendingAccounting("FUNDING_PENDING")
             val status=api.patternFundingStatus(pending.clientId)
             val state=status.getString("state")
@@ -267,12 +280,13 @@ internal class KalshiPatternLiveWorker(
                 status.getLong("amountCents")==pending.amountCents)
             if(state=="complete"||state=="failed"){
                 ledger.clearFundingPending(pending,state)
+                if(state=="failed")unavailableShards.add(pending.destination)
                 lastFundingCheck=now
             }else require(state=="pending")
             return
         }
         if(desiredBudget()<=0L)return
-        val m=markets.values.firstOrNull{it.exchangeIndex>=0 && Instant.now().isBefore(it.close) && !funded(it,now)}?:return
+        val m=markets.values.firstOrNull{it.exchangeIndex>=0 && Instant.now().isBefore(it.close) && needsFunding(it)}?:return
         ledger.pendingAccounting("FUNDING_PENDING")
         val prepared=fundingPlan
         if(prepared!=null){
@@ -305,15 +319,18 @@ internal class KalshiPatternLiveWorker(
         require(result.getInt("destination")==m.exchangeIndex)
         val budget=result.getLong("budgetCents")
         val local=result.getLong("localCents")
-        ledger.log("FUNDING_CHECK","totalEquityCents=${result.optLong("equityCents",-1)} totalCashCents=${result.optLong("cashCents",-1)} budgetCents=$budget shard=${m.exchangeIndex} localCents=$local state=${result.getString("state")}")
         when(result.getString("state")){
             "ready"->{
                 require(budget>0 && local>=budget)
-                fundedShards[m.exchangeIndex]=Funded(budget,System.currentTimeMillis())
+                fundedShards[m.exchangeIndex]=budget
                 ledger.pendingAccounting("TRADING_ACTIVE")
             }
             "transfer"->fundingPlan=result
-            "unavailable"->ledger.pendingAccounting("FUNDING_UNAVAILABLE")
+            "unavailable"->{
+                unavailableShards.add(m.exchangeIndex)
+                ledger.log("FUNDING_UNAVAILABLE","shard=${m.exchangeIndex} budgetCents=$budget localCents=$local")
+                ledger.pendingAccounting("TRADING_ACTIVE")
+            }
             else->error("INVALID_FUNDING_STATE")
         }
     }
@@ -345,7 +362,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("PATTERN_ORDER_BUDGET","budgetCents=${receipt.budgetCents} equityCents=${receipt.equityCents} cashCents=${receipt.cashCents} shardCashCents=${receipt.exchangeCashCents} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){ledger.patternNoFill(m.ticker,"IOC_NO_FILL");return}
             ledger.patternReceiptRecorded(m.ticker,receipt)
-            fundedShards.clear();fundingPlan=null
+            fundedShards.clear();unavailableShards.clear();fundingPlan=null
             pendingEntry=PendingEntry(m,rule,receipt)
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
             lastFillRead=0L
@@ -359,7 +376,7 @@ internal class KalshiPatternLiveWorker(
                 "HTTP_409_OPEN_POSITION_EXISTS","HTTP_409_PATTERN_DRAWDOWN_LOCK")
             if(definite){
                 ledger.patternNoFill(m.ticker,code)
-                if(code=="HTTP_409_PATTERN_FUNDING_REQUIRED")fundedShards.remove(m.exchangeIndex)
+                if(code=="HTTP_409_PATTERN_FUNDING_REQUIRED"){fundedShards.remove(m.exchangeIndex);unavailableShards.remove(m.exchangeIndex)}
                 if(code in setOf("HTTP_409_OPEN_POSITION_EXISTS","HTTP_409_PATTERN_DRAWDOWN_LOCK","HTTP_409_PATTERN_EXECUTION_DISABLED"))
                     force(code)
             } else force("PATTERN_ENTRY_REVIEW: "+code)
@@ -425,31 +442,30 @@ internal class KalshiPatternLiveWorker(
     private fun captureLive(now:Long){
         lastEntryPoll=now
         if(!active()||exposure())return
-        val list=markets.values.filter{m->now in (m.close.toEpochMilli()-180_000L) until m.close.toEpochMilli() &&
-            !ledger.hasPatternMarket(m.ticker)&&!ledger.hasMarket(m.ticker)}
+        val list=markets.values.filter{m->now in (m.close.toEpochMilli()-180_000L) until m.close.toEpochMilli()}
         if(list.isEmpty())return
-        val ticker=list.first().ticker
-        val state=ledger.status()
-        val block=when{
-            ledger.fundingPending()!=null -> "FUNDING_PENDING"
-            state.wager<69L -> "BUDGET_BELOW_ORDER_COST"
-            (state.cash?:0L)<69L -> "INSUFFICIENT_CASH"
-            wager==null || desiredBudget()<=0L -> "RISK_NOT_READY"
-            else -> null
-        }
-        if(block!=null){
-            scanLog(now,"$ticker:$block","market=$ticker reason=$block stakeCents=${state.wager} cashCents=${state.cash}")
-            return
-        }
+        val range=rangeFor(list.first().ticker,now)
+        range.entryChecks++
         val batch=api.patternSamples(list,0L,direct=true)
         val fresh=batch.samples.filter{System.currentTimeMillis()-it.quote.observedAt.toEpochMilli() in 0L..6000L}
-        val detail=fresh.joinToString(";"){s->"${s.quote.market} YES_ASK=${s.quote.ask("YES")} NO_ASK=${s.quote.ask("NO")}"}
-        val reason=if(fresh.isEmpty())batch.diagnostics?.optString("reason","NO_QUOTE")?.let{if(it=="OK")"NO_EXECUTABLE_QUOTE" else it}?:"NO_QUOTE" else "CHECKING"
-        scanLog(now,"$ticker:$reason","market=$ticker reason=$reason targetPollMs=$livePollMs stakeCents=${state.wager} $detail")
+        if(fresh.isEmpty()){range.missing++;return}
         for(s in fresh){
             val m=list.singleOrNull{it.ticker==s.quote.market}?:continue
-            if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L)continue
+            if(s.quote.observedAt.isBefore(m.close.minusSeconds(180))||!s.quote.observedAt.isBefore(m.close))continue
+            range.addAsks(s.quote.ask("YES"),s.quote.ask("NO"))
             val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,s.quote,liveTrail).firstOrNull()?:continue
+            range.matches++
+            val state=ledger.status()
+            val block=when{
+                ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker) -> "ALREADY_ATTEMPTED"
+                ledger.fundingPending()!=null -> "FUNDING_PENDING"
+                state.wager<69L -> "BUDGET_BELOW_ORDER_COST"
+                (state.cash?:0L)<69L -> "INSUFFICIENT_CASH"
+                balanceRefreshNeeded||wager==null||desiredBudget()<=0L -> "RISK_NOT_READY"
+                else -> null
+            }
+            if(block!=null){range.block(block);continue}
+            if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");continue}
             ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=${s.quote.ask(rule.side)} trail=$liveTrail")
             enter(m,rule,s,s)
             return
@@ -485,24 +501,25 @@ internal class KalshiPatternLiveWorker(
                 val now=System.currentTimeMillis()
                 microRecorder.market=markets["BTC"]
                 rollMarkets(now)
+                flushMinute(now)
                 when{
                     pendingEntry!=null || pendingExit!=null -> recoverAccounting(now)
                     position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
                     // An open position must not wait at the minute boundary for an exit.
                     // Preserve minute entry history when possible, but do not pre-wait six seconds.
                     position!=null && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
-                    !exposure() && (lastRisk==0L||now-lastRisk>=25_000L) -> {
+                    !exposure() && balanceRefreshNeeded && now-lastBalanceAttempt>=5000L -> {
+                        lastBalanceAttempt=now
                         wager=ledger.checkRisk(api.balance())
-                        lastRisk=System.currentTimeMillis()
+                        balanceRefreshNeeded=false
                     }
                     active() && !exposure() && now-lastDiscoveryCheck>=5000L && markets.isEmpty() -> {
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }
                     active() && !exposure() && now-lastFundingCheck>=5000L &&
-                        (ledger.fundingPending()!=null ||
-                         (desiredBudget()>0L && markets.values.any{it.exchangeIndex>=0 && !funded(it,now)})) ->
-                            prepareFunding(now)
+                        (ledger.fundingPending()!=null || fundingPlan!=null ||
+                         markets.values.any{needsFunding(it)}) -> prepareFunding(now)
                     active() && !exposure() && now-lastEntryPoll>=livePollMs &&
                         markets.values.any{now in (it.close.toEpochMilli()-180_000L) until it.close.toEpochMilli()} -> captureLive(now)
                     !exposure() && now-lastDiscoveryCheck>=5000L -> {
@@ -527,6 +544,6 @@ internal class KalshiPatternLiveWorker(
             }
             sleep(50)
         }
-        } finally { microRecorder.close() }
+        } finally { flushMinute(System.currentTimeMillis(),true);microRecorder.close() }
     }
 }
