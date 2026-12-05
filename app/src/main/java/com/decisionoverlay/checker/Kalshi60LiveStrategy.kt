@@ -5,7 +5,7 @@ import java.time.Instant
 
 /** Live-only BTC rule; research catalog and historical tests remain separate. */
 internal object Kalshi60LiveStrategy {
-    const val VERSION = "btc-last-three-60-v1"
+    const val VERSION = "btc-last-three-59-61-v2"
     const val RULE_ID = 60
     const val DEFAULT_TRAIL = 5
     fun stake(balanceCents:Long):Long {
@@ -20,7 +20,7 @@ internal object Kalshi60LiveStrategy {
         require(trail in 1..30)
         if(KalshiPatternCatalog.coinFor(market)!="BTC" || q.market!=market ||
             q.observedAt.isBefore(close.minusSeconds(180)) || !q.observedAt.isBefore(close)) return emptyList()
-        return listOf("YES","NO").filter{q.ask(it).compareTo(BigDecimal(60))==0}.map{side->
+        return listOf("YES","NO").filter{q.ask(it)>=BigDecimal(59) && q.ask(it)<=BigDecimal(61)}.map{side->
             KalshiPatternCatalog.Rule(RULE_ID,side=="NO",60,60,0,3,side,0,24,0,40,trail,setOf("BTC"))
         }
     }

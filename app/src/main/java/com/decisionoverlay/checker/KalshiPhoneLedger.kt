@@ -297,7 +297,7 @@ internal class KalshiPhoneLedger(context: Context) :
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        if(wager<70L)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the 60c price and 10c fee reserve.")
+        if(wager<69L)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the 59c minimum entry price and 10c fee reserve.")
         return "ACTIVE"
     }
 
@@ -333,7 +333,7 @@ internal class KalshiPhoneLedger(context: Context) :
             return null
         }
         // Stake is updated atomically with each confirmed live-strategy net settlement.
-        if(s.wager<70L || funds.cashCents<70L)return null
+        if(s.wager<69L || funds.cashCents<69L)return null
         return s.wager
     }
 
