@@ -21,6 +21,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         // Shared by dashboard and service instances within this app process.
         private val requestLock = Any()
         private const val REQUEST_GAP_MS = 1000L
+        private const val LIVE_QUOTE_INTERVAL_MS = 500L
         private const val RATE_LIMIT_BACKOFF_MS = 60_000L
         private var nextRequestAt = 0L
         @Volatile private var cooldownUntil = 0L
@@ -37,10 +38,15 @@ internal class KalshiPhoneApi(private val context: Context) {
         if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val waitMs = nextRequestAt-SystemClock.elapsedRealtime()
         if(waitMs>0) SystemClock.sleep(waitMs)
+        // Live reads are start-to-start paced; other requests retain their existing gap.
+        val liveQuote=payload.optString("action") in setOf("pattern_live_samples","pattern_exit_sample")
+        val started=SystemClock.elapsedRealtime()
+        if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         try {
             callSerial(payload)
         } finally {
-            nextRequestAt=SystemClock.elapsedRealtime()+REQUEST_GAP_MS
+            nextRequestAt=if(liveQuote)maxOf(started+LIVE_QUOTE_INTERVAL_MS,SystemClock.elapsedRealtime())
+                else SystemClock.elapsedRealtime()+REQUEST_GAP_MS
         }
     }
 
