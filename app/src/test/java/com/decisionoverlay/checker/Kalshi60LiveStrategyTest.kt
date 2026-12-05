@@ -14,7 +14,12 @@ class Kalshi60LiveStrategyTest {
         assertEquals("NO",Kalshi60LiveStrategy.matches(market,close,q(1,"40","41"),5).single().side)
         assertTrue(Kalshi60LiveStrategy.matches(market,close,q(181,"59","60"),5).isEmpty())
         assertTrue(Kalshi60LiveStrategy.matches(market,close,q(0,"59","60"),5).isEmpty())
-        assertTrue(Kalshi60LiveStrategy.matches(market,close,q(10,"59","61"),5).isEmpty())
+        assertEquals("YES",Kalshi60LiveStrategy.matches(market,close,q(10,"59","61"),5).single().side)
+        assertEquals("YES",Kalshi60LiveStrategy.matches(market,close,q(10,"58","59"),5).single().side)
+        assertEquals("NO",Kalshi60LiveStrategy.matches(market,close,q(10,"39","40"),5).single().side)
+        assertEquals("NO",Kalshi60LiveStrategy.matches(market,close,q(10,"41","42"),5).single().side)
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,q(10,"57","58"),5).isEmpty())
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,q(10,"61","62"),5).isEmpty())
     }
     @Test fun fixedAndTrailing(){
         val r=Kalshi60LiveStrategy.matches(market,close,q(180,"59","60"),5).single()

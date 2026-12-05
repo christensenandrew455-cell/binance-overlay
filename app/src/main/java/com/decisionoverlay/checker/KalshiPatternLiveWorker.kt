@@ -239,7 +239,7 @@ internal class KalshiPatternLiveWorker(
         val equity=s.equity?:return 0L
         val cash=s.cash?:return 0L
         if(wager==null||s.anchor<=0L||equity<=s.anchor/2L)return 0L
-        return minOf(s.wager,cash).takeIf{it>=70L}?:0L
+        return minOf(s.wager,cash).takeIf{it>=69L}?:0L
     }
     private fun funded(m:KalshiPhoneApi.PatternMarket,now:Long):Boolean {
         val f=fundedShards[m.exchangeIndex]?:return false
@@ -432,8 +432,8 @@ internal class KalshiPatternLiveWorker(
         val state=ledger.status()
         val block=when{
             ledger.fundingPending()!=null -> "FUNDING_PENDING"
-            state.wager<70L -> "BUDGET_BELOW_ORDER_COST"
-            (state.cash?:0L)<70L -> "INSUFFICIENT_CASH"
+            state.wager<69L -> "BUDGET_BELOW_ORDER_COST"
+            (state.cash?:0L)<69L -> "INSUFFICIENT_CASH"
             wager==null || desiredBudget()<=0L -> "RISK_NOT_READY"
             else -> null
         }
@@ -450,7 +450,7 @@ internal class KalshiPatternLiveWorker(
             val m=list.singleOrNull{it.ticker==s.quote.market}?:continue
             if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L)continue
             val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,s.quote,liveTrail).firstOrNull()?:continue
-            ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=60 trail=$liveTrail")
+            ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=${s.quote.ask(rule.side)} trail=$liveTrail")
             enter(m,rule,s,s)
             return
         }
@@ -468,7 +468,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC 24-hour monitor; final 180 seconds; 60c YES/NO; 40c stop; 70c activation; trail=$liveTrail; targetPollMs=$livePollMs")
+        ledger.log("PATTERN_LIVE","BTC 24-hour monitor; final 180 seconds; 59-61c YES/NO; 40c stop; 70c activation; trail=$liveTrail; targetPollMs=$livePollMs")
         microRecorder.start()
         try {
         while(KalshiPositionSafety.keepMonitoring(stopped(),active(),exposure())){

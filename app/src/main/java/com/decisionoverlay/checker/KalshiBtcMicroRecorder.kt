@@ -5,7 +5,7 @@ import java.math.BigDecimal
 
 /**
  * Read-only research collector. Never submits, amends or cancels an order.
- * Connect before the final three minutes; sample the locally maintained best
+ * Connect during the final three minutes; sample the locally maintained best
  * quotes on a monotonic 500 ms grid. No invented samples for missed intervals.
  * Every row carries actual capture time and source sequence/time; unchanged
  * quotes are not new exchange updates. Missing and disconnected rows stay empty.
@@ -56,7 +56,7 @@ internal class KalshiBtcMicroRecorder(
                 val m=market
                 val wall=System.currentTimeMillis()
                 val left=m?.close?.toEpochMilli()?.minus(wall) ?: 0L
-                if(m==null || left !in 1L..210_000L){
+                if(m==null || left !in 1L..180_000L){
                     if(ticker!=null)reset()
                     Thread.sleep(100)
                     continue

@@ -580,7 +580,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val manual=ledger.liveBalance()
         val target=Kalshi60LiveStrategy.stake(manual)
         wager.text="MAX TRADE AMOUNT  "+(if(manual>0)money(target) else "—")+
-            (if(manual>0 && target<70L)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
+            (if(manual>0 && target<69L)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
         liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  TRAIL ${ledger.liveTrail()}¢"
         liveSettingsButton.isEnabled=!s.active&&!KalshiPhoneTradingService.isWorkerRunning()&&!authorizingStart&&!ledger.hasUnresolvedPattern()
         startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
