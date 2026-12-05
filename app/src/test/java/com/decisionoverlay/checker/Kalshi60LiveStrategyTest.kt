@@ -1,0 +1,37 @@
+package com.decisionoverlay.checker
+
+import java.math.BigDecimal
+import java.time.Instant
+import org.junit.Assert.*
+import org.junit.Test
+
+class Kalshi60LiveStrategyTest {
+    private val close=Instant.parse("2026-12-05T00:15:00Z")
+    private val market="KXBTC15M-TEST"
+    private fun q(left:Long,bid:String,ask:String)=KalshiPatternCatalog.Quote(market,close.minusSeconds(left),BigDecimal(bid),BigDecimal(ask))
+    @Test fun bothSidesAndWindow(){
+        assertEquals("YES",Kalshi60LiveStrategy.matches(market,close,q(180,"59","60"),5).single().side)
+        assertEquals("NO",Kalshi60LiveStrategy.matches(market,close,q(1,"40","41"),5).single().side)
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,q(181,"59","60"),5).isEmpty())
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,q(0,"59","60"),5).isEmpty())
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,q(10,"59","61"),5).isEmpty())
+    }
+    @Test fun fixedAndTrailing(){
+        val r=Kalshi60LiveStrategy.matches(market,close,q(180,"59","60"),5).single()
+        fun p()=KalshiPatternCatalog.PaperPosition(r,market,BigDecimal(60))
+        assertEquals("stop_loss",p().observe(q(100,"40","41")))
+        val p=p()
+        assertNull(p.observe(q(150,"69","70")))
+        assertNull(p.observe(q(140,"64","65")))
+        assertNull(p.observe(q(130,"70","71")))
+        assertNull(p.observe(q(120,"75","76")))
+        assertNull(p.observe(q(110,"72","73")))
+        assertEquals("trailing_stop",p.observe(q(100,"70","71")))
+        val custom=KalshiCatalogPosition(r.copy(trail=8))
+        assertNull(custom.observe(q(140,"70","71")))
+        assertNull(custom.observe(q(130,"63","64")))
+        assertEquals("trailing_stop",custom.observe(q(120,"62","63")))
+        assertEquals(3000L,Kalshi60LiveStrategy.stake(10000))
+    }
+    private fun KalshiCatalogPosition(r:KalshiPatternCatalog.Rule)=KalshiPatternCatalog.PaperPosition(r,market,BigDecimal(60))
+}

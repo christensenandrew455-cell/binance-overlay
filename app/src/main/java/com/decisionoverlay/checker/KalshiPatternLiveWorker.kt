@@ -25,6 +25,9 @@ internal class KalshiPatternLiveWorker(
     private val prefetched=HashMap<String,Long>()
     private var prefetchClose=0L
     private var lastMinute=Long.MIN_VALUE
+    private var lastEntryPoll=0L
+    private var lastDiscoveryCheck=0L
+    private val liveTrail=ledger.liveTrail()
     private data class Funded(val budget:Long,val checked:Long)
     private val fundedShards=HashMap<Int,Funded>()
     private var fundingPlan:org.json.JSONObject?=null
@@ -83,7 +86,7 @@ internal class KalshiPatternLiveWorker(
     }
     private fun refreshOneMarket(now:Long){
         rollMarkets(now)
-        val coin=catalog.monitoredCoins.sorted().firstOrNull{
+        val coin=listOf("BTC").firstOrNull{
             it !in markets && now-(discovered[it]?:0L)>=15_000L
         }
         if(coin!=null){
@@ -99,7 +102,7 @@ internal class KalshiPatternLiveWorker(
         // the same paced read path. Never use future market quotes early.
         val nextClose=(now/900_000L+2L)*900_000L
         if(prefetchClose!=nextClose){prefetchClose=nextClose;prefetched.clear()}
-        val nextCoin=catalog.monitoredCoins.sorted().firstOrNull{
+        val nextCoin=listOf("BTC").firstOrNull{
             upcoming[it]?.close?.toEpochMilli()!=nextClose &&
                 now-(prefetched[it]?:0L)>=60_000L
         }?:return
@@ -224,8 +227,8 @@ internal class KalshiPatternLiveWorker(
         val s=ledger.status()
         val equity=s.equity?:return 0L
         val cash=s.cash?:return 0L
-        if(wager==null||equity<10000L||s.anchor<=0L||equity<=s.anchor/2L)return 0L
-        return minOf(s.wager,equity*30L/100L,cash,60000L)
+        if(wager==null||s.anchor<=0L||equity<=s.anchor/2L)return 0L
+        return minOf(s.wager,equity*30L/100L,cash)
     }
     private fun funded(m:KalshiPhoneApi.PatternMarket,now:Long):Boolean {
         val f=fundedShards[m.exchangeIndex]?:return false
@@ -408,6 +411,22 @@ internal class KalshiPatternLiveWorker(
         ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${r.id} mirrored=${r.mirrored} side=${r.side}")
         enter(m,r,prior,s)
     }
+    private fun captureLive(now:Long){
+        lastEntryPoll=now
+        if(!active()||exposure()||wager==null||desiredBudget()<=0L||ledger.fundingPending()!=null)return
+        val list=markets.values.filter{m->now in (m.close.toEpochMilli()-180_000L) until m.close.toEpochMilli() &&
+            !ledger.hasPatternMarket(m.ticker)&&!ledger.hasMarket(m.ticker)}
+        if(list.isEmpty())return
+        val batch=api.patternSamples(list,0L,direct=true)
+        for(s in batch.samples){
+            val m=list.singleOrNull{it.ticker==s.quote.market}?:continue
+            if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L)continue
+            val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,s.quote,liveTrail).firstOrNull()?:continue
+            ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=60 trail=$liveTrail")
+            enter(m,rule,s,s)
+            return
+        }
+    }
     private fun captureMinute(minute:Long){
         val missed=KalshiPatternMonitorTiming.missedMinutes(lastMinute,minute)
         if(missed>0L){
@@ -421,7 +440,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","24-hour monitor; one open position; off-minute exit polls")
+        ledger.log("PATTERN_LIVE","BTC 24-hour monitor; final 180 seconds; 60c YES/NO; 40c stop; 70c activation; trail=$liveTrail")
         microRecorder.start()
         try {
         while(KalshiPositionSafety.keepMonitoring(stopped(),active(),exposure())){
@@ -432,31 +451,31 @@ internal class KalshiPatternLiveWorker(
                 }
                 val now=System.currentTimeMillis()
                 microRecorder.market=markets["BTC"]
-                val minute=now/60_000L
-                val phase=now%60_000L
+                rollMarkets(now)
                 when{
                     pendingEntry!=null || pendingExit!=null -> recoverAccounting(now)
                     position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
                     // An open position must not wait at the minute boundary for an exit.
                     // Preserve minute entry history when possible, but do not pre-wait six seconds.
                     position!=null && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
-                    phase>=54_000L && lastMinute<minute+1 && position==null -> {
-                        captureMinute(minute+1L)
-                    }
-                    phase<=1200L && lastMinute<minute -> {
-                        captureMinute(minute)
-                    }
-                    phase in 8000L..42000L && (lastRisk==0L||now-lastRisk>=25_000L) -> {
+                    !exposure() && (lastRisk==0L||now-lastRisk>=25_000L) -> {
                         wager=ledger.checkRisk(api.balance())
-                        if(ledger.status().locked && exposure())alert("New entries locked; existing position remains under exit monitoring.")
                         lastRisk=System.currentTimeMillis()
                     }
-                    active() && !exposure() && phase in 8000L..25_000L &&
-                        now-lastFundingCheck>=5000L &&
+                    active() && !exposure() && now-lastDiscoveryCheck>=5000L && markets.isEmpty() -> {
+                        lastDiscoveryCheck=now
+                        refreshOneMarket(now)
+                    }
+                    active() && !exposure() && now-lastFundingCheck>=5000L &&
                         (ledger.fundingPending()!=null ||
                          (desiredBudget()>0L && markets.values.any{it.exchangeIndex>=0 && !funded(it,now)})) ->
                             prepareFunding(now)
-                    phase in 3000L..30_000L && position==null -> refreshOneMarket(now)
+                    active() && !exposure() && now-lastEntryPoll>=2000L &&
+                        markets.values.any{now in (it.close.toEpochMilli()-180_000L) until it.close.toEpochMilli()} -> captureLive(now)
+                    !exposure() && now-lastDiscoveryCheck>=5000L -> {
+                        lastDiscoveryCheck=now
+                        refreshOneMarket(now)
+                    }
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))

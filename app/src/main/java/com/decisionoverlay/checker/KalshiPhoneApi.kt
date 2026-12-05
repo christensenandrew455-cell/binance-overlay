@@ -178,7 +178,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternLiveEnabled():Boolean {
         val j=call(JSONObject().put("action","capabilities"))
-        if(j.optString("patternScheduleVersion")!=KalshiPatternCatalog.SCHEDULE_VERSION ||
+        if(j.optString("patternScheduleVersion")!=Kalshi60LiveStrategy.VERSION ||
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
             j.optString("patternDiscoveryVersion")!="next-market-v1")
@@ -205,10 +205,10 @@ internal class KalshiPhoneApi(private val context: Context) {
         return PatternMarket(ticker,close,proof,m.optInt("exchangeIndex",-1))
     }
     data class PatternBatch(val samples:List<PatternSample>,val diagnostics:JSONObject?)
-    fun patternSamples(markets:List<PatternMarket>,targetMs:Long):PatternBatch {
+    fun patternSamples(markets:List<PatternMarket>,targetMs:Long,direct:Boolean=false):PatternBatch {
         if(markets.isEmpty())return PatternBatch(emptyList(),null)
         require(markets.size<=9 && targetMs%60_000L==0L)
-        val response=call(JSONObject().put("action","pattern_samples")
+        val response=call(JSONObject().put("action",if(direct)"pattern_live_samples" else "pattern_samples")
             .put("targetMs",targetMs).put("markets",JSONArray(markets.map{it.proof})))
         val array=response.getJSONArray("samples")
         val samples=(0 until array.length()).map { i ->
@@ -256,7 +256,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternFundingPlan(market:PatternMarket,anchor:Long,wager:Long):JSONObject =
         call(JSONObject().put("action","pattern_funding_plan").put("market",market.proof)
-            .put("anchorCents",anchor).put("wagerCents",wager))
+            .put("anchorCents",anchor).put("wagerCents",wager).put("manual",true))
 
     fun patternFundingSubmit(proof:String):JSONObject =
         callSerial(JSONObject().put("action","pattern_funding_submit").put("proof",proof),urgent=true)

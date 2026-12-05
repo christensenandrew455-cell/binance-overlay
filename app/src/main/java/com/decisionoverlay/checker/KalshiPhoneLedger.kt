@@ -12,6 +12,14 @@ import java.util.UUID
 internal class KalshiPhoneLedger(context: Context) :
     SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 3) {
     private val zone = ZoneId.of("America/New_York")
+    private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
+    fun liveBalance():Long=livePrefs.getLong("balanceCents",0L)
+    fun liveTrail():Int=livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)
+    @Synchronized fun saveLiveSettings(balance:Long,trail:Int){
+        check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
+        require(balance in 234L..1_000_000_000L && trail in 1..30)
+        check(livePrefs.edit().putLong("balanceCents",balance).putInt("trailCents",trail).commit())
+    }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
             id INTEGER PRIMARY KEY CHECK(id=1),
@@ -250,10 +258,12 @@ internal class KalshiPhoneLedger(context: Context) :
             forceStop("50% drawdown: automatic trading locked")
             return "LOCKED: 50% drawdown"
         }
-        if (funds.equityCents < 10000) return "Balance below $100"
+        val manual=liveBalance()
+        if(manual<=0L)return "Set trading balance first"
+        if(manual>funds.equityCents)return "Trading balance exceeds verified account equity"
         val anchor=if(s.anchor == 0L) funds.equityCents else s.anchor
-        val wager=if(s.anchor == 0L) (anchor * 30L / 100).coerceAtMost(60000)
-                  else s.wager
+        val wager=Kalshi60LiveStrategy.stake(manual)
+        if(wager<70L)return "Trading budget cannot cover one contract and fee reserve"
         writableDatabase.execSQL("""UPDATE state SET active=1,anchor=?,wager=?,reason='TRADING_ACTIVE',
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
@@ -292,19 +302,9 @@ internal class KalshiPhoneLedger(context: Context) :
             forceStop("50% drawdown: automatic trading locked")
             return null
         }
-        var anchor=s.anchor
-        var wager=s.wager
-        while (anchor <= Long.MAX_VALUE/2 && funds.equityCents >= anchor*2) {
-            anchor*=2
-            wager=(anchor*30/100).coerceAtMost(60000)
-        }
-        if (anchor != s.anchor) {
-            writableDatabase.execSQL("UPDATE state SET anchor=?,wager=? WHERE id=1",
-                arrayOf(anchor,wager))
-            log("DOUBLED", "Anchor=${anchor}c fixed stake=${wager}c")
-        }
-        if(funds.equityCents < 10000 || funds.cashCents < wager) return null
-        return wager
+        // Fixed 30% of the user-entered balance until settings are changed while stopped.
+        if(s.wager<=0L || funds.cashCents<70L)return null
+        return s.wager
     }
 
     @Synchronized fun hasMarket(ticker: String): Boolean {
