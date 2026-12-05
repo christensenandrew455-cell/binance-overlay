@@ -379,8 +379,8 @@ module.exports=async function handler(req,res){
       const startReason=direct?null:timing.startReason(target,started);
       if(startReason)return res.status(200).json({samples:[],diagnostics:{reason:startReason,receivedAt,started,target}});
       if(claims.some(m=>!m||!patternSchedule.coinForTicker(m.ticker)||
-        !Number.isFinite(Date.parse(m.closeTime))||started<Date.parse(m.closeTime)-(direct?180000:900000)||started>=Date.parse(m.closeTime)||
-        (direct&&patternSchedule.coinForTicker(m.ticker)!=="BTC"))||
+        !Number.isFinite(Date.parse(m.closeTime))||started<Date.parse(m.closeTime)-(direct?120000:900000)||started>=Date.parse(m.closeTime)||
+        (direct&&!require("../lib/kalshi-60-live").COINS.includes(patternSchedule.coinForTicker(m.ticker))))||
         new Set(claims.map(m=>m.ticker)).size!==claims.length)return reject(res,400,"INVALID_PATTERN_MARKETS");
       const params=new URLSearchParams();for(const m of claims)params.append("tickers",m.ticker);
       const result=await kalshi("GET","/markets/orderbooks?"+params.toString());

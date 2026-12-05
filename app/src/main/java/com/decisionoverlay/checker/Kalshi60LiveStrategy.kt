@@ -3,31 +3,31 @@ package com.decisionoverlay.checker
 import java.math.BigDecimal
 import java.time.Instant
 
-/** Live-only BTC rule; research catalog and historical tests remain separate. */
+/** Live 90→80 favorite reversal; research catalog remains unchanged. */
 internal object Kalshi60LiveStrategy {
-    const val VERSION = "btc-last-three-59-61-v2"
-    const val RULE_ID = 60
-    const val DEFAULT_TRAIL = 5
+    const val VERSION = "four-coin-final-minute-90-80-opposite-v1"
+    const val RULE_ID = 91
+    const val STOP_CENTS = 5
+    const val DEFAULT_TRAIL = STOP_CENTS // compatibility with stored legacy column
+    const val MIN_BUDGET_CENTS = 22L // 20c entry plus conservative 2c fee reserve
+    val coins = setOf("BTC","ETH","SOL","XRP")
     fun stake(balanceCents:Long):Long {
         require(balanceCents in 0L..9_007_199_254_740_991L)
-        return balanceCents*30L/100L
+        return balanceCents*5L/100L
     }
     fun balanceAfterTrade(balanceCents:Long,netPnlCents:Long):Long {
         require(balanceCents>=0)
         return Math.addExact(balanceCents,netPnlCents).coerceAtLeast(0L)
     }
-    fun matches(market:String, close:Instant, q:KalshiPatternCatalog.Quote, trail:Int):List<KalshiPatternCatalog.Rule> {
-        require(trail in 1..30)
-        if(KalshiPatternCatalog.coinFor(market)!="BTC" || q.market!=market ||
-            q.observedAt.isBefore(close.minusSeconds(180)) || !q.observedAt.isBefore(close)) return emptyList()
-        return listOf("YES","NO").filter{q.ask(it)>=BigDecimal(59) && q.ask(it)<=BigDecimal(61)}.map{side->
-            KalshiPatternCatalog.Rule(RULE_ID,side=="NO",60,60,0,3,side,0,24,0,40,trail,setOf("BTC"))
-        }
+    fun matches(market:String,close:Instant,prior:KalshiPatternCatalog.Quote,q:KalshiPatternCatalog.Quote):List<KalshiPatternCatalog.Rule> {
+        if(KalshiPatternCatalog.coinFor(market) !in coins || prior.market!=market || q.market!=market ||
+            prior.observedAt.isBefore(close.minusSeconds(120)) || !prior.observedAt.isBefore(q.observedAt) ||
+            q.observedAt.isBefore(close.minusSeconds(60)) || !q.observedAt.isBefore(close))return emptyList()
+        return listOf("YES","NO").filter{side->
+            prior.ask(side)>BigDecimal.ZERO && prior.ask(side)<=BigDecimal(10) &&
+                q.ask(side)>=BigDecimal(20) && q.ask(side)<BigDecimal(100)
+        }.map{side->KalshiPatternCatalog.Rule(RULE_ID,side=="NO",90,80,2,1,side,0,24,0,STOP_CENTS,0,coins)}
     }
-    fun exit(bid:BigDecimal, peak:BigDecimal, trail:Int):String? = when {
-        bid.signum()<=0 -> null // No executable bid.
-        bid<=BigDecimal(40) -> "stop_loss"
-        peak>=BigDecimal(70) && bid<=peak-BigDecimal(trail) -> "trailing_stop"
-        else -> null
-    }
+    fun exit(bid:BigDecimal,entry:BigDecimal):String? =
+        if(bid.signum()>0 && bid<=entry-BigDecimal(STOP_CENTS)) "stop_loss" else null
 }

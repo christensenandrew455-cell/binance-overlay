@@ -14,14 +14,13 @@ internal class KalshiPhoneLedger(context: Context) :
     private val zone = ZoneId.of("America/New_York")
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
     @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-    @Synchronized fun liveTrail():Int=readableDatabase.rawQuery("SELECT trail_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)}
-    @Synchronized fun saveLiveSettings(balance:Long,trail:Int){
+    @Synchronized fun saveLiveSettings(balance:Long){
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
-        require(balance in 1L..9_007_199_254_740_991L && trail in 1..30)
+        require(balance in 1L..9_007_199_254_740_991L)
         val db=writableDatabase
         db.beginTransaction()
         try{
-            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=? WHERE id=1",arrayOf(balance,trail))
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=? WHERE id=1",arrayOf(balance,Kalshi60LiveStrategy.STOP_CENTS))
             db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(Kalshi60LiveStrategy.stake(balance)))
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
@@ -297,7 +296,7 @@ internal class KalshiPhoneLedger(context: Context) :
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        if(wager<69L)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the 59c minimum entry price and 10c fee reserve.")
+        if(wager<Kalshi60LiveStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the 20c minimum entry price and 2c fee reserve.")
         return "ACTIVE"
     }
 
@@ -333,7 +332,7 @@ internal class KalshiPhoneLedger(context: Context) :
             return null
         }
         // Stake is updated atomically with each confirmed live-strategy net settlement.
-        if(s.wager<69L || funds.cashCents<69L)return null
+        if(s.wager<Kalshi60LiveStrategy.MIN_BUDGET_CENTS || funds.cashCents<Kalshi60LiveStrategy.MIN_BUDGET_CENTS)return null
         return s.wager
     }
 

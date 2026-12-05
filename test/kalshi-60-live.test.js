@@ -1,26 +1,23 @@
 "use strict";
 const test=require("node:test"),assert=require("node:assert/strict");
-const {directEvidence}=require("../lib/kalshi-60-live");
+const {directEvidence,RULE_ID}=require("../lib/kalshi-60-live");
 const {conservativeBudget}=require("../lib/kalshi-pattern-execution");
-const {budgetFor}=require("../lib/kalshi-pattern-funding");
 const close=Date.parse("2026-12-05T00:15:00Z");
-const q=(left,yesBid,yesAsk)=>({ticker:"KXBTC15M-TEST",closeTime:new Date(close).toISOString(),exchangeIndex:0,observedAt:close-left,yesBid,yesAsk});
-test("59–61 cent YES and NO, exact final three minutes",()=>{
- assert.equal(directEvidence(q(180000,5900,6000),60,false).side,"YES");
- assert.equal(directEvidence(q(1,4000,4100),60,true).side,"NO");
- assert.equal(directEvidence(q(180001,5900,6000),60,false),null);
- assert.equal(directEvidence(q(0,5900,6000),60,false),null);
- assert.equal(directEvidence(q(1,5900,6100),60,false).limitUnits,6100);
- assert.equal(directEvidence(q(1,5800,5900),60,false).limitUnits,5900);
- assert.equal(directEvidence(q(1,3900,4000),60,true).limitUnits,6100);
- assert.equal(directEvidence(q(1,4100,4200),60,true).limitUnits,5900);
- assert.equal(directEvidence(q(1,5700,5899),60,false),null);
- assert.equal(directEvidence(q(1,6100,6101),60,false),null);
- assert.equal(directEvidence({...q(1,5900,6000),ticker:"KXETH15M-TEST"},60,false),null);
+const q=(left,yesBid,yesAsk,ticker="KXBTC15M-TEST")=>({ticker,closeTime:new Date(close).toISOString(),exchangeIndex:0,observedAt:close-left,yesBid,yesAsk});
+test("both sides, real signed anchor, final-minute entry only",()=>{
+ const p=q(100000,9000,9100),e=q(50000,8000,8100);
+ assert.deepEqual(directEvidence(p,e,RULE_ID,true),{id:RULE_ID,mirrored:true,side:"NO",limitUnits:2000});
+ assert.equal(directEvidence(q(100000,900,1000),q(50000,1900,2000),RULE_ID,false).side,"YES");
+ assert.equal(directEvidence(p,q(60001,8000,8100),RULE_ID,true),null);
+ assert.equal(directEvidence(p,q(0,8000,8100),RULE_ID,true),null);
+ assert.equal(directEvidence(q(120001,9000,9100),e,RULE_ID,true),null);
+ assert.equal(directEvidence(q(100000,8900,9000),e,RULE_ID,true),null);
+ assert.equal(directEvidence(p,q(50000,8100,8200),RULE_ID,true),null);
+ assert.equal(directEvidence(p,q(50000,8000,8100,"KXETH15M-TEST"),RULE_ID,true),null);
+ for(const coin of ["BTC","ETH","SOL","XRP"])assert.ok(directEvidence(q(100000,9000,9100,"KX"+coin+"15M-TEST"),q(50000,8000,8100,"KX"+coin+"15M-TEST"),RULE_ID,true));
 });
-test("manual stake supports small balances and respects real funds",()=>{
- const funds={equityCents:5000,cashCents:5000,exchangeCashCents:5000};
- assert.equal(budgetFor(funds,5000,1500,true),1500);
- assert.equal(conservativeBudget({...funds,anchorCents:5000,wagerCents:1500,openExposureCents:0,limitUnits:6000,manual:true}).maxCount,21);
- assert.equal(budgetFor(funds,10000,1500,true),0);
+test("25-cent budget can buy a 20c contract including fee reserve",()=>{
+ const b={equityCents:500,cashCents:500,exchangeCashCents:500,anchorCents:500,wagerCents:25,openExposureCents:0,manual:true,feeReserveUnits:200};
+ assert.equal(conservativeBudget({...b,limitUnits:2000}).maxCount,1);
+ assert.equal(conservativeBudget({...b,limitUnits:2400}).maxCount,0);
 });
