@@ -257,7 +257,7 @@ internal class KalshiPatternLiveWorker(
     private fun needsFunding(m:KalshiPhoneApi.PatternMarket):Boolean {
         val budget=desiredBudget()
         return m.exchangeIndex>=0&&budget>0L&&m.exchangeIndex !in unavailableShards&&
-            (fundedShards[m.exchangeIndex]?:0L)<budget
+            !fundedShards.containsKey(m.exchangeIndex)
     }
     /** Only run without exposure, outside the minute observation/exit path.
      * The journal is written before an internal transfer and survives restart.
@@ -281,6 +281,7 @@ internal class KalshiPatternLiveWorker(
             if(state=="complete"||state=="failed"){
                 ledger.clearFundingPending(pending,state)
                 if(state=="failed")unavailableShards.add(pending.destination)
+                if(state=="complete")fundedShards.remove(pending.source)
                 lastFundingCheck=now
             }else require(state=="pending")
             return
@@ -310,6 +311,7 @@ internal class KalshiPatternLiveWorker(
                 if(code in setOf("HTTP_409_FUNDING_PLAN_STALE","HTTP_409_FUNDING_OPEN_POSITION",
                     "HTTP_400_FUNDING_INVALID_PLAN","HTTP_409_PATTERN_EXECUTION_DISABLED")){
                     ledger.clearFundingPending(record,code)
+                    unavailableShards.add(record.destination)
                 }else ledger.log("FUNDING_WAIT","Transfer outcome uncertain; checking history only: $code")
             }
             return
