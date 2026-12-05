@@ -149,3 +149,14 @@ test("fresh risk validation rejects current drawdown even with an old valid phon
  await assert.rejects(enter({...base,anchorCents:16484,wagerCents:4945,requireFunded:true,marketFunds,kalshi:f.kalshi}),/PATTERN_DRAWDOWN_LOCK/);
  assert.equal(f.writes.length,0);
 });
+
+test("live entry quotes preserve one real ask and reject unavailable or invalid books",()=>{
+ const {liveBookSample}=require("../lib/kalshi-pattern-gateway");
+ assert.deepEqual(liveBookSample({yes_dollars:[["0.90","1.00"]],no_dollars:[]}),{quote:{yesBid:9000,yesAsk:10000}});
+ assert.deepEqual(liveBookSample({yes_dollars:[],no_dollars:[["0.80","2.00"]]}),{quote:{yesBid:0,yesAsk:2000}});
+ assert.deepEqual(liveBookSample({yes_dollars:[],no_dollars:[]}),{reason:"NO_EXECUTABLE_ASK"});
+ assert.deepEqual(liveBookSample({yes_dollars:[["0.90","0.00"]]}),{reason:"NO_EXECUTABLE_ASK"});
+ assert.deepEqual(liveBookSample({yes_dollars:[["0.60","1.00"]],no_dollars:[["0.40","1.00"]]}),{reason:"CROSSED_BOOK"});
+ assert.deepEqual(liveBookSample({yes_dollars:[["oops","1.00"]]}),{reason:"INVALID_BOOK_SCHEMA"});
+ assert.equal(bookSample({yes_dollars:[["0.90","1.00"]]}),null);
+});
