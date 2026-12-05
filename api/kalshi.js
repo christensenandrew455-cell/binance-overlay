@@ -301,7 +301,7 @@ module.exports=async function handler(req,res){
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
       scheduleVersion:"original-hours-v1",
-      patternScheduleVersion:patternSchedule.VERSION,
+      patternScheduleVersion:require("../lib/kalshi-60-live").VERSION,
       patternLiveExecutionEnabled:patternExecutionEnabled(),
       patternExitVersion:"off-minute-fok-entry-v1",
       patternRiskVersion:"fresh-balance-v1",
@@ -362,8 +362,9 @@ module.exports=async function handler(req,res){
       const sample={ticker,closeTime,exchangeIndex,observedAt,...q};
       return res.status(200).json({sample:{...sample,proof:patternProof(req,"exit_quote",sample)}});
     }
-    if(action==="pattern_samples"){
+    if(action==="pattern_samples"||action==="pattern_live_samples"){
       authenticate(req);
+      const direct=action==="pattern_live_samples";
       if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>9)
         return reject(res,400,"INVALID_PATTERN_MARKETS");
       const claims=body.markets.map(t=>readPatternProof(req,t,"market"));
@@ -372,13 +373,14 @@ module.exports=async function handler(req,res){
       const receivedAt=Date.now();
       const target=body.targetMs;
       const timing=require("../lib/kalshi-pattern-sample-timing");
-      const plan=timing.planMinuteRead(target,receivedAt);
+      const plan=direct?{ok:true}:timing.planMinuteRead(target,receivedAt);
       if(!plan.ok)return res.status(200).json({samples:[],diagnostics:{reason:plan.reason,receivedAt,target}});
-      const started=await timing.waitForMinute(target);
-      const startReason=timing.startReason(target,started);
+      const started=direct?Date.now():await timing.waitForMinute(target);
+      const startReason=direct?null:timing.startReason(target,started);
       if(startReason)return res.status(200).json({samples:[],diagnostics:{reason:startReason,receivedAt,started,target}});
       if(claims.some(m=>!m||!patternSchedule.coinForTicker(m.ticker)||
-        !Number.isFinite(Date.parse(m.closeTime))||started<Date.parse(m.closeTime)-900000||started>=Date.parse(m.closeTime))||
+        !Number.isFinite(Date.parse(m.closeTime))||started<Date.parse(m.closeTime)-(direct?180000:900000)||started>=Date.parse(m.closeTime)||
+        (direct&&patternSchedule.coinForTicker(m.ticker)!=="BTC"))||
         new Set(claims.map(m=>m.ticker)).size!==claims.length)return reject(res,400,"INVALID_PATTERN_MARKETS");
       const params=new URLSearchParams();for(const m of claims)params.append("tickers",m.ticker);
       const result=await kalshi("GET","/markets/orderbooks?"+params.toString());
@@ -387,7 +389,7 @@ module.exports=async function handler(req,res){
       const diagnostics={receivedAt,started,observedAt,target:target??null,
         requestMs:observedAt-started,requested:claims.length,received:Array.isArray(result.orderbooks)?result.orderbooks.length:0};
       if(!Array.isArray(result.orderbooks))return res.status(200).json({samples:[],diagnostics:{...diagnostics,reason:"INVALID_BOOK_RESPONSE"}});
-      const observationReason=timing.observationReason(target,started,observedAt);
+      const observationReason=direct?(observedAt-started>2000?"STALE_BOOK":null):timing.observationReason(target,started,observedAt);
       if(observationReason)return res.status(200).json({samples:[],diagnostics:{...diagnostics,reason:observationReason}});
       const samples=[];
       const missing=[],empty=[];
@@ -415,7 +417,7 @@ module.exports=async function handler(req,res){
           Date.now()<Date.parse(m.closeTime)-900000)return reject(res,409,"FUNDING_MARKET_STALE");
         const total=await funds();
         const balances=await kalshi("GET","/portfolio/subaccounts/balances");
-        const result=funding.planFunding({total,balances,destination:m.exchangeIndex,anchor:body.anchorCents,wager:body.wagerCents});
+        const result=funding.planFunding({total,balances,destination:m.exchangeIndex,anchor:body.anchorCents,wager:body.wagerCents,manual:body.manual===true});
         if(result.plan)return res.status(200).json({...result,proof:patternProof(req,"funding",result.plan)});
         return res.status(200).json(result);
       }
@@ -435,6 +437,7 @@ module.exports=async function handler(req,res){
       if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
       const gateway=require("../lib/kalshi-pattern-gateway");
       if(action==="pattern_buy"){
+        if(body.ruleId!==require("../lib/kalshi-60-live").RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED");
         const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         const record=await gateway.enter({kalshi,marketFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
