@@ -179,7 +179,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         layout.addView(label("Trading balance ($)",14f));layout.addView(balanceInput)
         layout.addView(label("Trailing distance (1–30 cents)",14f));layout.addView(trailInput)
-        AlertDialog.Builder(this).setTitle("Live trading settings").setMessage("Set your own balance. The intended trade amount is 30% of that value; orders cannot exceed available cash.")
+        AlertDialog.Builder(this).setTitle("Live trading settings").setMessage("Set your own balance. Confirmed net profits and losses update it after every closed trade; the next trade uses 30%. Orders cannot exceed available cash.")
             .setView(layout).setNegativeButton("Cancel",null)
             .setPositiveButton("Save"){_,_->
                 val result=runCatching{

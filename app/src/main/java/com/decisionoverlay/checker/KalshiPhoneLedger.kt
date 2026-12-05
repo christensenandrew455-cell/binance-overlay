@@ -10,15 +10,21 @@ import java.util.UUID
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 3) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 4) {
     private val zone = ZoneId.of("America/New_York")
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
-    fun liveBalance():Long=livePrefs.getLong("balanceCents",0L)
-    fun liveTrail():Int=livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)
+    @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
+    @Synchronized fun liveTrail():Int=readableDatabase.rawQuery("SELECT trail_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)}
     @Synchronized fun saveLiveSettings(balance:Long,trail:Int){
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
         require(balance in 1L..9_007_199_254_740_991L && trail in 1..30)
-        check(livePrefs.edit().putLong("balanceCents",balance).putInt("trailCents",trail).commit())
+        val db=writableDatabase
+        db.beginTransaction()
+        try{
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=? WHERE id=1",arrayOf(balance,trail))
+            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(Kalshi60LiveStrategy.stake(balance)))
+            db.setTransactionSuccessful()
+        }finally{db.endTransaction()}
     }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
@@ -34,6 +40,20 @@ internal class KalshiPhoneLedger(context: Context) :
             id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, name TEXT NOT NULL, message TEXT NOT NULL)""")
         createPatternJournal(db)
         createFundingJournal(db)
+        createLiveSettings(db)
+    }
+    private fun createLiveSettings(db:SQLiteDatabase){
+        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL)")
+        db.execSQL("INSERT OR IGNORE INTO live_settings(id,balance_cents,trail_cents) VALUES(1,?,?)",arrayOf(livePrefs.getLong("balanceCents",0L),livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)))
+    }
+    /** Must execute in the same transaction as confirmed settlement, never on a quote or unconfirmed fill. */
+    private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long){
+        if(ruleId!=Kalshi60LiveStrategy.RULE_ID)return
+        val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
+        val after=Kalshi60LiveStrategy.balanceAfterTrade(before,pnl)
+        db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(Kalshi60LiveStrategy.stake(after)))
+        log("LIVE_BALANCE","beforeCents=$before netPnlCents=$pnl balanceCents=$after nextStakeCents=${Kalshi60LiveStrategy.stake(after)}")
     }
     private fun createPatternJournal(db:SQLiteDatabase){
         db.execSQL("""CREATE TABLE IF NOT EXISTS pattern_orders(
@@ -46,6 +66,7 @@ internal class KalshiPhoneLedger(context: Context) :
     override fun onUpgrade(db: SQLiteDatabase, old: Int, next: Int) {
         if(old<2)createPatternJournal(db)
         if(old<3)createFundingJournal(db)
+        if(old<4)createLiveSettings(db)
     }
     private fun createFundingJournal(db:SQLiteDatabase){
         db.execSQL("""CREATE TABLE IF NOT EXISTS funding_pending(
@@ -130,9 +151,16 @@ internal class KalshiPhoneLedger(context: Context) :
         require(recoveryTargets().contains(t))
         val net=r.revenueMicros-r.fill.notionalMicros-r.fill.feeMicros
         val pnl=java.math.BigDecimal(net).movePointLeft(4).setScale(0,java.math.RoundingMode.HALF_UP).longValueExact()
-        writableDatabase.execSQL("""UPDATE pattern_orders SET status='SETTLED',buy_order=?,quantity=?,remaining='0',
-            paid_micros=?,fees_micros=?,returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND status='CLAIMED'""",
-            arrayOf(r.orderId,r.fill.quantity.toPlainString(),r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,t.ticker))
+        val db=writableDatabase
+        db.beginTransaction()
+        try{
+            val rule=db.rawQuery("SELECT rule_id FROM pattern_orders WHERE ticker=? AND status='CLAIMED'",arrayOf(t.ticker)).use{check(it.moveToFirst());it.getInt(0)}
+            db.execSQL("""UPDATE pattern_orders SET status='SETTLED',buy_order=?,quantity=?,remaining='0',
+                paid_micros=?,fees_micros=?,returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND status='CLAIMED'""",
+                arrayOf(r.orderId,r.fill.quantity.toPlainString(),r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,t.ticker))
+            applyLivePnl(db,rule,pnl)
+            db.setTransactionSuccessful()
+        }finally{db.endTransaction()}
         log("PATTERN_RECOVERED","market=${t.ticker} order=${t.orderId} pnlCents=$pnl")
         return pnl
     }
@@ -180,13 +208,16 @@ internal class KalshiPhoneLedger(context: Context) :
         db.beginTransaction()
         var pnl=0L
         try {
-            db.rawQuery("SELECT paid_micros,fees_micros,returned_micros FROM pattern_orders WHERE ticker=? AND status='OPEN'",arrayOf(ticker)).use{
+            var ruleId=0
+            db.rawQuery("SELECT paid_micros,fees_micros,returned_micros,rule_id FROM pattern_orders WHERE ticker=? AND status='OPEN'",arrayOf(ticker)).use{
                 check(it.moveToFirst())
+                ruleId=it.getInt(3)
                 val net=it.getLong(2)+settlementMicros-it.getLong(0)-it.getLong(1)
                 pnl=java.math.BigDecimal(net).movePointLeft(4).setScale(0,java.math.RoundingMode.HALF_UP).longValueExact()
             }
             db.execSQL("""UPDATE pattern_orders SET status='SETTLED',remaining='0',returned_micros=returned_micros+?,settled=?,pnl_cents=?
                 WHERE ticker=? AND status='OPEN'""",arrayOf(settlementMicros,System.currentTimeMillis(),pnl,ticker))
+            applyLivePnl(db,ruleId,pnl)
             db.setTransactionSuccessful()
         } finally {db.endTransaction()}
         log("PATTERN_SETTLED","market=$ticker pnlCents=$pnl settlementMicros=$settlementMicros")
@@ -301,7 +332,7 @@ internal class KalshiPhoneLedger(context: Context) :
             forceStop("50% drawdown: automatic trading locked")
             return null
         }
-        // Fixed 30% of the user-entered balance until settings are changed while stopped.
+        // Stake is updated atomically with each confirmed live-strategy net settlement.
         if(s.wager<70L || funds.cashCents<70L)return null
         return s.wager
     }

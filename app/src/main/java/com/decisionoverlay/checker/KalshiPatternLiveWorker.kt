@@ -159,6 +159,7 @@ internal class KalshiPatternLiveWorker(
         val pnl=ledger.patternFinish(p.market.ticker,settlementMicros)
         position=null
         wager=null;lastRisk=0L
+        fundedShards.clear();fundingPlan=null;lastFundingCheck=0L
         settled(p.market.ticker,pnl)
     }
     private fun checkSettlement(now:Long){
