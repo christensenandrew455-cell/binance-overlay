@@ -307,6 +307,7 @@ module.exports=async function handler(req,res){
       patternRiskVersion:"fresh-balance-v1",
       patternDiscoveryVersion:"next-market-v1",
       patternStreamVersion:"four-coin-orderbook-delta-v1",
+      patternFastPreviewVersion:"server-prepared-read-only-v1",
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
@@ -468,7 +469,7 @@ module.exports=async function handler(req,res){
       const record=await gateway.exit({kalshi,position,quote:q,attempt:body.attempt});
       return res.status(200).json({receipt:record.receipt,token:patternProof(req,"receipt",record)});
     }
-    if(action==="pattern_live_stream"){
+    if(action==="pattern_live_stream"||action==="pattern_fast_preview"){
       authenticate(req);
       const coins=require("../lib/kalshi-60-live").COINS;
       if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>coins.length)
@@ -483,8 +484,18 @@ module.exports=async function handler(req,res){
         new Set(claims.map(m=>patternSchedule.coinForTicker(m.ticker))).size!==claims.length)
         return reject(res,400,"INVALID_PATTERN_MARKETS");
       const {streamPatternQuotes}=require("../lib/kalshi-pattern-live-stream");
+      let preview=null;
+      if(action==="pattern_fast_preview"){
+        const {FastEntryPreview,readFastRisk,validPolicy}=require("../lib/kalshi-fast-entry-preview");
+        if(!validPolicy(body.anchorCents,body.wagerCents))return reject(res,400,"INVALID_FAST_PREVIEW_POLICY");
+        // Only GET requests are available to preview risk preparation. No
+        // order, transfer or other upstream write can be reached by this mode.
+        const readOnly=(method,path)=>{if(method!=="GET")throw Error("FAST_PREVIEW_READ_ONLY");return kalshi(method,path);};
+        preview=new FastEntryPreview({claims,anchorCents:body.anchorCents,wagerCents:body.wagerCents,
+          readRisk:()=>readFastRisk({kalshi:readOnly,readTotal:()=>funds()})});
+      }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
-        sample=>patternProof(req,"quote",sample));
+        sample=>patternProof(req,"quote",sample),preview);
     }
     if(action==="pattern_stream") {
       authenticate(req);
