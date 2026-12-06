@@ -43,6 +43,13 @@ class Kalshi60LiveStrategyTest {
         assertTrue(Kalshi60LiveStrategy.matches(market,close,p,e.copy(streamId="b")).isEmpty())
         assertTrue(Kalshi60LiveStrategy.matches(market,close,p,q(49,"80","100")).isEmpty())
     }
+    @Test fun wholeContractBudgetIncludesFeeReserve(){
+        assertEquals(22L,Kalshi60LiveStrategy.entryCostCents(BigDecimal("20")))
+        assertEquals(24L,Kalshi60LiveStrategy.entryCostCents(BigDecimal("22")))
+        assertEquals(24L,Kalshi60LiveStrategy.entryCostCents(BigDecimal("21.01")))
+        assertEquals(25L,Kalshi60LiveStrategy.entryCostCents(BigDecimal("22.01")))
+        assertEquals(26L,Kalshi60LiveStrategy.entryCostCents(BigDecimal("24")))
+    }
     @Test fun compoundOnlyNetRealizedPnl(){
         assertEquals(25L,Kalshi60LiveStrategy.stake(500L))
         assertEquals(400L,Kalshi60LiveStrategy.stake(8000L))

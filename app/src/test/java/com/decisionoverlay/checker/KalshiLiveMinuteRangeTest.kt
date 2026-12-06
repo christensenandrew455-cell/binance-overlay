@@ -18,6 +18,14 @@ class KalshiLiveMinuteRangeTest{
         assertTrue(s.contains("entryChecks=3 exitChecks=1 validQuotes=3 missing=1 matches=1"))
         assertTrue(s.contains("blocked=BUDGET_BELOW_ORDER_COST:1"))
     }
+    @Test fun budgetBlocksIdentifySideAndActualCost(){
+        val r=KalshiLiveMinuteRange("KXBTC15M-TEST",0L)
+        assertTrue(r.budgetBlock("NO",BigDecimal("84"),24,86))
+        assertFalse(r.budgetBlock("NO",BigDecimal("90"),24,92))
+        r.affordableMatch()
+        assertTrue(r.summary().contains("affordableMatches=1"))
+        assertTrue(r.summary().contains("budgetBlockedYES=NA budgetBlockedNO=84..90 stakeCents=24..24 requiredCents=86..92"))
+    }
     @Test fun partialQuotesNeverLogSentinelAsPrice(){
         val r=KalshiLiveMinuteRange("KXBTC15M-TEST",0L)
         r.addAsks(BigDecimal(100),BigDecimal(10))

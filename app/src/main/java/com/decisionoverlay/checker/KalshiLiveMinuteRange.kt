@@ -18,6 +18,20 @@ internal class KalshiLiveMinuteRange(val ticker:String,val minuteStart:Long){
     private val yesBid=Range()
     private val noBid=Range()
     private val blocked=linkedMapOf<String,Int>()
+    private val budgetBlockedYes=Range()
+    private val budgetBlockedNo=Range()
+    private val rejectedStake=Range()
+    private val rejectedCost=Range()
+    private var affordableMatches=0
+    fun affordableMatch(){affordableMatches++}
+    fun budgetBlock(side:String,ask:BigDecimal,stake:Long,cost:Long):Boolean{
+        val first=budgetBlockedYes.low==null&&budgetBlockedNo.low==null
+        if(side=="YES")budgetBlockedYes.add(ask) else budgetBlockedNo.add(ask)
+        rejectedStake.add(BigDecimal(stake))
+        rejectedCost.add(BigDecimal(cost))
+        block("BUDGET_BELOW_ORDER_COST")
+        return first
+    }
     private val rejected=linkedMapOf<String,Int>()
     private var oneSided=0
     var entryChecks=0
@@ -42,5 +56,7 @@ internal class KalshiLiveMinuteRange(val ticker:String,val minuteStart:Long){
         " entryChecks=$entryChecks exitChecks=$exitChecks validQuotes=$quoteCount missing=$missing matches=$matches"+
         " oneSided=$oneSided"+
         (if(rejected.isEmpty())"" else " missingReasons="+rejected.entries.joinToString(","){"${it.key}:${it.value}"})+
-        (if(blocked.isEmpty())"" else " blocked="+blocked.entries.joinToString(","){"${it.key}:${it.value}"})
+        (if(blocked.isEmpty())"" else " blocked="+blocked.entries.joinToString(","){"${it.key}:${it.value}"})+
+        " affordableMatches=$affordableMatches"+
+        (if(rejectedStake.low==null)"" else " budgetBlockedYES=${budgetBlockedYes.format()} budgetBlockedNO=${budgetBlockedNo.format()} stakeCents=${rejectedStake.format()} requiredCents=${rejectedCost.format()}")
 }

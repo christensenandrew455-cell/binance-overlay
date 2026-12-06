@@ -160,3 +160,20 @@ test("live entry quotes preserve one real ask and reject unavailable or invalid 
  assert.deepEqual(liveBookSample({yes_dollars:[["oops","1.00"]]}),{reason:"INVALID_BOOK_SCHEMA"});
  assert.equal(bookSample({yes_dollars:[["0.90","1.00"]]}),null);
 });
+
+test("24c total budget submits both 20c entry sides with at most 22c limit",async()=>{
+ const {RULE_ID}=require("../lib/kalshi-60-live");
+ for(const mirrored of [false,true]){
+  const f=fake();f.setNextFill("1.00");
+  const p={...prior,observedAt:close-100000,yesBid:mirrored?9000:0,yesAsk:mirrored?10000:1000};
+  const e={...entry,observedAt:close-50000,yesBid:mirrored?8000:0,yesAsk:mirrored?10000:2000};
+  const args={...base,id:RULE_ID,prior:p,entry:e,mirrored,wagerCents:24,requireFunded:true,now:()=>e.observedAt+100,kalshi:f.kalshi};
+  const result=await enter(args);
+  assert.equal(result.budgetCents,24);assert.equal(result.limitUnits,2200);
+  assert.equal(f.writes[0].price,mirrored?"0.7800":"0.2200");
+  assert.equal(f.writes[0].count,"1.00");
+  const g=fake();
+  await assert.rejects(enter({...args,wagerCents:21,kalshi:g.kalshi}),/PATTERN_BUDGET_UNAVAILABLE/);
+  assert.equal(g.writes.length,0);
+ }
+});
