@@ -33,3 +33,24 @@ test("fresh snapshots are requested at both strategy boundaries",()=>{
  assert.deepEqual(boundaryTimes(close,close-90000),[close-60000]);
  assert.deepEqual(boundaryTimes(close,close-30000),[]);
 });
+
+test("omitted empty snapshot sides keep four-market subscription alive",()=>{
+ const b=new PatternBooks([btc,eth]);
+ const one=snap(btc,2,[["0.90","1.00"]],[]);
+ delete one.msg.no_dollars_fp;
+ assert.equal(b.apply(one).no,"0.1000");
+ const other=snap(eth,3,[],[["0.90","2.00"]]);
+ delete other.msg.yes_dollars_fp;
+ assert.equal(b.apply(other).yes,"0.1000");
+ assert.equal(b.apply({type:"ok",sid:7,seq:4,msg:{market_tickers:[btc,eth]}}),null);
+ b.apply(delta(btc,5,"yes","0.80","1.00"));
+ assert.equal(b.apply(delta(btc,6,"yes","0.90","-1.00")).no,"0.2000");
+ const empty=snap(eth,7,[],[]);
+ delete empty.msg.yes_dollars_fp;delete empty.msg.no_dollars_fp;
+ assert.equal(b.apply(empty).yes,null);
+ assert.throws(()=>b.apply(delta(btc,9,"yes","0.80","-1.00")),/SEQUENCE_GAP/);
+});
+test("missing timestamps never produce signed evidence",()=>{
+ const close=1000000,c={ticker:btc,closeTime:new Date(close).toISOString(),exchangeIndex:0};
+ assert.throws(()=>sampleFor(c,{yes:null,no:"0.20"},close-50000,undefined,"id",1),/MISSING_EXCHANGE_TIMESTAMP/);
+});
