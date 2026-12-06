@@ -35,14 +35,16 @@ class KalshiOvernightBacktestService:Service(){
         fun launch(context:Context,series:String?,first:Long,last:Long,research:Boolean=false){
             synchronized(lock){
                 if(active!=null)return
+                check(!KalshiPhoneTradingService.isWorkerRunning()){"Live trader is still stopping. Try again after it stops."}
                 active=AtomicBoolean(false)
+                setProgress(context,"Starting backtest service…")
                 recentMode=series==KalshiRecentBacktest.SELECTOR
                 flowMode=series==KalshiIndexVolumeHistory.SELECTOR
                 try {
                     val intent=Intent(context,KalshiOvernightBacktestService::class.java)
                         .putExtra("series",series).putExtra("first",first).putExtra("last",last).putExtra("research",research)
                     ContextCompat.startForegroundService(context,intent)
-                } catch(e:Exception){active=null;throw e}
+                } catch(e:Exception){active=null;setProgress(context,"Backtest could not start: "+e.javaClass.simpleName);throw e}
             }
         }
         fun progress(context:Context):String =
@@ -100,7 +102,8 @@ class KalshiOvernightBacktestService:Service(){
                 .apply{setReferenceCounted(false);acquire()}
         }catch(_:Exception){wake=null}
         Thread({
-            var finalStatus="Backtest interrupted; open the app to run again."
+            var phase="initialization"
+            var finalStatus="Backtest did not complete during $phase"
             val recent=series==KalshiRecentBacktest.SELECTOR
             val flow=series==KalshiIndexVolumeHistory.SELECTOR
             val previous=slot(this,recent,flow)
@@ -115,8 +118,12 @@ class KalshiOvernightBacktestService:Service(){
                 if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
                 val startingFunds=if(research)KalshiPhoneApi(this).balance() else null
+                phase="history authorization"
+                setProgress(this,"Authorizing historical data…")
                 KalshiHistoryAuth.authorize()
-                val rawReport=KalshiRawHistoryExport().export(series,first,last,exportTmp,{cancelled.get()||ledger.status().active},research){text->
+                phase="historical download"
+                val rawReport=KalshiRawHistoryExport().export(series,first,last,exportTmp,{cancelled.get()||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()},research){text->
+                    phase=text.take(160).replace("\n"," / ")
                     setProgress(this,text)
                     runCatching{manager.notify(NOTIFICATION,note(text,true))}
                 }
@@ -128,7 +135,8 @@ class KalshiOvernightBacktestService:Service(){
                     }+"\n\nHistory coverage\n"+rawReport
                 }else rawReport
                 synchronized(lock){
-                    if(cancelled.get()||ledger.status().active)error("BACKTEST_CANCELLED")
+                    phase="saving export"
+                    if(cancelled.get()||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("BACKTEST_CANCELLED")
                     reportTmp.writeText(report,Charsets.UTF_8)
                     if(!getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString(if(flow)"flow_slot" else if(recent)"recent_slot" else "slot",next).commit())
                         error("Could not save export")
@@ -140,8 +148,12 @@ class KalshiOvernightBacktestService:Service(){
                     }
                     finalStatus="CSV saved. Open BACKTEST to download."
                 }
-            }catch(e:Exception){
-                finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)
+             }catch(e:Exception){
+                finalStatus="Backtest stopped: "+e.javaClass.simpleName+" — "+(e.message?.take(160)?:"no detail")+"\nStage: "+phase
+            }catch(e:LinkageError){
+                finalStatus="Backtest failed: "+e.javaClass.simpleName+" — "+(e.message?.take(160)?:"runtime incompatibility")+"\nStage: "+phase
+            }catch(e:OutOfMemoryError){
+                finalStatus="Backtest failed: Android memory exhausted\nStage: "+phase
             }finally{
                 KalshiHistoryAuth.clear()
                 if(flow)KalshiIndexVolumeHistory.clear()
@@ -150,7 +162,7 @@ class KalshiOvernightBacktestService:Service(){
                         exportTmp.delete()
                         reportTmp.delete()
                         resultsTmp.delete()
-                        if(cancelled.get())finalStatus="Backtest stopped. Partial export discarded."
+                        if(cancelled.get())finalStatus="Backtest cancelled. Partial export discarded.\nStage: "+phase
                     }
                     setProgress(this,finalStatus)
                     runCatching{ledger.close()}

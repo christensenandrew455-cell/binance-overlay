@@ -178,7 +178,7 @@ internal class KalshiRawHistoryExport {
         }
         error("Kalshi request failed")
     }
-    private fun list(series:String,path:String,archived:Boolean,first:Long,last:Long,cancel:()->Boolean,progress:(String)->Unit,allowUnsettled:Boolean=false):List<Market>{
+    private fun list(series:String,path:String,archived:Boolean,first:Long,last:Long,cancel:()->Boolean,progress:(String)->Unit,allowUnsettled:Boolean=false,compact:Boolean=false):List<Market>{
         val result=linkedMapOf<String,Market>()
         val seen=hashSetOf<String>()
         var cursor=""
@@ -191,7 +191,8 @@ internal class KalshiRawHistoryExport {
                 val close=runCatching{Instant.parse(m.getString("close_time")).epochSecond}.getOrNull()?:continue
                 val side=m.optString("result").lowercase(Locale.US)
                 if(close in first..last&&ticker.matches(Regex(Regex.escape(series)+"-[A-Z0-9-]+"))&&(allowUnsettled||side in setOf("yes","no"))){
-                    result[ticker]=Market(ticker,close,side,archived,runCatching{Instant.parse(m.getString("settlement_ts")).epochSecond}.getOrNull()?.takeIf{it>=close},m)
+                    val raw=if(compact)JSONObject().put("floor_strike",m.opt("floor_strike")?:JSONObject.NULL).put("expiration_value",m.opt("expiration_value")?:JSONObject.NULL) else m
+                    result[ticker]=Market(ticker,close,side,archived,runCatching{Instant.parse(m.getString("settlement_ts")).epochSecond}.getOrNull()?.takeIf{it>=close},raw)
                 }
             }
             cursor=r.optString("cursor")
@@ -246,10 +247,10 @@ internal class KalshiRawHistoryExport {
     }
     private data class Job(val path:String,val markets:List<Market>,val archived:Boolean)
     private fun index(series:String,first:Long,last:Long,cutoff:Long,allCoins:Boolean,
-                      cancel:()->Boolean,progress:(String)->Unit,allowUnsettled:Boolean=false):Indexed {
+                      cancel:()->Boolean,progress:(String)->Unit,allowUnsettled:Boolean=false,compact:Boolean=false):Indexed {
         val query="series_ticker=$series&limit=1000"
-        val markets=list(series,"/markets?$query&min_close_ts=${first-1}&max_close_ts=${last+1}",false,first,last,cancel,progress,allowUnsettled).toMutableList()
-        if(first<=cutoff)markets+=list(series,"/historical/markets?$query",true,first,last,cancel,progress)
+        val markets=list(series,"/markets?$query&min_close_ts=${first-1}&max_close_ts=${last+1}",false,first,last,cancel,progress,allowUnsettled,compact).toMutableList()
+        if(first<=cutoff)markets+=list(series,"/historical/markets?$query",true,first,last,cancel,progress,compact=compact)
         val selected=markets.distinctBy{it.ticker}.sortedBy{it.close}
         val byClose=selected.groupBy{it.close}
         if(allCoins)require(byClose.all{(close,rows)->close%900L==0L&&rows.size==1}){"Ambiguous 15-minute market schedule for $series"}
@@ -311,7 +312,7 @@ internal class KalshiRawHistoryExport {
                 try{future.get()}catch(e:ExecutionException){throw (e.cause?:e)}
             progress("Finding markets: 0/${coins.size} coins")
             for(coin in coins)indexes.submit(Callable{
-                index(coin,first,last,cutoff,series==null||raw||indexFlow,stopped,retryNotice,recentReplay)
+                index(coin,first,last,cutoff,series==null||raw||indexFlow,stopped,retryNotice,recentReplay,compact=indexFlow)
             })
             val all=mutableListOf<Indexed>()
             while(all.size<coins.size){

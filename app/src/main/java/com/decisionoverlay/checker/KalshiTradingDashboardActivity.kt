@@ -425,8 +425,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val existing=if(service.running())null else service.result(this,recent,flow)?.takeIf{it.startsWith(title)}
         val starting=!service.running() && (existing==null || newExport)
         if(starting){
-            if(ledger.status().active || authorizingStart){
-                Toast.makeText(this,"Stop the live trader before running historical requests.",Toast.LENGTH_LONG).show()
+            if(ledger.status().active || KalshiPhoneTradingService.isWorkerRunning() || authorizingStart){
+                Toast.makeText(this,"Stop the live trader and allow its worker to finish shutting down before running historical requests.",Toast.LENGTH_LONG).show()
                 return
             }
             if(!unlocked || authorizingStart || service.running())return
@@ -463,6 +463,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         if(existing!=null){
             panel.addView(button(if(recent)"RUN LATEST 180 MINUTES" else "NEW EXPORT"){dialog.dismiss();showOvernightBacktest(newExport=true,recent=recent,flow=flow)})
         }
+        val retryButton=button("RETRY BACKTEST"){dialog.dismiss();showOvernightBacktest(newExport=true,recent=recent,flow=flow)}
+        retryButton.visibility=android.view.View.GONE
+        panel.addView(retryButton)
         val poll=object:Runnable{
             override fun run(){
                 if(!dialog.isShowing || isFinishing || isDestroyed)return
@@ -477,6 +480,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 }
                 report.text=service.progress(this@KalshiTradingDashboardActivity)
                 if(service.running())handler.postDelayed(this,1500)
+                else retryButton.visibility=android.view.View.VISIBLE
             }
         }
         dialog.setOnDismissListener{handler.removeCallbacks(poll)}
@@ -505,7 +509,6 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val row=LinearLayout(this).apply {orientation=LinearLayout.HORIZONTAL}
         startButton=button("START") { startDirect() }
         stopButton=button("STOP") {
-            KalshiOvernightBacktestService.cancel()
             startRequestId++
             authorizingStart=false
             KalshiPhoneApi(this).clearSession()
