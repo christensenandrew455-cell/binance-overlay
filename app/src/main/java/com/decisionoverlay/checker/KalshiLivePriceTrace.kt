@@ -3,7 +3,6 @@ package com.decisionoverlay.checker
 import java.io.File
 import java.io.OutputStream
 import java.math.BigDecimal
-import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -81,20 +80,20 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
             val v=value?:"NA"
             if(seen&&v==previous)return
             seen=true;previous=v;changes++
-            if(tail.size>=16)tail.removeFirst()
+            if(tail.size>=10)tail.removeFirst()
             tail.addLast(v)
         }
         fun preview()=(if(changes>tail.size)"... " else "")+tail.joinToString(" ").ifEmpty{"NA"}
     }
     private class Minute(val ticker:String,val close:Long,val start:Long){
-        val yes=Path();val no=Path();var frames=0;var unavailable=0
+        val yes=Path();var frames=0;var unavailable=0
         fun add(f:KalshiPatternStream.Frame){
             frames++
             val q=f.sample?.quote
             if(q==null)unavailable++
-            yes.add(price(q?.ask("YES")));no.add(price(q?.ask("NO")))
+            yes.add(price(q?.ask("YES")))
         }
-        fun summary()="${ticker.substringBefore('-').removePrefix("KX").removeSuffix("15M")} close=${Instant.ofEpochMilli(close)} YES ${yes.preview()} | NO ${no.preview()} | updates=$frames unavailable=$unavailable${if(frames==0)" NO_DATA" else ""} (full CSV)"
+        fun summary()="${ticker.substringBefore('-').removePrefix("KX").removeSuffix("15M")} YES ${yes.preview()} ($frames updates${if(unavailable>0)", $unavailable missing" else ""}${if(frames==0)", NO DATA" else ""})"
     }
     private fun writeLoop(){
         val minutes=linkedMapOf<Pair<String,Long>,Minute>()
