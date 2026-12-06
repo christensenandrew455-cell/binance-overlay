@@ -288,12 +288,13 @@ internal class KalshiRawHistoryExport {
         }
     }
     fun export(series:String?,first:Long,last:Long,destination:File,cancel:()->Boolean,research:Boolean=false,progress:(String)->Unit):String {
+        val indexFlow=!research&&series==KalshiIndexVolumeHistory.SELECTOR
         val recentReplay=!research&&series==KalshiRecentBacktest.SELECTOR
         val replayRows=mutableListOf<KalshiRecentBacktest.Result>()
         val multiRaw=!research&&series==MultiCoinRawHistory.SELECTOR
         val btcRaw=!research&&series==BtcRawHistory.SERIES
         val raw=btcRaw||multiRaw||recentReplay
-        val coins=if(research)KalshiPatternCatalog.monitoredCoins.sorted().map{"KX${it}15M"}
+        val coins=if(indexFlow)KalshiIndexVolumeHistory.SERIES else if(research)KalshiPatternCatalog.monitoredCoins.sorted().map{"KX${it}15M"}
             else if(recentReplay)KalshiRecentBacktest.SERIES
             else if(multiRaw)MultiCoinRawHistory.SERIES
             else if(series==null)TenDayCoins.series(get("/series?category=Crypto",cancel,progress).getJSONArray("series")) else listOf(series)
@@ -310,7 +311,7 @@ internal class KalshiRawHistoryExport {
                 try{future.get()}catch(e:ExecutionException){throw (e.cause?:e)}
             progress("Finding markets: 0/${coins.size} coins")
             for(coin in coins)indexes.submit(Callable{
-                index(coin,first,last,cutoff,series==null||raw,stopped,retryNotice,recentReplay)
+                index(coin,first,last,cutoff,series==null||raw||indexFlow,stopped,retryNotice,recentReplay)
             })
             val all=mutableListOf<Indexed>()
             while(all.size<coins.size){
@@ -322,6 +323,12 @@ internal class KalshiRawHistoryExport {
                 }
                 val retry=lastRetry.get()?.let{"\nLast retry: $it"}.orEmpty()
                 progress("Finding markets: ${all.size}/${coins.size} coins • ${all.sumOf{it.selected.size}} found"+retry)
+            }
+            if(indexFlow){
+                val inputs=all.flatMap{index->index.selected.map{m->
+                    KalshiIndexVolumeHistory.Market(index.series,m.ticker,m.close,m.result,m.raw.optDouble("floor_strike",Double.NaN),m.raw.optDouble("expiration_value",Double.NaN))
+                }+index.missing.map{close->KalshiIndexVolumeHistory.Market(index.series,"",close,"",Double.NaN,Double.NaN)}}
+                return KalshiIndexVolumeHistory.export(inputs,first,last,destination,stopped,progress)
             }
             val markets=all.flatMap{it.selected}
             val recent=markets.filterNot{it.archived}

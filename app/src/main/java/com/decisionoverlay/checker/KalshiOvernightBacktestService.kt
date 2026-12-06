@@ -27,6 +27,8 @@ class KalshiOvernightBacktestService:Service(){
         private val lock=Any()
         @Volatile private var active:AtomicBoolean?=null
         @Volatile private var recentMode=false
+        @Volatile private var flowMode=false
+        fun runningFlow()=running()&&flowMode
         fun running()=active!=null
         fun runningRecent()=running()&&recentMode
         fun cancel()=synchronized(lock){active?.set(true)}
@@ -35,6 +37,7 @@ class KalshiOvernightBacktestService:Service(){
                 if(active!=null)return
                 active=AtomicBoolean(false)
                 recentMode=series==KalshiRecentBacktest.SELECTOR
+                flowMode=series==KalshiIndexVolumeHistory.SELECTOR
                 try {
                     val intent=Intent(context,KalshiOvernightBacktestService::class.java)
                         .putExtra("series",series).putExtra("first",first).putExtra("last",last).putExtra("research",research)
@@ -44,14 +47,14 @@ class KalshiOvernightBacktestService:Service(){
         }
         fun progress(context:Context):String =
             context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("progress","Ready").orEmpty()
-        private fun slot(context:Context,recent:Boolean=false)=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString(if(recent)"recent_slot" else "slot",null)
+        private fun slot(context:Context,recent:Boolean=false,flow:Boolean=false)=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString(if(flow)"flow_slot" else if(recent)"recent_slot" else "slot",null)
         private fun csv(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-$it.csv"}?:EXPORT)
         private fun summary(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-$it.txt"}?:REPORT)
         private fun results(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-results-$it.csv"}?:"history-results.csv")
-        fun exportFile(context:Context,recent:Boolean=false):File? = if(recent&&slot(context,true)==null)null else csv(context,slot(context,recent)).takeIf{it.isFile}
+        fun exportFile(context:Context,recent:Boolean=false,flow:Boolean=false):File? = if((recent||flow)&&slot(context,recent,flow)==null)null else csv(context,slot(context,recent,flow)).takeIf{it.isFile}
         fun resultsFile(context:Context):File?=results(context,slot(context)).takeIf{it.isFile}
-        fun result(context:Context,recent:Boolean=false):String? = if(exportFile(context,recent)==null)null else
-            runCatching{summary(context,slot(context,recent)).takeIf{it.exists()}?.readText(Charsets.UTF_8)}.getOrNull() ?: "Raw Kalshi CSV saved. Tap DOWNLOAD."
+        fun result(context:Context,recent:Boolean=false,flow:Boolean=false):String? = if(exportFile(context,recent,flow)==null)null else
+            runCatching{summary(context,slot(context,recent,flow)).takeIf{it.exists()}?.readText(Charsets.UTF_8)}.getOrNull() ?: "Raw Kalshi CSV saved. Tap DOWNLOAD."
         private fun setProgress(context:Context,text:String){
             context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("progress",text).apply()
         }
@@ -99,8 +102,9 @@ class KalshiOvernightBacktestService:Service(){
         Thread({
             var finalStatus="Backtest interrupted; open the app to run again."
             val recent=series==KalshiRecentBacktest.SELECTOR
-            val previous=slot(this,recent)
-            val prefix=if(recent)"recent-" else ""
+            val flow=series==KalshiIndexVolumeHistory.SELECTOR
+            val previous=slot(this,recent,flow)
+            val prefix=if(flow)"flow-" else if(recent)"recent-" else ""
             val next=prefix+if(previous==prefix+"a")"b" else "a"
             val exportTmp=csv(this,next)
             val reportTmp=summary(this,next)
@@ -126,10 +130,10 @@ class KalshiOvernightBacktestService:Service(){
                 synchronized(lock){
                     if(cancelled.get()||ledger.status().active)error("BACKTEST_CANCELLED")
                     reportTmp.writeText(report,Charsets.UTF_8)
-                    if(!getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString(if(recent)"recent_slot" else "slot",next).commit())
+                    if(!getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString(if(flow)"flow_slot" else if(recent)"recent_slot" else "slot",next).commit())
                         error("Could not save export")
                     published=true
-                    if(!recent||previous!=null){
+                    if((!recent&&!flow)||previous!=null){
                         csv(this,previous).delete()
                         summary(this,previous).delete()
                         results(this,previous).delete()
@@ -140,6 +144,7 @@ class KalshiOvernightBacktestService:Service(){
                 finalStatus="Backtest stopped: "+(e.message?.take(120)?:e.javaClass.simpleName)
             }finally{
                 KalshiHistoryAuth.clear()
+                if(flow)KalshiIndexVolumeHistory.clear()
                 synchronized(lock){
                     if(!published){
                         exportTmp.delete()

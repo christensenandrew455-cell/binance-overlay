@@ -313,6 +313,19 @@ module.exports=async function handler(req,res){
     });
     if(action==="start_session") return res.status(200).json(startSession(body));
     if(action==="history_session") return res.status(200).json(startHistorySession());
+    // Licensed index history is NOT exposed through the passwordless public history token.
+    if(action==="index_history_session") return res.status(200).json(startSession(body,"kalshi-index-history-v1"));
+    if(action==="index_history_hour"){
+      authenticate(req,"kalshi-index-history-v1");
+      const id=body.id;
+      const hour=body.hour;
+      if(!["BRTI","ETHUSD_RTI","SOLUSD_RTI","XRPUSD_RTI"].includes(id)||
+        !Number.isSafeInteger(hour)||hour%3600!==0||
+        hour<Math.floor(Date.now()/1000)-105*86400||hour+3600>Math.floor(Date.now()/1000))
+        return reject(res,400,"INVALID_INDEX_HISTORY_WINDOW");
+      const params=new URLSearchParams({id,timespan:"HOUR",timestamp:new Date(hour*1000).toISOString()});
+      return res.status(200).json(await kalshi("GET","/cfbenchmarks/history/values?"+params,undefined,true));
+    }
     if(action==="history_get"){
       authenticate(req,"kalshi-history-v1");
       const path=historyPath(body.path);
