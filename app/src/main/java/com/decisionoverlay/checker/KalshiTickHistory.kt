@@ -146,9 +146,39 @@ internal object KalshiTickHistory {
                     String.format(java.util.Locale.US,"%.1f pages/sec • %d rate limits",pageRate,rateLimited.get())+"\nDownload partial CSV anytime.")
             }
         }
-        destination.bufferedWriter(Charsets.UTF_8,128*1024).use{out->
+        // Resume only from complete CSV rows; an abrupt process stop may leave a torn last row.
+        val done=HashSet<String>()
+        val unfinished=HashMap<String,HashSet<String>>()
+        val previouslyMissing=HashSet<String>()
+        val existing=destination.isFile&&destination.length()>0
+        if(existing){
+            java.io.RandomAccessFile(destination,"rw").use{f->
+                var pos=f.length()-1
+                while(pos>=0){f.seek(pos);if(f.read()==10)break;pos--}
+                if(pos+1<f.length())f.setLength(pos+1)
+            }
+            if(destination.length()>0)destination.bufferedReader(Charsets.UTF_8,256*1024).use{input->
+                require(input.readLine()==HEADER.trimEnd()){ "Unrecognized tick CSV; refusing to overwrite" }
+                var scanned=0L
+                while(true){
+                    val row=input.readLine()?:break
+                    if(++scanned%100000L==0L){check(cancel);if(scanned%1000000L==0L)progress("Resuming: "+scanned+" existing rows checked; no trades redownloaded yet")}
+                    val f=row.split("\",\"",limit=9)
+                    if(f.size<9)continue
+                    val ticker=f[2]
+                    when(f[0].removePrefix("\"")){
+                        "TRADE"->if(ticker !in done&&unfinished.getOrPut(ticker){HashSet()}.add(f[7]))trades.incrementAndGet()
+                        "COMPLETE"->{done.add(ticker);unfinished.remove(ticker)}
+                        "MISSING"->previouslyMissing.add(f[1]+":"+f[3])
+                    }
+                }
+            }
+        }
+        completed.set(done.size.toLong())
+        status(true)
+        java.io.FileOutputStream(destination,true).bufferedWriter(Charsets.UTF_8,128*1024).use{out->
             fun append(data:String){synchronized(writeLock){out.write(data);out.flush()}}
-            append(HEADER)
+            if(destination.length()==0L)append(HEADER)
             try{
                 val cutoff=get("/historical/cutoff",emptyMap(),cancel)
                 val marketCutoff=Instant.parse(cutoff.getString("market_settled_ts")).epochSecond
@@ -158,8 +188,8 @@ internal object KalshiTickHistory {
                     check(cancel)
                     val start=Instant.ofEpochSecond(m.close-900)
                     val end=Instant.ofEpochSecond(m.close)
-                    val seen=HashSet<String>()
-                    var order=0L
+                    val seen=synchronized(unfinished){unfinished.remove(m.ticker)}?:HashSet<String>()
+                    var order=seen.size.toLong()
                     try{
                         append(marker("MARKET",m))
                         val paths=mutableListOf<String>()
@@ -204,7 +234,7 @@ internal object KalshiTickHistory {
                         val byClose=markets.groupBy{it.close}
                         for(close in first..last step 900L){
                             if(close !in byClose){
-                                append(marker("MISSING",Market(series,"",close,"","",""),"No market returned"))
+                                if((series+":"+close) !in previouslyMissing)append(marker("MISSING",Market(series,"",close,"","",""),"No market returned"))
                                 missing.incrementAndGet()
                             }else if(byClose.getValue(close).size>1){
                                 append(marker("AMBIGUOUS",Market(series,"",close,"","",""),"Multiple market tickers"))
@@ -221,7 +251,7 @@ internal object KalshiTickHistory {
                 })}
                 val allMarkets=ArrayList<Market>()
                 repeat(coins.size){check(cancel);allMarkets.addAll(indexes.take().get())}
-                val ordered=allMarkets.sortedByDescending{it.close}
+                val ordered=allMarkets.filter{it.ticker !in done}.sortedByDescending{it.close}
                 // Keep the queue bounded and prioritize the newest time intervals across all coins.
                 var submitted=0
                 var finished=0
