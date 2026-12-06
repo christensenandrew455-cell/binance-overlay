@@ -17,7 +17,8 @@ internal class KalshiPatternLiveWorker(
     private val settled:(String,Long)->Unit
 ) {
     private val catalog=KalshiPatternCatalog
-    private val microRecorder=KalshiBtcMicroRecorder(api,ledger)
+    private var trace:KalshiLivePriceTrace?=null
+    private var traceEvaluation=true
     private val markets=linkedMapOf<String,KalshiPhoneApi.PatternMarket>()
     private val history=HashMap<String,MutableMap<Int,KalshiPhoneApi.PatternSample>>()
     private val discovered=HashMap<String,Long>()
@@ -34,7 +35,7 @@ internal class KalshiPatternLiveWorker(
         reversalAnchors.clear()
     }
     private fun maintainLiveStream(now:Long){
-        val candidates=if(active()&&!exposure())markets.values.filter{
+        val candidates=if(!stopped()&&(active()||exposure()))markets.values.filter{
             now in (it.close.toEpochMilli()-135_000L) until it.close.toEpochMilli()
         } else emptyList()
         val earliest=candidates.minOfOrNull{it.close}
@@ -52,9 +53,16 @@ internal class KalshiPatternLiveWorker(
         if(eligible.isEmpty()){streamRetryAt=0L;streamBackoff=1000L;return}
         if(liveStream==null&&now>=streamRetryAt){
             // All simultaneous markets use one subscription and one exchange sequence.
-            liveStream=api.patternLiveStream(eligible)
+            liveStream=api.patternLiveStream(eligible){frame,close->trace?.quote(frame,close)}
+            traceEvaluation=true
             ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0")
         }
+        val evaluate=active()&&!exposure()
+        if(traceEvaluation!=evaluate){
+            reversalAnchors.clear()
+            traceEvaluation=evaluate
+        }
+        liveStream?.setEvaluationEnabled(evaluate)
     }
     private var lastCooldownLogAt=0L
     private val minuteRanges=HashMap<String,KalshiLiveMinuteRange>()
@@ -401,6 +409,9 @@ internal class KalshiPatternLiveWorker(
             ledger.patternReceiptRecorded(m.ticker,receipt)
             fundedShards.clear();unavailableShards.clear();fundingPlan=null
             pendingEntry=PendingEntry(m,rule,receipt)
+            liveStream?.setEvaluationEnabled(false)
+            traceEvaluation=false
+            reversalAnchors.clear()
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
             lastFillRead=0L
             recoverAccounting(System.currentTimeMillis())
@@ -482,14 +493,14 @@ internal class KalshiPatternLiveWorker(
         val frame=stream.next(50L)?:return
         val m=stream.markets.singleOrNull{it.ticker==frame.ticker}?:return
         val now=System.currentTimeMillis()
-        if(now>=m.close.toEpochMilli()||stream.closed)return
+        if(now>=m.close.toEpochMilli()||stream.closed){trace?.decision(frame,null,null,null,null,"CLOSED_OR_DISCONNECTED");return}
         val range=rangeFor(m.ticker,frame.at)
         range.entryChecks++
         val s=frame.sample
-        if(s==null){range.reject("NO_EXECUTABLE_ASK");return}
-        if(now-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.reject("PHONE_STALE_QUOTE");return}
+        if(s==null){range.reject("NO_EXECUTABLE_ASK");trace?.decision(frame,null,null,null,null,"NO_EXECUTABLE_ASK");return}
+        if(now-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.reject("PHONE_STALE_QUOTE");trace?.decision(frame,null,null,null,null,"PHONE_STALE_QUOTE");return}
         if(s.quote.observedAt.isBefore(m.close.minusSeconds(120))||!s.quote.observedAt.isBefore(m.close)){
-            range.reject("OUTSIDE_MARKET_WINDOW");return
+            range.reject("OUTSIDE_MARKET_WINDOW");trace?.decision(frame,null,null,null,null,"OUTSIDE_MARKET_WINDOW");return
         }
         streamBackoff=1000L
         if(range.entryChecks==1)ledger.log("PATTERN_STREAM_QUOTE","market="+m.ticker+" deliveryMs="+(now-frame.at))
@@ -499,10 +510,15 @@ internal class KalshiPatternLiveWorker(
             val ask=s.quote.ask(side)
             if(ask>BigDecimal.ZERO&&ask<=BigDecimal(10))anchors[side]=s
         }
-        if(s.quote.observedAt.isBefore(m.close.minusSeconds(60)))return
+        if(s.quote.observedAt.isBefore(m.close.minusSeconds(60))){
+            trace?.decision(frame,null,null,null,null,"OBSERVE_ANCHORS")
+            return
+        }
         for(side in listOf("YES","NO")){
-            val prior=anchors[side]?:continue
-            val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,prior.quote,s.quote).firstOrNull{it.side==side}?:continue
+            val prior=anchors[side]
+            if(prior==null){trace?.decision(frame,side,null,null,null,"NO_ANCHOR");continue}
+            val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,prior.quote,s.quote).firstOrNull{it.side==side}
+            if(rule==null){trace?.decision(frame,side,prior.quote.ask(side),null,null,"NO_MATCH");continue}
             range.matches++
             val state=ledger.status()
             val ask=s.quote.ask(side)
@@ -517,15 +533,17 @@ internal class KalshiPatternLiveWorker(
                 else -> null
             }
             if(block!=null){
+                trace?.decision(frame,side,prior.quote.ask(side),state.wager,cost,block)
                 if(block=="BUDGET_BELOW_ORDER_COST"){
                     if(range.budgetBlock(side,ask,state.wager,cost))
                         ledger.log("PATTERN_BUDGET_BLOCK","market=${m.ticker} side=$side askCents=$ask stakeCents=${state.wager} requiredCents=$cost feeReserveCents=${Kalshi60LiveStrategy.FEE_RESERVE_CENTS}")
                 }else range.block(block)
                 continue
             }
-            if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");continue}
+            if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");trace?.decision(frame,side,prior.quote.ask(side),state.wager,cost,"STALE");continue}
             ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} priorAsk=${prior.quote.ask(side)} ask=${s.quote.ask(side)} stakeCents=${state.wager} requiredCents=$cost stopDistance=5c")
-            if(stream.closed){range.block("STREAM_DISCONNECTED");return}
+            if(stream.closed){range.block("STREAM_DISCONNECTED");trace?.decision(frame,side,prior.quote.ask(side),state.wager,cost,"STREAM_DISCONNECTED");return}
+            trace?.decision(frame,side,prior.quote.ask(side),state.wager,cost,"ENTRY_ATTEMPT")
             enter(m,rule,prior,s)
             return
         }
@@ -545,7 +563,8 @@ internal class KalshiPatternLiveWorker(
             force("UNRESOLVED_POSITION_REVIEW");return
         }
         ledger.log("PATTERN_LIVE","BTC ETH SOL XRP; observe final 120s; enter final 60s; 90→80 opposite; 5c below fill; 5% compounded; quoteMode=WEBSOCKET_ORDERBOOK_DELTA intervalMs=0")
-        microRecorder.start()
+        trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
+        ledger.liveTrace=trace
         try {
         while(KalshiPositionSafety.keepMonitoring(stopped(),active(),exposure())){
             try{
@@ -559,7 +578,6 @@ internal class KalshiPatternLiveWorker(
                     sleep(1000);continue
                 }
                 val now=System.currentTimeMillis()
-                microRecorder.market=markets["BTC"]
                 rollMarkets(now)
                 flushMinute(now)
                 maintainLiveStream(now)
@@ -604,8 +622,8 @@ internal class KalshiPatternLiveWorker(
                 sleep(1000)
             }
             // While receiving events, the blocking FIFO wakes immediately on a quote.
-            if(liveStream?.markets?.any{System.currentTimeMillis() in (it.close.toEpochMilli()-120_000L) until it.close.toEpochMilli()}!=true) sleep(50)
+            if(exposure()||liveStream?.markets?.any{System.currentTimeMillis() in (it.close.toEpochMilli()-120_000L) until it.close.toEpochMilli()}!=true) sleep(50)
         }
-        } finally { closeLiveStream();flushMinute(System.currentTimeMillis(),true);microRecorder.close() }
+        } finally { closeLiveStream();flushMinute(System.currentTimeMillis(),true);ledger.liveTrace=null;trace?.close();trace=null }
     }
 }

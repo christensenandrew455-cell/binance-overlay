@@ -93,7 +93,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
         return KalshiQuoteStream(ticker,client.newCall(request))
     }
-    fun patternLiveStream(markets:List<PatternMarket>):KalshiPatternStream {
+    fun patternLiveStream(markets:List<PatternMarket>,onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker) in Kalshi60LiveStrategy.coins})
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
         val request=Request.Builder().url(API_URL)
@@ -103,7 +103,7 @@ internal class KalshiPhoneApi(private val context: Context) {
                 .toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
         val client=http.newBuilder().readTimeout(16,TimeUnit.SECONDS)
             .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
-        return KalshiPatternStream(markets,client.newCall(request))
+        return KalshiPatternStream(markets,client.newCall(request),onFrame)
     }
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()

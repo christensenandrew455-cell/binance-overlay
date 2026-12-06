@@ -324,6 +324,35 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,"Logs copied",Toast.LENGTH_SHORT).show()
     }
 
+    private fun downloadLiveTrace(){
+        val source=KalshiLivePriceTrace.latest(ledger.traceDirectory)
+        if(source==null){Toast.makeText(this,"No live price trace yet",Toast.LENGTH_SHORT).show();return}
+        Thread({
+            val saved=runCatching{
+                val filename=source.name
+                if(Build.VERSION.SDK_INT>=29){
+                    val values=android.content.ContentValues().apply{
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
+                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
+                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS)
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                    }
+                    val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)
+                        ?:error("TRACE_DOWNLOAD_FAILED")
+                    try{
+                        (contentResolver.openOutputStream(uri)?:error("TRACE_DOWNLOAD_FAILED")).use{KalshiLivePriceTrace.copySnapshot(source,it)}
+                        contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)},null,null)
+                    }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+                    "Downloads/"+filename
+                }else{
+                    val dir=getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir
+                    java.io.File(dir,filename).outputStream().use{KalshiLivePriceTrace.copySnapshot(source,it)}
+                    java.io.File(dir,filename).absolutePath
+                }
+            }
+            runOnUiThread{Toast.makeText(this,saved.fold({"Saved: "+it},{"Trace download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()}
+        },"KalshiTraceExport").start()
+    }
     private fun saveBacktestReport(results:Boolean=false,recent:Boolean=false){
         val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this,recent))?:return
         val filename=(if(results)"Kalshi-100-day-results-" else if(recent)"Kalshi-180-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
@@ -478,6 +507,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         content.addView(activePositions)
         content.addView(label("TRADE LOGS",17f))
         content.addView(button("COPY LOGS") {copyLogs()})
+        content.addView(button("DOWNLOAD LIVE PRICE DATA") {downloadLiveTrace()})
         logs=label("—",11f,muted).apply {gravity=Gravity.START}.also{content.addView(it)}
         if(Build.VERSION.SDK_INT>=33&&ContextCompat.checkSelfPermission(
             this,Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)

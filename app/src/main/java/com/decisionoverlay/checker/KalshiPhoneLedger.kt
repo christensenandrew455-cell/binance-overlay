@@ -11,6 +11,8 @@ import java.util.UUID
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
     SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 4) {
+    val traceDirectory=java.io.File(context.applicationContext.filesDir,"kalshi-live-traces")
+    @Volatile var liveTrace:KalshiLivePriceTrace?=null
     private val zone = ZoneId.of("America/New_York")
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
     @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
@@ -240,8 +242,10 @@ internal class KalshiPhoneLedger(context: Context) :
     }
 
     @Synchronized fun log(name: String, message: String) {
+        val at=System.currentTimeMillis()
         writableDatabase.execSQL("INSERT INTO audit(at,name,message) VALUES (?,?,?)",
-            arrayOf(System.currentTimeMillis(), name.take(80), message.take(3000)))
+            arrayOf(at, name.take(80), message.take(3000)))
+        liveTrace?.event(at,name,message.take(3000))
     }
 
     @Synchronized fun updateFunds(funds: KalshiPhoneApi.Funds) {
@@ -447,7 +451,7 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun recentEvents(): String {
         val result=mutableListOf<String>()
         readableDatabase.rawQuery(
-            "SELECT at,name,message FROM audit WHERE name NOT IN ('BTC_MICRO_QUOTES','FUNDING_CHECK','PATTERN_PREFETCH','PATTERN_WATCH','PATTERN_LIVE_SCAN') ORDER BY id DESC LIMIT 22",null
+            "SELECT at,name,message FROM audit WHERE name NOT IN ('BTC_MICRO_QUOTES','FUNDING_CHECK','PATTERN_PREFETCH','PATTERN_WATCH','PATTERN_LIVE_SCAN','PATTERN_MINUTE_RANGE','PATTERN_STREAM_QUOTE','PATTERN_STREAM_START','CONNECTED','WAKE_LOCK','WORKER','PATTERN_LIVE','PATTERN_ORDER_BUDGET') AND NOT (name='PATTERN_STREAM_END' AND (message='reason=MARKET_CLOSED' OR message='reason=MARKET_ROLL_OR_EXPOSURE')) ORDER BY id DESC LIMIT 30",null
         ).use {
             while (it.moveToNext()) {
                 val local=Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalTime()

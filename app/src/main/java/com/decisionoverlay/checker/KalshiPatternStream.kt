@@ -9,9 +9,17 @@ import java.util.concurrent.TimeUnit
 
 /** Ordered live entry observations; the only producer is the authenticated bridge. */
 internal class KalshiPatternStream(
-    val markets:List<KalshiPhoneApi.PatternMarket>, private val call:Call
+    val markets:List<KalshiPhoneApi.PatternMarket>, private val call:Call,
+    private val onFrame:(Frame,Long)->Unit={_,_->}
 ):AutoCloseable {
-    data class Frame(val ticker:String,val sample:KalshiPhoneApi.PatternSample?,val at:Long)
+    data class Frame(val ticker:String,val sample:KalshiPhoneApi.PatternSample?,val at:Long,
+                     val connection:String,val seq:Long,val exchangeAt:Long?,val receivedAt:Long)
+    private val connection=java.util.UUID.randomUUID().toString()
+    private val evaluationLock=Any()
+    private var evaluating=true
+    fun setEvaluationEnabled(enabled:Boolean)=synchronized(evaluationLock){
+        if(evaluating!=enabled){queue.clear();evaluating=enabled}
+    }
     private val queue=ArrayBlockingQueue<Frame>(4096)
     @Volatile var closed=false
         private set
@@ -55,7 +63,11 @@ internal class KalshiPatternStream(
                                     (bid>BigDecimal.ZERO||ask<BigDecimal(100))&&proof.length in 40..8192){"STREAM_BAD_QUOTE"}
                                 KalshiPhoneApi.PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(at),bid,ask,id,seq),proof,market.close)
                             }
-                            if(!queue.offer(Frame(ticker,sample,at)))error("STREAM_OVERFLOW")
+                            val received=Frame(ticker,sample,at,connection,seq,j?.optLong("exchangeAt"),System.currentTimeMillis())
+                            onFrame(received,market.close.toEpochMilli())
+                            synchronized(evaluationLock){
+                                if(evaluating&&!queue.offer(received))error("STREAM_OVERFLOW")
+                            }
                         }
                         else->error("STREAM_BAD_MESSAGE")
                     }
