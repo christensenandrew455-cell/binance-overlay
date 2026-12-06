@@ -454,8 +454,11 @@ module.exports=async function handler(req,res){
       if(action==="pattern_buy"){
         if(body.ruleId!==require("../lib/kalshi-60-live").RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED");
         const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
-        const record=await gateway.enter({kalshi,marketFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
+        const started=Date.now();
+        const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});
+        const record=await gateway.enter({kalshi,marketFunds:readFastFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
+        console.info("PATTERN_ENTRY_TIMING",JSON.stringify({ticker:entry.ticker,serverMs:Date.now()-started,preflight:record.preflight,timing:record.timing}));
         return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,token:patternProof(req,"receipt",record)});
       }
       const position=readPatternProof(req,body.position,"receipt");
