@@ -41,7 +41,7 @@ class KalshiOvernightBacktestService:Service(){
                 if(active!=null)return
                 check(!KalshiPhoneTradingService.isWorkerRunning()){"Live trader is still stopping. Try again after it stops."}
                 active=AtomicBoolean(false)
-                tickMode=series==KalshiTickHistory.SELECTOR
+                tickMode=KalshiTickHistory.isSelector(series)
                 setProgress(context,"Starting backtest service…")
                 recentMode=series==KalshiRecentBacktest.SELECTOR
                 flowMode=series==KalshiIndexVolumeHistory.SELECTOR
@@ -113,7 +113,8 @@ class KalshiOvernightBacktestService:Service(){
             var finalStatus="Backtest did not complete during $phase"
             val recent=series==KalshiRecentBacktest.SELECTOR
             val flow=series==KalshiIndexVolumeHistory.SELECTOR
-            val ticks=series==KalshiTickHistory.SELECTOR
+            val ticks=KalshiTickHistory.isSelector(series)
+            val fastTicks=series==KalshiTickHistory.FAST_SELECTOR
             val previous=slot(this,recent,flow)
             val prefix=if(ticks)"ticks-unused-" else if(flow)"flow-" else if(recent)"recent-" else ""
             val next=prefix+if(previous==prefix+"a")"b" else "a"
@@ -126,10 +127,23 @@ class KalshiOvernightBacktestService:Service(){
                 if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
                 if(ticks){
-                    val file=File(filesDir,"kalshi-ticks-"+System.currentTimeMillis()+".csv")
-                    getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("tick_file",file.name).commit()
+                    val prefs=getSharedPreferences(PREFS,Context.MODE_PRIVATE)
+                    val key=if(fastTicks)"fast_tick_file" else "raw_tick_file"
+                    val legacy=prefs.getString("tick_file",null)?.takeIf{!fastTicks&&it.startsWith("kalshi-ticks-")&&!it.startsWith("kalshi-ticks-fast-")}
+                    val previousName=prefs.getString(key,null)?:legacy
+                    val oldFile=previousName?.let{File(filesDir,it)}?.takeIf{it.isFile}
+                    val oldRangeMatches=if(prefs.contains(key+"_first"))prefs.getLong(key+"_first",0)==first&&prefs.getLong(key+"_last",0)==last else runCatching{
+                        val timestamp=oldFile?.nameWithoutExtension?.substringAfterLast("-")?.toLongOrNull()?:error("No prior date")
+                        val old=BtcRawHistory.closes(java.time.Instant.ofEpochMilli(timestamp))
+                        old.first==first&&old.last==last
+                    }.getOrDefault(false)
+                    val file=oldFile?.takeIf{oldRangeMatches}?:File(filesDir,(if(fastTicks)"kalshi-ticks-fast-" else "kalshi-ticks-")+System.currentTimeMillis()+".csv")
+                    val edit=prefs.edit()
+                    if(legacy!=null&&!prefs.contains("raw_tick_file"))edit.putString("raw_tick_file",legacy)
+                    edit.putString(key,file.name).putLong(key+"_first",first).putLong(key+"_last",last).putString("tick_file",file.name).commit()
                     phase="tick trade download"
-                    finalStatus=KalshiTickHistory.export(first,last,file,{cancelled.get()||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()}){text->
+                    finalStatus=KalshiTickHistory.export(first,last,file,{cancelled.get()||KalshiPhoneTradingService.isWorkerRunning()},fast=fastTicks){text->
+                        if(ledger.status().active)cancelled.set(true)
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
                     }
