@@ -1,6 +1,6 @@
 # BTC final-minute order-flow experiment
 This is a **separate local Node.js 22+ research runner**, not the Android live trading worker.
-It never creates orders, uses funds, or changes the existing trading configuration.
+It defaults to paper mode. An explicit --live argument enables a separate real-money experiment for the primary signal only. It does not change the Android worker or its configuration.
 Stop the old bot separately if you do not want that bot trading during the experiment.
 
 ## Run
@@ -29,4 +29,13 @@ Variants cross four volume windows, four directional shares, four surge threshol
 Estimated taker fees; displayed asks are not guaranteed fills. No live orders, no account-wide budget simulation, no guaranteed win rate.
 Settlement threshold uses the exchange's count of observed final-minute one-second samples; fast 5Hz ticks are separate and never substituted for official averaging samples.
 Binance top-20 depth is partial, order-book depletion can reflect fills or cancellations, the index is multi-exchange, and feed delay may affect signals. The absolute displacement measure is a heuristic, not a forecast of the remaining average. Do not infer a tradable edge from selecting the best of 576 variants on one day.
-Live integration requires a validated capture, independently tested execution, budget enforcement, idempotency and reconciliation before the existing order gateway is changed.
+The standalone live path uses the repository's V2 IOC adapter and fill reconciliation. Android integration and authenticated end-to-end verification are still outstanding.
+
+## Optional real-money execution
+Stop the existing Android trading worker before starting. The standalone runner does not control it.
+After verifying the paper feed and offline tests, explicitly run:
+```sh
+node tools/kalshi-orderflow-research.js --live
+```
+Only the primary configuration may send a real order. It submits one contract, at the observed ask or better, with immediate-or-cancel and no automatic chase. No transfers, compounding, or stop-loss orders. A one-attempt-per-24-hours durable journal in the user's home directory also blocks further attempts in the same run; unknown outcomes block future attempts until manually reconciled. Even an unfilled order uses that attempt. The bot requires at least $1 in cash on the market shard and no existing open positions. Other independently running bots are not covered by this journal. Do not run multiple trading systems on the same account.
+Real order requests, responses, latency, exact fill quantity, fill price/fee records and official settlement P&L are recorded separately. Reconciliation retries are read-only. Uncertain submissions never get automatically resubmitted. The 576 variants remain hypothetical. The live signal is experimental, not a validated trading edge. No order was sent during development.
