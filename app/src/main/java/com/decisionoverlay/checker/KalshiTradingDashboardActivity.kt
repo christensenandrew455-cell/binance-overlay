@@ -326,7 +326,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
 
     private fun saveBacktestReport(results:Boolean=false,recent:Boolean=false){
         val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this,recent))?:return
-        val filename=(if(results)"Kalshi-100-day-results-" else if(recent)"Kalshi-90-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+        val filename=(if(results)"Kalshi-100-day-results-" else if(recent)"Kalshi-180-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -380,7 +380,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label(if(recent)"BTC, ETH, SOL, XRP • latest six completed 15-minute intervals" else "ETH, SOL, XRP • 100 full UTC days each • raw Kalshi data",16f))
+        panel.addView(label(if(recent)"BTC, ETH, SOL, XRP • latest 12 completed 15-minute intervals" else "ETH, SOL, XRP • 100 full UTC days each • raw Kalshi data",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -396,7 +396,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val dialog=AlertDialog.Builder(this).setTitle("BACKTEST")
             .setView(panel).create()
         if(existing!=null){
-            panel.addView(button(if(recent)"RUN LATEST 90 MINUTES" else "NEW EXPORT"){dialog.dismiss();showOvernightBacktest(newExport=true,recent=recent)})
+            panel.addView(button(if(recent)"RUN LATEST 180 MINUTES" else "NEW EXPORT"){dialog.dismiss();showOvernightBacktest(newExport=true,recent=recent)})
         }
         val poll=object:Runnable{
             override fun run(){
@@ -457,7 +457,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             val service=KalshiOvernightBacktestService.Companion
             if(service.running())showOvernightBacktest(recent=service.runningRecent())
             else AlertDialog.Builder(this).setTitle("BACKTEST")
-                .setItems(arrayOf("LAST 90 MINUTES • live strategy","100-DAY RAW EXPORT")){_,which->
+                .setItems(arrayOf("LAST 180 MINUTES • live strategy","100-DAY RAW EXPORT")){_,which->
                     showOvernightBacktest(newExport=which==0,recent=which==0)
                 }.setNegativeButton("CANCEL",null).show()
         })

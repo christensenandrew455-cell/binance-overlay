@@ -8,12 +8,12 @@ import java.time.format.DateTimeFormatter
 
 /** Read-only candle envelope for the live reversal, not a fabricated tick replay. */
 internal object KalshiRecentBacktest {
-    const val SELECTOR="FOUR_COIN_RECENT_90_MINUTES"
-    const val TITLE="90-minute live strategy backtest"
+    const val SELECTOR="FOUR_COIN_RECENT_180_MINUTES"
+    const val TITLE="180-minute live strategy backtest"
     val SERIES=listOf("KXBTC15M","KXETH15M","KXSOL15M","KXXRP15M")
     fun closes(now:Instant):LongRange {
         val last=now.epochSecond/900L*900L
-        return (last-5*900L)..last
+        return (last-11*900L)..last
     }
     enum class Match { NO_MATCH, ORDERED_CANDIDATE, AMBIGUOUS_CANDIDATE, INCOMPLETE }
     data class Ohlc(val open:Double,val low:Double,val high:Double,val close:Double){
