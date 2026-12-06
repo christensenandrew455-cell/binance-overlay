@@ -1,5 +1,5 @@
 "use strict";
-// BTC final-minute reversal research. Market-data only; no order submission.
+// BTC final-minute reversal research. Paper by default; --live explicitly enables one-contract IOC testing.
 // Usage: KALSHI_API_KEY_ID=... KALSHI_KEY_FILE=... node tools/kalshi-orderflow-research.js
 const fs=require("node:fs"), crypto=require("node:crypto"), http=require("node:http");
 const num=x=>x===null||x===undefined||x===""?NaN:Number(x);
@@ -51,6 +51,7 @@ else if(require.main===module)main().catch(e=>{console.error("Research stopped:"
 async function main(){
  const WebSocket=require("ws");
  const {Orderbook}=require("../lib/kalshi-quote-stream");
+ const {createLive}=require("../lib/kalshi-orderflow-live");
  const id=process.env.KALSHI_API_KEY_ID||process.env.KALSHI_API_ID;
  const file=process.env.KALSHI_KEY_FILE;
  const pem=file?fs.readFileSync(file):process.env.KALSHI_API_KEY?.replace(/\\n/g,"\n");
@@ -68,14 +69,14 @@ async function main(){
  const baseline={signals:0,wins:0,losses:0,pnl:0};
  const log=(type,x={})=>fs.writeSync(fd,JSON.stringify({type,receivedAt:Date.now(),...x})+"\n");
  function report(){
-  const data={mode:"paper_only",generatedAt:new Date().toISOString(),primary:baseline,variants:stats,pending:[...pending.keys()]};
+  const data={mode:live.state.enabled?"live_one_contract":"paper_only",live:live.state,generatedAt:new Date().toISOString(),primary:baseline,variants:stats,pending:[...pending.keys()]};
   fs.writeFileSync(prefix+".json.tmp",JSON.stringify(data,null,2),{mode:0o600});
   fs.renameSync(prefix+".json.tmp",prefix+".json");
  }
- function headers(path){
+ function headers(path,method="GET"){
   const ts=String(Date.now());
   return {"KALSHI-ACCESS-KEY":id,"KALSHI-ACCESS-TIMESTAMP":ts,
-   "KALSHI-ACCESS-SIGNATURE":crypto.sign("sha256",Buffer.from(ts+"GET"+path),{key,padding:crypto.constants.RSA_PKCS1_PSS_PADDING,saltLength:32}).toString("base64")};
+   "KALSHI-ACCESS-SIGNATURE":crypto.sign("sha256",Buffer.from(ts+method+path),{key,padding:crypto.constants.RSA_PKCS1_PSS_PADDING,saltLength:32}).toString("base64")};
  }
  async function get(path,params={}){
   const u=new URL("https://external-api.kalshi.com"+path);
@@ -83,6 +84,13 @@ async function main(){
   const r=await fetch(u,{headers:headers(path),signal:AbortSignal.timeout(8000)});
   if(!r.ok)throw Error("GET "+path+" "+r.status);return r.json();
  }
+ async function post(path,body){
+  const r=await fetch("https://external-api.kalshi.com"+path,{method:"POST",
+   headers:{...headers(path,"POST"),"Content-Type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(3000)});
+  const text=await r.text();if(!r.ok)throw Error("POST "+r.status+" "+text.slice(0,500));
+  return JSON.parse(text);
+ }
+ const live=createLive({enabled:process.argv.includes("--live"),apiKeyId:id,get,post,log});
  function connectBinance(){
   if(stopping)return;
   trades=[];depths=[];binanceAt=0;binanceStart=0;lastTradeId=null;
@@ -163,7 +171,7 @@ async function main(){
    if(stopping)return;
    const m=rows[0],strike=num(m.floor_strike),closeAt=Date.parse(m.close_time);
    if(!(strike>0)||!Number.isFinite(closeAt)){log("missing_strike",{ticker:m.ticker});market=null;return;}
-   market={ticker:m.ticker,strike,closeAt};
+   market={ticker:m.ticker,strike,closeAt,exchangeIndex:m.exchange_index};
    log("market",market);connectKalshi(market);
   }catch(e){log("discovery_error",{reason:e.message});}finally{marketBusy=false;}
  }
@@ -243,7 +251,17 @@ async function main(){
    const p={id,side,price:q.ask,fee,at:now,market:market.ticker};
    s.set(id,p);st.signals++;pending.set(market.ticker,market.closeAt);
    log("paper_signal",{...p,config:c,features:f});
-   if(id==="primary"){lastSignal=p;console.log("PAPER",market.ticker,side,q.ask,"required",required,"distance",distance);}
+   if(id==="primary"){
+    lastSignal=p;console.log("SIGNAL",market.ticker,side,q.ask,"required",required,"distance",distance);
+    const m=market;
+    live.onSignal(m,p,()=>{
+     const t=Date.now(),f=lastFeatures,current=top(p.side);
+     return !stopping&&market?.ticker===m.ticker&&m.closeAt-t>=5000&&!!kalshi&&!!binance&&
+      t-bookAt<=750&&t-bookSource<=1500&&t-binanceAt<=750&&!!f&&t-f.at<=750&&
+      !lastReject&&f.market===m.ticker&&f.side===p.side&&qualifies(f,primary)&&
+      !!current&&current.ask>=.10&&current.ask<=p.price&&current.ask-current.bid<=.03&&current.askSize>=1;
+    });
+   }
   }
   record("primary",primary,baseline);
   for(const c of configurations)record(c.id,c,stats[c.id]);
@@ -265,10 +283,11 @@ async function main(){
    }
    for(const ticker of signals.keys())if(ticker!==market?.ticker&&!pending.has(ticker))signals.delete(ticker);
   }finally{settleBusy=false;}
+  await live.poll();
  }
  const dashboardPort=Number(process.env.ORDERFLOW_PORT||8765);
  if(!Number.isInteger(dashboardPort)||dashboardPort<1024||dashboardPort>65535)throw Error("Invalid dashboard port");
- const html='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BTC order flow research</title><style>body{font:16px system-ui;background:#10151e;color:#e7ecf4;padding:20px;max-width:1100px;margin:auto}h1,h2{font-weight:600}pre{white-space:pre-wrap;background:#1b2432;padding:12px;border-radius:8px;overflow-wrap:anywhere}small{color:#a5b4c8}</style><h1>BTC reversal research — paper only</h1><small>Local monitor • updates every 500 ms • no real orders</small><h2>Feed status and primary result</h2><pre id="status"></pre><h2>Latest signal / rejection</h2><pre id="decision"></pre><h2>Current computed features</h2><pre id="features"></pre><h2>Binance top 20 bids and asks</h2><pre id="depth"></pre><h2>Kalshi order book</h2><pre id="kalshi"></pre><script>const show=(id,x)=>document.getElementById(id).textContent=JSON.stringify(x,null,2);async function update(){try{const r=await fetch("/status",{cache:"no-store"});if(!r.ok)throw Error("HTTP "+r.status);const s=await r.json();show("status",s.status);show("decision",s.decision);show("features",s.features);show("depth",s.depth);show("kalshi",s.kalshi);}catch(e){show("status",{error:String(e)});}finally{setTimeout(update,500);}}update();</script>';
+ const html='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BTC order flow research</title><style>body{font:16px system-ui;background:#10151e;color:#e7ecf4;padding:20px;max-width:1100px;margin:auto}h1,h2{font-weight:600}pre{white-space:pre-wrap;background:#1b2432;padding:12px;border-radius:8px;overflow-wrap:anywhere}small{color:#a5b4c8}</style><h1>BTC reversal research</h1><small>Local monitor • updates every 500 ms • see mode below</small><h2>Feed status and primary result</h2><pre id="status"></pre><h2>Real order status</h2><pre id="live"></pre><h2>Latest signal / rejection</h2><pre id="decision"></pre><h2>Current computed features</h2><pre id="features"></pre><h2>Binance top 20 bids and asks</h2><pre id="depth"></pre><h2>Kalshi order book</h2><pre id="kalshi"></pre><script>const show=(id,x)=>document.getElementById(id).textContent=JSON.stringify(x,null,2);async function update(){try{const r=await fetch("/status",{cache:"no-store"});if(!r.ok)throw Error("HTTP "+r.status);const s=await r.json();show("status",s.status);show("live",s.live);show("decision",s.decision);show("features",s.features);show("depth",s.depth);show("kalshi",s.kalshi);}catch(e){show("status",{error:String(e)});}finally{setTimeout(update,500);}}update();</script>';
  const dashboard=http.createServer((req,res)=>{
   res.setHeader("Cache-Control","no-store");
   if(req.method!=="GET"){res.writeHead(405);return res.end();}
@@ -276,9 +295,9 @@ async function main(){
   if(req.url!=="/status"){res.writeHead(404);return res.end();}
   const levels=side=>Array.from(book?.books[side]||[],([p,q])=>[p/10000,Number(q)/100]).sort((a,b)=>b[0]-a[0]);
   res.setHeader("Content-Type","application/json");
-  return res.end(JSON.stringify({status:{market,mode:"paper_only",binanceConnected:!!binance,kalshiConnected:!!kalshi,
+  return res.end(JSON.stringify({status:{market,mode:live.state.enabled?"live_one_contract":"paper_only",binanceConnected:!!binance,kalshiConnected:!!kalshi,
    index,average,quote,primary:baseline,pending:pending.size,variants:configurations.length},
-   decision:{lastReject,lastSignal},features:lastFeatures,depth:depths.at(-1)||null,
+   live:live.state,decision:{lastReject,lastSignal},features:lastFeatures,depth:depths.at(-1)||null,
    kalshi:{yesBids:levels("yes"),noBids:levels("no"),bookAt,bookSource}}));
  });
  await new Promise((resolve,reject)=>{dashboard.once("error",reject);dashboard.listen(dashboardPort,"127.0.0.1",resolve);});
@@ -286,10 +305,10 @@ async function main(){
  const end=Date.now()+hours*3600000;
  function stop(){stopping=true;for(const s of sockets)s.terminate();}
  process.once("SIGINT",stop);process.once("SIGTERM",stop);
- log("start",{hours,primary,variants:configurations.length,mode:"paper_only"});
+ log("start",{hours,primary,variants:configurations.length,mode:live.state.enabled?"live_one_contract":"paper_only"});
  connectBinance();await discover();
  const timers=[setInterval(discover,3000),setInterval(evaluate,200),setInterval(settle,15000),
   setInterval(()=>{report();console.log("PAPER",baseline,"pending",pending.size,"market",market?.ticker||"waiting");},30000)];
  try{while(!stopping&&Date.now()<end)await new Promise(r=>setTimeout(r,250));}
- finally{stop();dashboard.close();timers.forEach(clearInterval);while(marketBusy||settleBusy)await new Promise(r=>setTimeout(r,50));report();log("end",{unsettled:[...pending.keys()]});fs.closeSync(fd);}
+ finally{stop();dashboard.close();timers.forEach(clearInterval);while(marketBusy||settleBusy)await new Promise(r=>setTimeout(r,50));await live.drain();report();log("end",{unsettled:[...pending.keys()]});fs.closeSync(fd);}
 }
