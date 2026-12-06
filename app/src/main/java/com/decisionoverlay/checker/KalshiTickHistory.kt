@@ -21,9 +21,10 @@ internal object KalshiTickHistory {
     private val writeLock=Any()
     private val gate=Any()
     private var next=0L
-    private var spacing=100L
+    private var spacing=50L
     private var cooldown=0L
     private var successes=0
+    private val rateLimited=AtomicLong()
     private val client=OkHttpClient.Builder().callTimeout(35,TimeUnit.SECONDS).build()
     private data class Market(val series:String,val ticker:String,val close:Long,val result:String,val target:String,val settlement:String)
     private fun check(cancel:()->Boolean){if(cancel()||Thread.currentThread().isInterrupted)throw InterruptedException("BACKTEST_CANCELLED")}
@@ -51,7 +52,7 @@ internal object KalshiTickHistory {
                     if(r.isSuccessful){
                         synchronized(gate){
                             if(android.os.SystemClock.elapsedRealtime()>=cooldown&&++successes>=50){
-                                spacing=(spacing*9/10).coerceAtLeast(100L);successes=0
+                                spacing=(spacing*9/10).coerceAtLeast(10L);successes=0
                             }
                         }
                         return JSONObject(r.body?.string()?:error("Empty Kalshi response"))
@@ -60,10 +61,14 @@ internal object KalshiTickHistory {
                     val delay=(r.header("Retry-After")?.toLongOrNull()?: (2L shl attempt)).coerceIn(1L,300L)*1000L
                     synchronized(gate){
                         val now=android.os.SystemClock.elapsedRealtime()
-                        if(r.code==429&&now>=cooldown){spacing=(spacing*2).coerceAtMost(4000L);successes=0;cooldown=now+delay}
-                        next=maxOf(next,now+delay)
+                        if(r.code==429){
+                            rateLimited.incrementAndGet()
+                            if(now>=cooldown){spacing=(spacing*3/2).coerceAtLeast(spacing+5L).coerceAtMost(4000L);successes=0;cooldown=now+delay}
+                            next=maxOf(next,now+delay)
+                        }
                     }
                     if(attempt==5)error("Kalshi HTTP "+r.code+" "+path)
+                    if(r.code!=429)pause(delay,cancel)
                 }
             }catch(e:IOException){if(attempt==5)throw e;pause(1000L shl attempt,cancel)}
         }
@@ -122,17 +127,23 @@ internal object KalshiTickHistory {
         val expected=coins.size*((last-first)/900+1)
         val trades=AtomicLong();val completed=AtomicLong();val missing=AtomicLong();val failed=AtomicLong()
         val pagesSaved=AtomicLong()
-        val pool=Executors.newFixedThreadPool(12)
+        synchronized(gate){next=0L;spacing=50L;cooldown=0L;successes=0};rateLimited.set(0)
+        val pool=Executors.newFixedThreadPool(32)
         val tasks=ExecutorCompletionService<Unit>(pool)
         val statusLock=Any()
         var lastStatus=0L
+        var lastPageTime=android.os.SystemClock.elapsedRealtime()
+        var lastPageCount=0L
+        var pageRate=0.0
         fun status(force:Boolean=false)=synchronized(statusLock){
             val now=android.os.SystemClock.elapsedRealtime()
-            if(force||now-lastStatus>=500){
+            if(force||now-lastStatus>=1000){
+                if(now-lastPageTime>=5000){pageRate=(pagesSaved.get()-lastPageCount)*1000.0/(now-lastPageTime);lastPageTime=now;lastPageCount=pagesSaved.get()}
                 lastStatus=now
                 progress("Tick export: "+completed.get()+"/"+expected+" markets complete\n"+
                     trades.get().toString()+" trades saved • "+pagesSaved.get()+" pages\n"+
-                    missing.get().toString()+" missing intervals • "+failed.get()+" failed markets/series\nDownload partial CSV anytime.")
+                    missing.get().toString()+" missing intervals • "+failed.get()+" failed markets/series\n"+
+                    String.format(java.util.Locale.US,"%.1f pages/sec • %d rate limits",pageRate,rateLimited.get())+"\nDownload partial CSV anytime.")
             }
         }
         destination.bufferedWriter(Charsets.UTF_8,128*1024).use{out->
@@ -208,13 +219,17 @@ internal object KalshiTickHistory {
                         status(true);emptyList<Market>()
                     }
                 })}
+                val allMarkets=ArrayList<Market>()
+                repeat(coins.size){check(cancel);allMarkets.addAll(indexes.take().get())}
+                val ordered=allMarkets.sortedByDescending{it.close}
+                // Keep the queue bounded and prioritize the newest time intervals across all coins.
                 var submitted=0
-                repeat(coins.size){
-                    check(cancel)
-                    val markets=indexes.take().get()
-                    markets.forEach{m->tasks.submit(Callable{collect(m)});submitted++}
+                var finished=0
+                while(submitted<minOf(64,ordered.size)){val m=ordered[submitted++];tasks.submit(Callable{collect(m)})}
+                while(finished<ordered.size){
+                    check(cancel);tasks.take().get();finished++
+                    if(submitted<ordered.size){val m=ordered[submitted++];tasks.submit(Callable{collect(m)})}
                 }
-                repeat(submitted){check(cancel);tasks.take().get()}
                 status(true)
                 return "Tick export finished: "+completed.get()+"/"+expected+" markets complete; "+trades.get()+" trades; "+missing.get()+" missing; "+failed.get()+" failures. CSV saved."
             }finally{
