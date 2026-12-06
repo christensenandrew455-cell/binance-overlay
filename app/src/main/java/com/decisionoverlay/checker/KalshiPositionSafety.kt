@@ -7,7 +7,7 @@ internal object KalshiPositionSafety {
 
     // Only exact bridge errors guaranteed to occur before the exit order write.
     fun exitDefinitelyNotSubmitted(code:String):Boolean =
-        code in setOf("HTTP_409_PATTERN_QUOTE_STALE","HTTP_503_POSITIONS_INCOMPLETE",
+        code in setOf("HTTP_409_PATTERN_QUOTE_STALE","HTTP_409_PATTERN_MARKET_CLOSED","HTTP_503_POSITIONS_INCOMPLETE",
             "HTTP_409_PATTERN_EXIT_NO_BID","HTTP_429_KALSHI_RATE_LIMITED",
             "HTTP_429_KALSHI_ORDER_REJECTED_429_TOO_MANY_REQUESTS",
             "HTTP_409_KALSHI_ORDER_REJECTED_409_TRADING_IS_PAUSED",

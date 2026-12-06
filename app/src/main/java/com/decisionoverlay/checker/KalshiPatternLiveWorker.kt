@@ -272,7 +272,7 @@ internal class KalshiPatternLiveWorker(
             // These exact errors originate before the gateway submits an order.
             if(KalshiPositionSafety.exitDefinitelyNotSubmitted(code)){
                 ledger.patternExitRejected(p.market.ticker,code)
-                alert("Exit not submitted; fresh quote or position read required.")
+                if(code!="HTTP_409_PATTERN_MARKET_CLOSED")alert("Exit not submitted; fresh quote or position read required.")
             }else{
                 // Unknown writes are not retried blindly. Keep monitoring and alert.
                 uncertainExit=true
@@ -289,6 +289,7 @@ internal class KalshiPatternLiveWorker(
         range.exitChecks++
         val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
         if(q==null){
+            if(System.currentTimeMillis()>=p.market.close.toEpochMilli())return
             range.reject("NO_HELD_SIDE_BID")
             alert("No fresh executable bid for ${p.market.ticker}; position remains open.")
             return
@@ -429,6 +430,7 @@ internal class KalshiPatternLiveWorker(
             val definite=code in setOf("HTTP_409_KALSHI_ORDER_REJECTED_409_FILL_OR_KILL_INSUFFICIENT_RESTING_VOLUME",
                 "HTTP_429_KALSHI_RATE_LIMITED","HTTP_429_KALSHI_ORDER_REJECTED_429_TOO_MANY_REQUESTS",
                 "HTTP_409_PATTERN_QUOTE_STALE","HTTP_409_PATTERN_NOT_MATCHED",
+                "HTTP_409_PATTERN_ENTRY_MOMENTUM_LOST","HTTP_409_PATTERN_ENTRY_PRICE_MOVED","HTTP_409_PATTERN_ENTRY_BOOK_UNAVAILABLE",
                 "HTTP_409_PATTERN_BUDGET_UNAVAILABLE","HTTP_409_PATTERN_FUNDING_REQUIRED","HTTP_409_PATTERN_EXECUTION_DISABLED",
                 "HTTP_409_OPEN_POSITION_EXISTS","HTTP_409_PATTERN_DRAWDOWN_LOCK")
             if(definite){
