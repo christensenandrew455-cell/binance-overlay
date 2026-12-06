@@ -17,7 +17,7 @@ internal class KalshiPatternLiveWorker(
     private val settled:(String,Long)->Unit
 ) {
     private val catalog=KalshiPatternCatalog
-    private var trace:KalshiLivePriceTrace?=null
+    @Volatile private var trace:KalshiLivePriceTrace?=null
     private var traceEvaluation=true
     private val markets=linkedMapOf<String,KalshiPhoneApi.PatternMarket>()
     private val history=HashMap<String,MutableMap<Int,KalshiPhoneApi.PatternSample>>()
@@ -51,13 +51,21 @@ internal class KalshiPatternLiveWorker(
             }else {streamRetryAt=0L;streamBackoff=1000L}
         }
         if(eligible.isEmpty()){streamRetryAt=0L;streamBackoff=1000L;return}
+        val evaluate=active()&&!exposure()
+        // Previously the entry stream was closed throughout exposure. After an
+        // exit, preserve the fresh-snapshot requirement before trading again.
+        if(evaluate&&!traceEvaluation&&liveStream!=null){
+            ledger.log("PATTERN_STREAM_END","reason=ENTRY_RESUME_SNAPSHOT")
+            closeLiveStream()
+            streamRetryAt=0L
+        }
         if(liveStream==null&&now>=streamRetryAt){
             // All simultaneous markets use one subscription and one exchange sequence.
+            eligible.forEach{trace?.window(it.ticker,it.close.toEpochMilli())}
             liveStream=api.patternLiveStream(eligible){frame,close->trace?.quote(frame,close)}
             traceEvaluation=true
             ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0")
         }
-        val evaluate=active()&&!exposure()
         if(traceEvaluation!=evaluate){
             reversalAnchors.clear()
             traceEvaluation=evaluate
@@ -249,6 +257,7 @@ internal class KalshiPatternLiveWorker(
         p.exitReason=reason
         if(stopped())return
         p.attempt++
+        ledger.log("PATTERN_EXIT_TRIGGER","market=${p.market.ticker} side=${p.rule.side} heldBidCents=${q.quote.bid(p.rule.side)} quoteMs=${q.quote.observedAt.toEpochMilli()} reason=$reason")
         ledger.patternExitPending(p.market.ticker,reason)
         try {
             val receipt=api.patternSell(p.receipt,q,p.attempt)
@@ -404,7 +413,7 @@ internal class KalshiPatternLiveWorker(
             if(!active()){ledger.patternNoFill(m.ticker,"STOPPED_BEFORE_SEND");return}
             val receipt=api.patternBuy(rule,prior,entry,state.anchor,state.wager)
             ledger.log("PATTERN_ENTRY_RECEIPT","market=${m.ticker} order=${receipt.orderId} requested=${receipt.requested} filled=${receipt.filled}")
-            ledger.log("PATTERN_ORDER_BUDGET","budgetCents=${receipt.budgetCents} equityCents=${receipt.equityCents} cashCents=${receipt.cashCents} shardCashCents=${receipt.exchangeCashCents} limitUnits=${receipt.limitUnits}")
+            ledger.log("PATTERN_ORDER_BUDGET","market=${m.ticker} budgetCents=${receipt.budgetCents} equityCents=${receipt.equityCents} cashCents=${receipt.cashCents} shardCashCents=${receipt.exchangeCashCents} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){ledger.patternNoFill(m.ticker,"IOC_NO_FILL");return}
             ledger.patternReceiptRecorded(m.ticker,receipt)
             fundedShards.clear();unavailableShards.clear();fundingPlan=null

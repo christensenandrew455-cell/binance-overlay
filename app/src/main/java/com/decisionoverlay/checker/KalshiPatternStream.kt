@@ -13,10 +13,10 @@ internal class KalshiPatternStream(
     private val onFrame:(Frame,Long)->Unit={_,_->}
 ):AutoCloseable {
     data class Frame(val ticker:String,val sample:KalshiPhoneApi.PatternSample?,val at:Long,
-                     val connection:String,val seq:Long,val exchangeAt:Long?,val receivedAt:Long)
+                     val connection:String,val seq:Long,val exchangeAt:Long?,val receivedAt:Long,val entryEnabled:Boolean)
     private val connection=java.util.UUID.randomUUID().toString()
     private val evaluationLock=Any()
-    private var evaluating=true
+    @Volatile private var evaluating=true
     fun setEvaluationEnabled(enabled:Boolean)=synchronized(evaluationLock){
         if(evaluating!=enabled){queue.clear();evaluating=enabled}
     }
@@ -63,9 +63,10 @@ internal class KalshiPatternStream(
                                     (bid>BigDecimal.ZERO||ask<BigDecimal(100))&&proof.length in 40..8192){"STREAM_BAD_QUOTE"}
                                 KalshiPhoneApi.PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(at),bid,ask,id,seq),proof,market.close)
                             }
-                            val received=Frame(ticker,sample,at,connection,seq,j?.optLong("exchangeAt"),System.currentTimeMillis())
-                            onFrame(received,market.close.toEpochMilli())
                             synchronized(evaluationLock){
+                                if(closed)return@use
+                                val received=Frame(ticker,sample,at,connection,seq,j?.optLong("exchangeAt"),System.currentTimeMillis(),evaluating)
+                                onFrame(received,market.close.toEpochMilli())
                                 if(evaluating&&!queue.offer(received))error("STREAM_OVERFLOW")
                             }
                         }
@@ -83,8 +84,7 @@ internal class KalshiPatternStream(
         return if(closed)null else frame
     }
     override fun close(){
-        closed=true
-        queue.clear()
+        synchronized(evaluationLock){closed=true;queue.clear()}
         call.cancel()
     }
 }

@@ -38,7 +38,7 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         }
         internal fun price(v:BigDecimal?)=v?.takeIf{it>BigDecimal.ZERO&&it<BigDecimal(100)}?.stripTrailingZeros()?.toPlainString()
     }
-    private data class Row(val line:String,val frame:KalshiPatternStream.Frame?=null,val close:Long=0L)
+    private data class Row(val line:String,val frame:KalshiPatternStream.Frame?=null,val close:Long=0L,val expectedTicker:String?=null)
     private val file=File(directory,"Kalshi-live-"+System.currentTimeMillis()+"-"+UUID.randomUUID().toString().take(8)+".csv")
     private val queue=ArrayBlockingQueue<Row>(32768)
     private val dropped=AtomicLong(0)
@@ -49,12 +49,15 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         if(!running||failed)return
         if(!queue.offer(row))dropped.incrementAndGet()
     }
+    fun window(ticker:String,close:Long){
+        offer(Row(csv("WINDOW",System.currentTimeMillis(),ticker,close,null,null,null,null,null,null,null,null,null,null,null,null,"SUBSCRIBE",null),close=close,expectedTicker=ticker))
+    }
     fun quote(frame:KalshiPatternStream.Frame,close:Long){
         val q=frame.sample?.quote
         offer(Row(csv("QUOTE",frame.at,frame.ticker,close,frame.connection,frame.seq,frame.exchangeAt,frame.receivedAt,
             price(q?.ask("YES")),price(q?.ask("NO")),price(q?.yesBid),
             price(q?.yesAsk?.let{BigDecimal(100).subtract(it)}),null,null,null,null,
-            if(q==null)"UNAVAILABLE" else "RECEIVED",null),frame,close))
+            if(q==null)"UNAVAILABLE" else if(frame.entryEnabled)"RECEIVED" else "ENTRY_PAUSED",null),frame,close))
     }
     fun decision(frame:KalshiPatternStream.Frame,side:String?,anchor:BigDecimal?,stake:Long?,cost:Long?,reason:String){
         offer(Row(csv("DECISION",System.currentTimeMillis(),frame.ticker,null,frame.connection,frame.seq,null,null,
@@ -64,7 +67,7 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         // Only whitelisted trading events; avoid generic network messages.
         if(name !in setOf("PATTERN_SIGNAL","PATTERN_CLAIM","PATTERN_ENTRY_RECEIPT","PATTERN_ORDER_BUDGET",
                 "PATTERN_NO_FILL","PATTERN_OPEN","PATTERN_EXIT_SENT","PATTERN_EXIT_RECEIPT","PATTERN_EXIT_FILL",
-                "PATTERN_EXIT_RETRY","PATTERN_SETTLED","PATTERN_STREAM_START","PATTERN_STREAM_END",
+                "PATTERN_EXIT_RETRY","PATTERN_EXIT_TRIGGER","PATTERN_SETTLED","PATTERN_STREAM_START","PATTERN_STREAM_END",
                 "PATTERN_SKIP","PATTERN_BUDGET_BLOCK","PATTERN_FILL_READ","FORCE_STOP","STOP","LIVE_BALANCE"))return
         val ticker=Regex("market=([A-Za-z0-9-]+)").find(detail)?.groupValues?.get(1)
         offer(Row(csv("EVENT",at,ticker,null,null,null,null,null,null,null,null,null,null,null,null,null,name,detail)))
@@ -91,7 +94,7 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
             if(q==null)unavailable++
             yes.add(price(q?.ask("YES")));no.add(price(q?.ask("NO")))
         }
-        fun summary()="${ticker.substringBefore('-').removePrefix("KX").removeSuffix("15M")} close=${Instant.ofEpochMilli(close)} YES ${yes.preview()} | NO ${no.preview()} | updates=$frames unavailable=$unavailable (full CSV)"
+        fun summary()="${ticker.substringBefore('-').removePrefix("KX").removeSuffix("15M")} close=${Instant.ofEpochMilli(close)} YES ${yes.preview()} | NO ${no.preview()} | updates=$frames unavailable=$unavailable${if(frames==0)" NO_DATA" else ""} (full CSV)"
     }
     private fun writeLoop(){
         val minutes=linkedMapOf<Pair<String,Long>,Minute>()
@@ -116,6 +119,10 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
                     }
                     if(lost>0)notice("PATTERN_TRACE_GAP","Recorder queue overflow; $lost rows lost")
                     for(row in batch){
+                        row.expectedTicker?.let{ticker->
+                            val start=row.close-60_000L
+                            minutes.getOrPut(ticker to start){Minute(ticker,row.close,start)}
+                        }
                         val f=row.frame?:continue
                         // Compact dashboard previews are final-minute only; CSV includes both minutes.
                         if(f.at<row.close-60_000L||f.at>=row.close)continue
