@@ -87,6 +87,7 @@ internal class KalshiPatternLiveWorker(
         s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=Kalshi60LiveStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=Kalshi60LiveStrategy.MIN_BUDGET_CENTS}
     }
     private var lastSettlement=0L
+    private val exitPollMs=500L // Preserve the existing stop-loss REST cadence.
     private var nextExitPoll=0L
     private data class Position(
         val market:KalshiPhoneApi.PatternMarket,val rule:KalshiPatternCatalog.Rule,
@@ -196,7 +197,7 @@ internal class KalshiPatternLiveWorker(
                 if(remaining.signum()==0)finish(p,0)
                 else {
                     ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
-                    nextExitPoll=if(f.quantity.signum()>0)0L else System.currentTimeMillis()+livePollMs
+                    nextExitPoll=if(f.quantity.signum()>0)0L else System.currentTimeMillis()+exitPollMs
                 }
             }
             ledger.pendingAccounting("TRADING_ACTIVE")
@@ -266,7 +267,7 @@ internal class KalshiPatternLiveWorker(
         val p=position?:return
         if(stopped()||pendingEntry!=null||pendingExit!=null||uncertainExit||now>=p.market.close.toEpochMilli())return
         // Pace reads; after an accounted partial exit immediately request a fresh bid.
-        nextExitPoll=now+livePollMs
+        nextExitPoll=now+exitPollMs
         val range=rangeFor(p.market.ticker,now)
         range.exitChecks++
         val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
