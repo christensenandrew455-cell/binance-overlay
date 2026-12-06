@@ -32,3 +32,14 @@ test("crossed book and negative quantities fail closed",()=>{
     {yes:null,no:null,seq:2});
   assert.throws(()=>b.apply(delta("yes","0.6000","-3.00",3)),/negative/);
 });
+
+test("optional snapshot fields mean empty sides; invalid arrays still fail closed",()=>{
+ const b=new Orderbook(ticker);
+ const one=snapshot([["0.9990","10.00"]],[]);
+ delete one.msg.no_dollars_fp;
+ assert.deepEqual(b.apply(one),{yes:null,no:"0.0010",seq:2});
+ const empty=snapshot([],[]);
+ delete empty.msg.no_dollars_fp;delete empty.msg.yes_dollars_fp;
+ assert.deepEqual(new Orderbook(ticker).apply(empty),{yes:null,no:null,seq:2});
+ assert.throws(()=>new Orderbook(ticker).apply(snapshot([],{})),/invalid snapshot levels/);
+});
