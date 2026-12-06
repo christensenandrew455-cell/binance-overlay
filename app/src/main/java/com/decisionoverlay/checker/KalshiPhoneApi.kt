@@ -93,6 +93,18 @@ internal class KalshiPhoneApi(private val context: Context) {
             .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
         return KalshiQuoteStream(ticker,client.newCall(request))
     }
+    fun patternLiveStream(markets:List<PatternMarket>):KalshiPatternStream {
+        require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker) in Kalshi60LiveStrategy.coins})
+        val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
+        val request=Request.Builder().url(API_URL)
+            .header("Accept","application/x-ndjson")
+            .header("Authorization","Bearer $token")
+            .post(JSONObject().put("action","pattern_live_stream").put("markets",JSONArray(markets.map{it.proof}))
+                .toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
+        val client=http.newBuilder().readTimeout(16,TimeUnit.SECONDS)
+            .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
+        return KalshiPatternStream(markets,client.newCall(request))
+    }
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()
     }
@@ -187,7 +199,8 @@ internal class KalshiPhoneApi(private val context: Context) {
         if(j.optString("patternScheduleVersion")!=Kalshi60LiveStrategy.VERSION ||
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
-            j.optString("patternDiscoveryVersion")!="next-market-v1")
+            j.optString("patternDiscoveryVersion")!="next-market-v1" ||
+            j.optString("patternStreamVersion")!="four-coin-orderbook-delta-v1")
             error("VERCEL_SERVER_UPDATE_PENDING")
         return j.optBoolean("patternLiveExecutionEnabled",false)
     }

@@ -1,0 +1,27 @@
+"use strict";
+const test=require("node:test"),assert=require("node:assert/strict");
+const {PatternBooks,sampleFor}=require("../lib/kalshi-pattern-live-stream");
+const btc="KXBTC15M-TEST",eth="KXETH15M-TEST";
+const snap=(ticker,seq,yes,no)=>({type:"orderbook_snapshot",sid:7,seq,msg:{market_ticker:ticker,yes_dollars_fp:yes,no_dollars_fp:no}});
+const delta=(ticker,seq,side,price,amount)=>({type:"orderbook_delta",sid:7,seq,msg:{market_ticker:ticker,side,price_dollars:price,delta_fp:amount}});
+test("one subscription preserves interleaved market deltas and replacement snapshots",()=>{
+ const b=new PatternBooks([btc,eth]);
+ assert.equal(b.apply(snap(btc,2,[["0.90","1.00"]],[])).no,"0.1000");
+ b.apply(snap(eth,3,[],[["0.90","1.00"]]));
+ b.apply(delta(btc,4,"yes","0.80","1.00"));
+ const e=b.apply(delta(btc,5,"yes","0.90","-1.00"));
+ assert.equal(e.no,"0.2000");
+ assert.equal(b.apply(delta(eth,6,"no","0.90","-1.00")).yes,null);
+ assert.equal(b.apply(snap(btc,7,[],[])).no,null);
+ assert.throws(()=>b.apply(delta(eth,9,"no","0.50","1.00")),/SEQUENCE_GAP/);
+});
+test("signed observations never invent a missing ask or use pre-window and stale data",()=>{
+ const close=Date.parse("2026-12-05T00:15:00Z");
+ const c={ticker:btc,closeTime:new Date(close).toISOString(),exchangeIndex:0};
+ const q={yes:null,no:"0.2000"};
+ assert.equal(sampleFor(c,q,close-120001,close-120001,"id",1),null);
+ const s=sampleFor(c,q,close-50000,close-50001,"id",2);
+ assert.equal(s.yesBid,8000);assert.equal(s.yesAsk,10000);assert.equal(s.streamSeq,2);
+ assert.equal(sampleFor(c,{yes:null,no:null},close-50000,close-50001,"id",3),null);
+ assert.throws(()=>sampleFor(c,q,close-50000,close-52001,"id",4),/UPSTREAM_STALE/);
+});
