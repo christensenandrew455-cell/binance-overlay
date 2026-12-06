@@ -355,7 +355,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     private fun saveBacktestReport(results:Boolean=false,recent:Boolean=false,flow:Boolean=false){
         val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this,recent,flow))?:return
-        val filename=(if(results)"Kalshi-100-day-results-" else if(flow)"Kalshi-four-coin-volume-100-day-" else if(recent)"Kalshi-180-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+        val filename=(if(results)"Kalshi-100-day-results-" else if(flow)"Kalshi-four-coin-volume-10-day-" else if(recent)"Kalshi-180-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         Thread({
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
@@ -400,7 +400,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                     runOnUiThread{
                         authorizingStart=false
                         if(attempt.isSuccess&&unlocked&&!isFinishing&&!ledger.status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!KalshiOvernightBacktestService.running()){
-                            val closes=BtcRawHistory.closes(java.time.Instant.now())
+                            val closes=KalshiIndexVolumeHistory.closes(java.time.Instant.now())
                             try{
                                 KalshiOvernightBacktestService.launch(this,KalshiIndexVolumeHistory.SELECTOR,closes.first,closes.last,false)
                                 showOvernightBacktest(flow=true)
@@ -445,7 +445,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label(if(flow)"BTC, ETH, SOL, XRP • 100 days • index and directional volume" else if(recent)"BTC, ETH, SOL, XRP • latest 12 completed 15-minute intervals" else "ETH, SOL, XRP • 100 full UTC days each • raw Kalshi data",16f))
+        panel.addView(label(if(flow)"BTC, ETH, SOL, XRP • 10 days • index and directional volume" else if(recent)"BTC, ETH, SOL, XRP • latest 12 completed 15-minute intervals" else "ETH, SOL, XRP • 100 full UTC days each • raw Kalshi data",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
@@ -525,7 +525,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             val service=KalshiOvernightBacktestService.Companion
             if(service.running())showOvernightBacktest(recent=service.runningRecent(),flow=service.runningFlow())
             else AlertDialog.Builder(this).setTitle("BACKTEST")
-                .setItems(arrayOf("LAST 180 MINUTES • live strategy","100-DAY RAW EXPORT","100-DAY FOUR-COIN VOLUME STUDY")){_,which->
+                .setItems(arrayOf("LAST 180 MINUTES • live strategy","100-DAY RAW EXPORT","10-DAY FOUR-COIN VOLUME STUDY")){_,which->
                     showOvernightBacktest(newExport=which==0,recent=which==0,flow=which==2)
                 }.setNegativeButton("CANCEL",null).show()
         })

@@ -16,10 +16,14 @@ import kotlin.math.abs
 /** Read-only synchronized historical index / aggressive volume study. */
 internal object KalshiIndexVolumeHistory {
     const val SELECTOR="INDEX_VOLUME_FOUR_COIN"
-    const val TITLE="BTC/ETH/SOL/XRP 100-day index and volume study"
+    const val TITLE="BTC/ETH/SOL/XRP 10-day index and volume study"
+    fun closes(now:Instant):LongRange=TenDayCoins.closes(now)
     val SERIES=listOf("KXBTC15M","KXETH15M","KXSOL15M","KXXRP15M")
     private val ids=mapOf("KXBTC15M" to "BRTI","KXETH15M" to "ETHUSD_RTI","KXSOL15M" to "SOLUSD_RTI","KXXRP15M" to "XRPUSD_RTI")
     private const val endpoint="https://binance-overlay.vercel.app/api/kalshi"
+    private const val PARALLEL_REQUESTS=4
+    private val rateGate=Any()
+    private var nextIndexRequest=0L
     private val http=OkHttpClient.Builder().callTimeout(120,TimeUnit.SECONDS).followRedirects(false).build()
     @Volatile private var token:String?=null
     fun clear(){token=null}
@@ -44,6 +48,22 @@ internal object KalshiIndexVolumeHistory {
     private fun pause(ms:Long,cancel:()->Boolean){
         var left=ms
         while(left>0){check(cancel);val n=minOf(200L,left);Thread.sleep(n);left-=n}
+    }
+    private fun acquireIndex(cancel:()->Boolean){
+        while(true){
+            check(cancel)
+            val wait=synchronized(rateGate){
+                val now=android.os.SystemClock.elapsedRealtime()
+                if(now>=nextIndexRequest){nextIndexRequest=now+400L;0L}else nextIndexRequest-now
+            }
+            if(wait==0L)return
+            pause(minOf(wait,200L),cancel)
+        }
+    }
+    private fun deferIndex(ms:Long){
+        synchronized(rateGate){
+            nextIndexRequest=maxOf(nextIndexRequest,android.os.SystemClock.elapsedRealtime()+ms)
+        }
     }
     internal fun archiveSecond(raw:Long):Long = when {
         raw>=1000000000000000L->raw/1000000
@@ -99,10 +119,16 @@ internal object KalshiIndexVolumeHistory {
         repeat(4){attempt->
             check(cancel)
             try{
+                acquireIndex(cancel)
                 val req=request(JSONObject().put("action","index_history_hour").put("id",id).put("hour",hour),auth)
                 http.newCall(req).execute().use{r->
                     if(r.code==401||r.code==403)error("INDEX_HISTORY_ACCESS_DENIED_"+r.code)
                     if(r.code==404)return false
+                    if(r.code==429){
+                        val delay=(r.header("Retry-After")?.toLongOrNull()?: (2L shl attempt)).coerceIn(2L,3600L)*1000
+                        deferIndex(delay)
+                        throw IOException("INDEX_HISTORY_RATE_LIMITED")
+                    }
                     if(!r.isSuccessful)throw IOException("INDEX_HISTORY_HTTP_"+r.code)
                     val data=JSONObject(r.body?.string().orEmpty()).getJSONObject("data")
                     val a=data.optJSONArray("payload")?:return false
@@ -168,7 +194,17 @@ internal object KalshiIndexVolumeHistory {
         val stats=linkedMapOf<String,Stat>()
         var done=0;var complete=0;var noMarket=0
         val coverage=linkedMapOf<String,Int>()
-        val holdout=last-30L*86400
+        val holdout=last-3L*86400
+        val workers=java.util.concurrent.Executors.newFixedThreadPool(PARALLEL_REQUESTS)
+        val aborted=java.util.concurrent.atomic.AtomicBoolean(false)
+        val stopped={cancel()||aborted.get()||Thread.currentThread().isInterrupted}
+        fun <T> await(f:java.util.concurrent.Future<T>):T {
+            while(true){
+                check(stopped)
+                try{return f.get(250,TimeUnit.MILLISECONDS)}catch(_:java.util.concurrent.TimeoutException){}catch(e:java.util.concurrent.ExecutionException){throw (e.cause?:e)}
+            }
+        }
+        try{
         destination.bufferedWriter().use{out->
             out.appendLine("series,market_ticker,close_epoch,official_result,target_index,official_final_index,index_id,volume_source,start_epoch,seconds,index_valid_seconds,volume_valid_seconds,status,index_prices_semicolon,aggressive_buy_quote_volume_semicolon,aggressive_sell_quote_volume_semicolon")
             for((key,rows) in groups){
@@ -178,15 +214,21 @@ internal object KalshiIndexVolumeHistory {
                 val coin=series.removePrefix("KX").removeSuffix("15M")
                 val date=Instant.ofEpochSecond(day).atOffset(ZoneOffset.UTC).toLocalDate()
                 progress("Volume study: $done/${markets.size} markets • $coin $date\nDownloading Binance one-second volume")
-                val vol=volume(coin,day,cancel)
+                val volumeFuture=workers.submit(java.util.concurrent.Callable{volume(coin,day,stopped)})
                 val price=DoubleArray(86400){Double.NaN}
                 val hours=rows.filter{it.ticker.isNotBlank()}.map{Math.floorDiv(it.close-1,3600L)*3600L}.distinct().sorted()
-                for((i,hour) in hours.withIndex()){
-                    check(cancel)
-                    progress("Volume study: $done/${markets.size} markets • $coin $date\nKalshi index hour ${i+1}/${hours.size}")
-                    if(!indexHour(id,hour,day,price,cancel))coverage[series]=(coverage[series]?:0)+1
-                    pause(300,cancel)
+                val completed=java.util.concurrent.ExecutorCompletionService<Boolean>(workers)
+                // Each hourly worker writes a disjoint region of the daily price array.
+                for(hour in hours)completed.submit(java.util.concurrent.Callable{indexHour(id,hour,day,price,stopped)})
+                var received=0
+                while(received<hours.size){
+                    check(stopped)
+                    val f=completed.poll(250,TimeUnit.MILLISECONDS)?:continue
+                    if(!await(f))coverage[series]=(coverage[series]?:0)+1
+                    received++
+                    progress("Volume study: $done/${markets.size} markets • $coin $date\nKalshi index hours $received/${hours.size} • parallel downloads")
                 }
+                val vol=await(volumeFuture)
                 for(m in rows.sortedBy{it.close}){
                     check(cancel)
                     val end=(m.close-day).toInt()
@@ -202,11 +244,16 @@ internal object KalshiIndexVolumeHistory {
                     if(status=="COMPLETE")complete++
                     if(status=="MISSING_MARKET")noMarket++
                     out.appendLine(listOf(series,m.ticker,m.close,m.result,fmt(m.strike),fmt(m.finalValue),id,"BINANCE_GLOBAL_SPOT_${coin}USDT_QUOTE",m.close-180,180,pc,vc,status,values(price,start,end),values(vol.buy,start,end),values(vol.sell,start,end)).joinToString(","))
-                    if(m.ticker.isNotBlank())for(t in listOf(60,30,15,5))stats(m,price,vol,end,t,stats,if(m.close<=holdout)"First 70d" else "Last 30d")
+                    if(m.ticker.isNotBlank())for(t in listOf(60,30,15,5))stats(m,price,vol,end,t,stats,if(m.close<=holdout)"First 7d" else "Last 3d")
                     done++
                 }
                 out.flush()
             }
+        }
+        }finally{
+            aborted.set(true)
+            workers.shutdownNow()
+            workers.awaitTermination(120,TimeUnit.SECONDS)
         }
         return buildString{
             appendLine(TITLE)
