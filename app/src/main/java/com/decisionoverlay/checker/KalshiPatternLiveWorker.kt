@@ -505,7 +505,9 @@ internal class KalshiPatternLiveWorker(
             val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,prior.quote,s.quote).firstOrNull{it.side==side}?:continue
             range.matches++
             val state=ledger.status()
-            val cost=s.quote.ask(side).add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact()
+            val ask=s.quote.ask(side)
+            val cost=Kalshi60LiveStrategy.entryCostCents(ask)
+            if(state.wager>=cost&&(state.cash?:0L)>=cost)range.affordableMatch()
             val block=when{
                 ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker) -> "ALREADY_ATTEMPTED"
                 ledger.fundingPending()!=null -> "FUNDING_PENDING"
@@ -514,9 +516,15 @@ internal class KalshiPatternLiveWorker(
                 balanceRefreshNeeded||wager==null||desiredBudget()<=0L -> "RISK_NOT_READY"
                 else -> null
             }
-            if(block!=null){range.block(block);continue}
+            if(block!=null){
+                if(block=="BUDGET_BELOW_ORDER_COST"){
+                    if(range.budgetBlock(side,ask,state.wager,cost))
+                        ledger.log("PATTERN_BUDGET_BLOCK","market=${m.ticker} side=$side askCents=$ask stakeCents=${state.wager} requiredCents=$cost feeReserveCents=${Kalshi60LiveStrategy.FEE_RESERVE_CENTS}")
+                }else range.block(block)
+                continue
+            }
             if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");continue}
-            ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} priorAsk=${prior.quote.ask(side)} ask=${s.quote.ask(side)} stopDistance=5c")
+            ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} priorAsk=${prior.quote.ask(side)} ask=${s.quote.ask(side)} stakeCents=${state.wager} requiredCents=$cost stopDistance=5c")
             if(stream.closed){range.block("STREAM_DISCONNECTED");return}
             enter(m,rule,prior,s)
             return

@@ -76,3 +76,20 @@ test("three-cent tolerance stays within bounds and preserves valid observed extr
  a.equal(conservativeBudget({...b,wagerCents:6000}).budgetCents,6000);
  a.equal(conservativeBudget({...b,wagerCents:12000}).budgetCents,10000);
  });
+
+test("direct entry uses only affordable 2c headroom and never loses contract count",()=>{
+ const {directEntryLimit}=require("../lib/kalshi-pattern-execution");
+ const b={equityCents:10000,cashCents:10000,exchangeCashCents:10000,anchorCents:10000,openExposureCents:0,manual:true,feeReserveUnits:200};
+ for(const [stake,ask,count,limit] of [[24,2000,1,2200],[22,2000,1,2000],[24,2150,1,2200],[25,2300,1,2300],[44,2000,2,2000],[48,2000,2,2200],[43,2000,1,2200],[24,2400,0,0]]){
+  const budget=conservativeBudget({...b,wagerCents:stake,limitUnits:ask});
+  a.equal(budget.maxCount,count);
+  if(count){a.equal(directEntryLimit(ask,budget),limit);a.ok(count*(limit+200)<=stake*100);}
+ }
+ for(let stake=22;stake<=80;stake++)for(let ask=2000;ask<10000;ask+=17){
+  const budget=conservativeBudget({...b,wagerCents:stake,limitUnits:ask});
+  if(budget.maxCount===0)continue;
+  const limit=directEntryLimit(ask,budget);
+  a.ok(limit>=ask&&limit<=ask+200&&limit<10000);
+  a.ok(budget.maxCount*(limit+200)<=budget.budgetCents*100);
+ }
+});

@@ -9,7 +9,12 @@ internal object Kalshi60LiveStrategy {
     const val RULE_ID = 91
     const val STOP_CENTS = 5
     const val DEFAULT_TRAIL = STOP_CENTS // compatibility with stored legacy column
-    const val MIN_BUDGET_CENTS = 22L // 20c entry plus conservative 2c fee reserve
+    const val FEE_RESERVE_CENTS = 2L
+    const val MIN_BUDGET_CENTS = 20L + FEE_RESERVE_CENTS
+    fun entryCostCents(ask:BigDecimal):Long {
+        require(ask>=BigDecimal(20)&&ask<BigDecimal(100))
+        return ask.add(BigDecimal(FEE_RESERVE_CENTS)).setScale(0,java.math.RoundingMode.CEILING).longValueExact()
+    }
     val coins = setOf("BTC","ETH","SOL","XRP")
     fun stake(balanceCents:Long):Long {
         require(balanceCents in 0L..9_007_199_254_740_991L)
