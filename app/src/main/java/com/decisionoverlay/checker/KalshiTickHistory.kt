@@ -16,6 +16,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal object KalshiTickHistory {
     const val SELECTOR="NINE_COIN_TICKS"
+    const val FAST_SELECTOR="NINE_COIN_TICKS_FAST"
+    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR
     val coins=listOf("BTC","ETH","SOL","XRP","BNB","DOGE","ZEC","NEAR","HYPE")
     private const val BASE="https://external-api.kalshi.com/trade-api/v2"
     private val writeLock=Any()
@@ -74,7 +76,8 @@ internal object KalshiTickHistory {
         }
         error("Kalshi request exhausted")
     }
-    private fun pages(path:String,query:Map<String,String>,key:String,cancel:()->Boolean,consume:(org.json.JSONArray)->Unit){
+    private fun pages(path:String,query:Map<String,String>,key:String,cancel:()->Boolean,maxPages:Int=Int.MAX_VALUE,consume:(org.json.JSONArray)->Unit):Boolean{
+        var pageCount=0
         var cursor=""
         val seen=HashSet<String>()
         do{
@@ -83,8 +86,10 @@ internal object KalshiTickHistory {
             val r=get(path,q,cancel)
             consume(r.getJSONArray(key))
             cursor=r.optString("cursor","")
+            if(++pageCount>=maxPages)return cursor.isEmpty()
             if(cursor.isNotEmpty()&&!seen.add(cursor))error("Repeated cursor: "+path)
         }while(cursor.isNotEmpty())
+        return true
     }
     private fun str(j:JSONObject,k:String)=if(j.isNull(k))"" else j.optString(k,"")
     private fun list(series:String,first:Long,last:Long,marketCutoff:Long,cancel:()->Boolean):List<Market>{
@@ -100,8 +105,8 @@ internal object KalshiTickHistory {
             }
         }
         val q=mapOf("series_ticker" to series)
-        pages("/markets",q+mapOf("min_close_ts" to (first-1).toString(),"max_close_ts" to (last+1).toString()),"markets",cancel,::read)
-        if(first<=marketCutoff)pages("/historical/markets",q,"markets",cancel,::read)
+        pages("/markets",q+mapOf("min_close_ts" to (first-1).toString(),"max_close_ts" to (last+1).toString()),"markets",cancel,consume=::read)
+        if(first<=marketCutoff)pages("/historical/markets",q,"markets",cancel,consume=::read)
         return found.values.sortedByDescending{it.close}
     }
     internal fun cell(s:Any?):String="\""+(s?.toString()?:"").replace("\"","\"\"")+"\""
@@ -123,10 +128,11 @@ internal object KalshiTickHistory {
             }
         }
     }
-    fun export(first:Long,last:Long,destination:File,cancel:()->Boolean,progress:(String)->Unit):String{
+    fun export(first:Long,last:Long,destination:File,cancel:()->Boolean,fast:Boolean=false,progress:(String)->Unit):String{
         val expected=coins.size*((last-first)/900+1)
         val trades=AtomicLong();val completed=AtomicLong();val missing=AtomicLong();val failed=AtomicLong()
         val pagesSaved=AtomicLong()
+        val sampled=AtomicLong()
         synchronized(gate){next=0L;spacing=50L;cooldown=0L;successes=0};rateLimited.set(0)
         val pool=Executors.newFixedThreadPool(32)
         val tasks=ExecutorCompletionService<Unit>(pool)
@@ -140,7 +146,8 @@ internal object KalshiTickHistory {
             if(force||now-lastStatus>=1000){
                 if(now-lastPageTime>=5000){pageRate=(pagesSaved.get()-lastPageCount)*1000.0/(now-lastPageTime);lastPageTime=now;lastPageCount=pagesSaved.get()}
                 lastStatus=now
-                progress("Tick export: "+completed.get()+"/"+expected+" markets complete\n"+
+                progress((if(fast)"Fast price sample: " else "Tick export: ")+completed.get()+"/"+expected+" markets processed\n"+
+                    (if(fast)sampled.get().toString()+" page-limited markets (partial coverage)\n" else "")+
                     trades.get().toString()+" trades saved • "+pagesSaved.get()+" pages\n"+
                     missing.get().toString()+" missing intervals • "+failed.get()+" failed markets/series\n"+
                     String.format(java.util.Locale.US,"%.1f pages/sec • %d rate limits",pageRate,rateLimited.get())+"\nDownload partial CSV anytime.")
@@ -168,7 +175,7 @@ internal object KalshiTickHistory {
                     val ticker=f[2]
                     when(f[0].removePrefix("\"")){
                         "TRADE"->if(ticker !in done&&unfinished.getOrPut(ticker){HashSet()}.add(f[7]))trades.incrementAndGet()
-                        "COMPLETE"->{done.add(ticker);unfinished.remove(ticker)}
+                        "COMPLETE","SAMPLED"->{if(f[0]=="\"SAMPLED"&&done.add(ticker))sampled.incrementAndGet() else done.add(ticker);unfinished.remove(ticker)}
                         "MISSING"->previouslyMissing.add(f[1]+":"+f[3])
                     }
                 }
@@ -195,8 +202,9 @@ internal object KalshiTickHistory {
                         val paths=mutableListOf<String>()
                         if(start<tradeCutoff)paths.add("/historical/trades")
                         if(end>=tradeCutoff)paths.add("/markets/trades")
+                        var exhausted=true
                         for(path in paths){
-                            pages(path,mapOf("ticker" to m.ticker,"min_ts" to (start.epochSecond-1).toString(),"max_ts" to (end.epochSecond+1).toString()),"trades",cancel){a->
+                            val all=pages(path,mapOf("ticker" to m.ticker,"min_ts" to (start.epochSecond-1).toString(),"max_ts" to (end.epochSecond+1).toString()),"trades",cancel,maxPages=if(fast)1 else Int.MAX_VALUE){a->
                                 val batch=StringBuilder()
                                 var count=0L
                                 for(i in 0 until a.length()){
@@ -216,8 +224,10 @@ internal object KalshiTickHistory {
                                 }
                                 append(batch.toString());trades.addAndGet(count);pagesSaved.incrementAndGet();status()
                             }
+                            if(!all)exhausted=false
                         }
-                        append(marker("COMPLETE",m,seen.size.toString()))
+                        if(!exhausted)sampled.incrementAndGet()
+                        append(marker(if(exhausted)"COMPLETE" else "SAMPLED",m,seen.size.toString()+(if(exhausted)"" else "; page cap, full time coverage not guaranteed")))
                         completed.incrementAndGet()
                     }catch(e:Exception){
                         check(cancel)
@@ -261,7 +271,7 @@ internal object KalshiTickHistory {
                     if(submitted<ordered.size){val m=ordered[submitted++];tasks.submit(Callable{collect(m)})}
                 }
                 status(true)
-                return "Tick export finished: "+completed.get()+"/"+expected+" markets complete; "+trades.get()+" trades; "+missing.get()+" missing; "+failed.get()+" failures. CSV saved."
+                return (if(fast)"Fast price export" else "Tick export")+" finished: "+completed.get()+"/"+expected+" markets processed; "+trades.get()+" trades; "+sampled.get()+" page-limited; "+missing.get()+" missing; "+failed.get()+" failures. CSV saved."
             }finally{
                 pool.shutdownNow()
                 client.dispatcher.cancelAll()
