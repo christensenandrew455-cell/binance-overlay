@@ -306,6 +306,7 @@ module.exports=async function handler(req,res){
       patternExitVersion:"off-minute-fok-entry-v1",
       patternRiskVersion:"fresh-balance-v1",
       patternDiscoveryVersion:"next-market-v1",
+      patternStreamVersion:"four-coin-orderbook-delta-v1",
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
@@ -462,6 +463,24 @@ module.exports=async function handler(req,res){
       const q=readPatternProof(req,body.quote,"exit_quote")||readPatternProof(req,body.quote,"quote");
       const record=await gateway.exit({kalshi,position,quote:q,attempt:body.attempt});
       return res.status(200).json({receipt:record.receipt,token:patternProof(req,"receipt",record)});
+    }
+    if(action==="pattern_live_stream"){
+      authenticate(req);
+      const coins=require("../lib/kalshi-60-live").COINS;
+      if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>coins.length)
+        return reject(res,400,"INVALID_PATTERN_MARKETS");
+      const claims=body.markets.map(t=>readPatternProof(req,t,"market"));
+      const now=Date.now();
+      if(claims.some(m=>!m||!coins.includes(patternSchedule.coinForTicker(m.ticker))||
+        !Number.isSafeInteger(m.exchangeIndex)||m.exchangeIndex<0||
+        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-145000||now>=Date.parse(m.closeTime))||
+        new Set(claims.map(m=>m.ticker)).size!==claims.length||
+        new Set(claims.map(m=>m.closeTime)).size!==1||
+        new Set(claims.map(m=>patternSchedule.coinForTicker(m.ticker))).size!==claims.length)
+        return reject(res,400,"INVALID_PATTERN_MARKETS");
+      const {streamPatternQuotes}=require("../lib/kalshi-pattern-live-stream");
+      return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
+        sample=>patternProof(req,"quote",sample));
     }
     if(action==="pattern_stream") {
       authenticate(req);

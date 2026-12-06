@@ -29,3 +29,12 @@ test("one-sided signed evidence can only buy the real executable ask",()=>{
  assert.equal(directEvidence(q(100000,9000,10000),q(50000,0,2000),RULE_ID,true),null);
  assert.equal(directEvidence(q(100000,9000,10000),q(50000,0,10000),RULE_ID,true),null);
 });
+
+test("same-millisecond streaming changes retain strict signed ordering",()=>{
+ const p={...q(50000,9000,10000),streamId:"a",streamSeq:1};
+ const e={...q(50000,8000,10000),streamId:"a",streamSeq:2};
+ assert.equal(directEvidence(p,e,RULE_ID,true).limitUnits,2000);
+ assert.equal(directEvidence(p,{...e,streamSeq:1},RULE_ID,true),null);
+ assert.equal(directEvidence(p,{...e,streamId:"b"},RULE_ID,true),null);
+ assert.equal(directEvidence(p,q(49000,8000,10000),RULE_ID,true),null);
+});

@@ -19,9 +19,14 @@ internal object Kalshi60LiveStrategy {
         require(balanceCents>=0)
         return Math.addExact(balanceCents,netPnlCents).coerceAtLeast(0L)
     }
+    private fun ordered(prior:KalshiPatternCatalog.Quote,q:KalshiPatternCatalog.Quote):Boolean {
+        if(prior.streamId==null&&q.streamId==null)return prior.observedAt.isBefore(q.observedAt)
+        return prior.streamId!=null&&prior.streamId==q.streamId&&prior.streamSeq!=null&&q.streamSeq!=null&&
+            prior.streamSeq>0&&q.streamSeq>prior.streamSeq&&!prior.observedAt.isAfter(q.observedAt)
+    }
     fun matches(market:String,close:Instant,prior:KalshiPatternCatalog.Quote,q:KalshiPatternCatalog.Quote):List<KalshiPatternCatalog.Rule> {
         if(KalshiPatternCatalog.coinFor(market) !in coins || prior.market!=market || q.market!=market ||
-            prior.observedAt.isBefore(close.minusSeconds(120)) || !prior.observedAt.isBefore(q.observedAt) ||
+            prior.observedAt.isBefore(close.minusSeconds(120)) || !ordered(prior,q) ||
             q.observedAt.isBefore(close.minusSeconds(60)) || !q.observedAt.isBefore(close))return emptyList()
         return listOf("YES","NO").filter{side->
             prior.ask(side)>BigDecimal.ZERO && prior.ask(side)<=BigDecimal(10) &&

@@ -35,6 +35,14 @@ class Kalshi60LiveStrategyTest {
         assertEquals("stop_loss",p.observe(q(10,"82","83")))
         assertNull(Kalshi60LiveStrategy.exit(BigDecimal.ZERO,BigDecimal(22)))
     }
+    @Test fun sameMillisecondStreamingSequence(){
+        val p=q(50,"90","100").copy(streamId="a",streamSeq=1L)
+        val e=q(50,"80","100").copy(streamId="a",streamSeq=2L)
+        assertEquals("NO",Kalshi60LiveStrategy.matches(market,close,p,e).single().side)
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,p,e.copy(streamSeq=1L)).isEmpty())
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,p,e.copy(streamId="b")).isEmpty())
+        assertTrue(Kalshi60LiveStrategy.matches(market,close,p,q(49,"80","100")).isEmpty())
+    }
     @Test fun compoundOnlyNetRealizedPnl(){
         assertEquals(25L,Kalshi60LiveStrategy.stake(500L))
         assertEquals(400L,Kalshi60LiveStrategy.stake(8000L))

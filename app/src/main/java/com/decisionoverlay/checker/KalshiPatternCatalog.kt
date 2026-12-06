@@ -55,7 +55,8 @@ internal object KalshiPatternCatalog {
     }
 
     private val HUNDRED=BigDecimal(100)
-    data class Quote(val market:String,val observedAt:Instant,val yesBid:BigDecimal,val yesAsk:BigDecimal) {
+    data class Quote(val market:String,val observedAt:Instant,val yesBid:BigDecimal,val yesAsk:BigDecimal,
+                     val streamId:String?=null,val streamSeq:Long?=null) {
         init { require(yesBid>=BigDecimal.ZERO && yesBid<=yesAsk && yesAsk<=BigDecimal(100)) }
         fun band():Int= yesBid.add(yesAsk).divide(BigDecimal(2)).add(BigDecimal(5))
             .divide(BigDecimal(10),0,RoundingMode.FLOOR).toInt()*10

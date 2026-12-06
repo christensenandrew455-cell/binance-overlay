@@ -25,8 +25,37 @@ internal class KalshiPatternLiveWorker(
     private val prefetched=HashMap<String,Long>()
     private var prefetchClose=0L
     private var lastMinute=Long.MIN_VALUE
-    private val livePollMs=500L
-    private var lastEntryPoll=0L
+    private var liveStream:KalshiPatternStream?=null
+    private var streamRetryAt=0L
+    private var streamBackoff=1000L
+    private fun closeLiveStream(){
+        liveStream?.close()
+        liveStream=null
+        reversalAnchors.clear()
+    }
+    private fun maintainLiveStream(now:Long){
+        val candidates=if(active()&&!exposure())markets.values.filter{
+            now in (it.close.toEpochMilli()-135_000L) until it.close.toEpochMilli()
+        } else emptyList()
+        val earliest=candidates.minOfOrNull{it.close}
+        val eligible=candidates.filter{it.close==earliest}
+        val current=liveStream
+        if(current!=null&&(current.closed||current.markets.map{it.ticker}.toSet()!=eligible.map{it.ticker}.toSet())){
+            val failed=current.closed&&eligible.isNotEmpty()
+            ledger.log("PATTERN_STREAM_END","reason="+(current.failure?:"MARKET_ROLL_OR_EXPOSURE"))
+            closeLiveStream()
+            if(failed){
+                streamRetryAt=now+streamBackoff
+                streamBackoff=(streamBackoff*2).coerceAtMost(8000L)
+            }else {streamRetryAt=0L;streamBackoff=1000L}
+        }
+        if(eligible.isEmpty()){streamRetryAt=0L;streamBackoff=1000L;return}
+        if(liveStream==null&&now>=streamRetryAt){
+            // All simultaneous markets use one subscription and one exchange sequence.
+            liveStream=api.patternLiveStream(eligible)
+            ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0")
+        }
+    }
     private var lastCooldownLogAt=0L
     private val minuteRanges=HashMap<String,KalshiLiveMinuteRange>()
     private fun flushMinute(now:Long,force:Boolean=false){
@@ -58,6 +87,7 @@ internal class KalshiPatternLiveWorker(
         s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=Kalshi60LiveStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=Kalshi60LiveStrategy.MIN_BUDGET_CENTS}
     }
     private var lastSettlement=0L
+    private val exitPollMs=500L // Preserve the existing stop-loss REST cadence.
     private var nextExitPoll=0L
     private data class Position(
         val market:KalshiPhoneApi.PatternMarket,val rule:KalshiPatternCatalog.Rule,
@@ -167,7 +197,7 @@ internal class KalshiPatternLiveWorker(
                 if(remaining.signum()==0)finish(p,0)
                 else {
                     ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
-                    nextExitPoll=if(f.quantity.signum()>0)0L else System.currentTimeMillis()+livePollMs
+                    nextExitPoll=if(f.quantity.signum()>0)0L else System.currentTimeMillis()+exitPollMs
                 }
             }
             ledger.pendingAccounting("TRADING_ACTIVE")
@@ -237,7 +267,7 @@ internal class KalshiPatternLiveWorker(
         val p=position?:return
         if(stopped()||pendingEntry!=null||pendingExit!=null||uncertainExit||now>=p.market.close.toEpochMilli())return
         // Pace reads; after an accounted partial exit immediately request a fresh bid.
-        nextExitPoll=now+livePollMs
+        nextExitPoll=now+exitPollMs
         val range=rangeFor(p.market.ticker,now)
         range.exitChecks++
         val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
@@ -446,57 +476,52 @@ internal class KalshiPatternLiveWorker(
         ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${r.id} mirrored=${r.mirrored} side=${r.side}")
         enter(m,r,prior,s)
     }
-    private fun captureLive(now:Long){
-        lastEntryPoll=now
+    private fun captureLive(){
+        val stream=liveStream?:return
         if(!active()||exposure())return
-        val list=markets.values.filter{m->now in (m.close.toEpochMilli()-120_000L) until m.close.toEpochMilli()}
-        if(list.isEmpty())return
-        val ranges=list.associate{it.ticker to rangeFor(it.ticker,now)}
-        ranges.values.forEach{it.entryChecks++}
-        val batch=api.patternSamples(list,0L,direct=true)
-        val fresh=batch.samples.filter{System.currentTimeMillis()-it.quote.observedAt.toEpochMilli() in 0L..6000L}
-        for(m in list)if(fresh.none{it.quote.market==m.ticker}){
-            val d=batch.diagnostics
-            val reason=if(batch.samples.any{it.quote.market==m.ticker})"PHONE_STALE_QUOTE"
-                else d?.optJSONObject("rejections")?.optString(m.ticker)?.takeIf{it.isNotBlank()}
-                    ?:d?.optString("reason")?.takeIf{it.isNotBlank()&&it!="OK"}
-                    ?:"NO_SAMPLE"
-            ranges.getValue(m.ticker).reject(reason)
+        val frame=stream.next(50L)?:return
+        val m=stream.markets.singleOrNull{it.ticker==frame.ticker}?:return
+        val now=System.currentTimeMillis()
+        if(now>=m.close.toEpochMilli()||stream.closed)return
+        val range=rangeFor(m.ticker,frame.at)
+        range.entryChecks++
+        val s=frame.sample
+        if(s==null){range.reject("NO_EXECUTABLE_ASK");return}
+        if(now-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.reject("PHONE_STALE_QUOTE");return}
+        if(s.quote.observedAt.isBefore(m.close.minusSeconds(120))||!s.quote.observedAt.isBefore(m.close)){
+            range.reject("OUTSIDE_MARKET_WINDOW");return
         }
-        for(s in fresh){
-            val m=list.singleOrNull{it.ticker==s.quote.market}?:continue
-            val range=ranges.getValue(m.ticker)
-            if(s.quote.observedAt.isBefore(m.close.minusSeconds(120))||!s.quote.observedAt.isBefore(m.close)){
-                range.reject("OUTSIDE_MARKET_WINDOW");continue
-            }
-            range.addAsks(s.quote.ask("YES"),s.quote.ask("NO"))
-            val anchors=reversalAnchors.getOrPut(m.ticker){HashMap()}
-            for(side in listOf("YES","NO")){
-                val ask=s.quote.ask(side)
-                if(ask>BigDecimal.ZERO&&ask<=BigDecimal(10))anchors[side]=s
-            }
-            if(s.quote.observedAt.isBefore(m.close.minusSeconds(60)))continue
-            for(side in listOf("YES","NO")){
-                val prior=anchors[side]?:continue
-                val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,prior.quote,s.quote).firstOrNull{it.side==side}?:continue
-                range.matches++
-                val state=ledger.status()
-                val cost=s.quote.ask(side).add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact()
-                val block=when{
-                    ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker) -> "ALREADY_ATTEMPTED"
-                    ledger.fundingPending()!=null -> "FUNDING_PENDING"
-                    state.wager<cost -> "BUDGET_BELOW_ORDER_COST"
-                    (state.cash?:0L)<cost -> "INSUFFICIENT_CASH"
-                    balanceRefreshNeeded||wager==null||desiredBudget()<=0L -> "RISK_NOT_READY"
-                    else -> null
-                }
-                if(block!=null){range.block(block);continue}
-                if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");continue}
-                ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} priorAsk=${prior.quote.ask(side)} ask=${s.quote.ask(side)} stopDistance=5c")
-                enter(m,rule,prior,s)
-                return
-            }
+        streamBackoff=1000L
+        if(range.entryChecks==1)ledger.log("PATTERN_STREAM_QUOTE","market="+m.ticker+" deliveryMs="+(now-frame.at))
+        range.addAsks(s.quote.ask("YES"),s.quote.ask("NO"))
+        val anchors=reversalAnchors.getOrPut(m.ticker){HashMap()}
+        for(side in listOf("YES","NO")){
+            val ask=s.quote.ask(side)
+            if(ask>BigDecimal.ZERO&&ask<=BigDecimal(10))anchors[side]=s
         }
+        if(s.quote.observedAt.isBefore(m.close.minusSeconds(60)))return
+        for(side in listOf("YES","NO")){
+            val prior=anchors[side]?:continue
+            val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,prior.quote,s.quote).firstOrNull{it.side==side}?:continue
+            range.matches++
+            val state=ledger.status()
+            val cost=s.quote.ask(side).add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact()
+            val block=when{
+                ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker) -> "ALREADY_ATTEMPTED"
+                ledger.fundingPending()!=null -> "FUNDING_PENDING"
+                state.wager<cost -> "BUDGET_BELOW_ORDER_COST"
+                (state.cash?:0L)<cost -> "INSUFFICIENT_CASH"
+                balanceRefreshNeeded||wager==null||desiredBudget()<=0L -> "RISK_NOT_READY"
+                else -> null
+            }
+            if(block!=null){range.block(block);continue}
+            if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");continue}
+            ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} priorAsk=${prior.quote.ask(side)} ask=${s.quote.ask(side)} stopDistance=5c")
+            if(stream.closed){range.block("STREAM_DISCONNECTED");return}
+            enter(m,rule,prior,s)
+            return
+        }
+
     }
     private fun captureMinute(minute:Long){
         val missed=KalshiPatternMonitorTiming.missedMinutes(lastMinute,minute)
@@ -511,7 +536,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC ETH SOL XRP; observe final 120s; enter final 60s; 90→80 opposite; 5c below fill; 5% compounded; targetPollMs=$livePollMs")
+        ledger.log("PATTERN_LIVE","BTC ETH SOL XRP; observe final 120s; enter final 60s; 90→80 opposite; 5c below fill; 5% compounded; quoteMode=WEBSOCKET_ORDERBOOK_DELTA intervalMs=0")
         microRecorder.start()
         try {
         while(KalshiPositionSafety.keepMonitoring(stopped(),active(),exposure())){
@@ -529,6 +554,7 @@ internal class KalshiPatternLiveWorker(
                 microRecorder.market=markets["BTC"]
                 rollMarkets(now)
                 flushMinute(now)
+                maintainLiveStream(now)
                 when{
                     pendingEntry!=null || pendingExit!=null -> recoverAccounting(now)
                     position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
@@ -547,8 +573,8 @@ internal class KalshiPatternLiveWorker(
                     active() && !exposure() && now-lastFundingCheck>=5000L &&
                         (ledger.fundingPending()!=null || fundingPlan!=null ||
                          markets.values.any{needsFunding(it)}) -> prepareFunding(now)
-                    active() && !exposure() && now-lastEntryPoll>=livePollMs &&
-                        markets.values.any{now in (it.close.toEpochMilli()-120_000L) until it.close.toEpochMilli()} -> captureLive(now)
+                    active() && !exposure() && liveStream!=null &&
+                        markets.values.any{now in (it.close.toEpochMilli()-120_000L) until it.close.toEpochMilli()} -> captureLive()
                     !exposure() && now-lastDiscoveryCheck>=5000L -> {
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
@@ -569,8 +595,9 @@ internal class KalshiPatternLiveWorker(
                     errorCode(ex).contains("TRADING_PASSWORD_REQUIRED")){force("PATTERN_WORKER_REVIEW");break}
                 sleep(1000)
             }
-            sleep(50)
+            // While receiving events, the blocking FIFO wakes immediately on a quote.
+            if(liveStream?.markets?.any{System.currentTimeMillis() in (it.close.toEpochMilli()-120_000L) until it.close.toEpochMilli()}!=true) sleep(50)
         }
-        } finally { flushMinute(System.currentTimeMillis(),true);microRecorder.close() }
+        } finally { closeLiveStream();flushMinute(System.currentTimeMillis(),true);microRecorder.close() }
     }
 }

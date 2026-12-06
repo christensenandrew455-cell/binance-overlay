@@ -1,0 +1,78 @@
+package com.decisionoverlay.checker
+
+import okhttp3.Call
+import org.json.JSONObject
+import java.math.BigDecimal
+import java.time.Instant
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/** Ordered live entry observations; the only producer is the authenticated bridge. */
+internal class KalshiPatternStream(
+    val markets:List<KalshiPhoneApi.PatternMarket>, private val call:Call
+):AutoCloseable {
+    data class Frame(val ticker:String,val sample:KalshiPhoneApi.PatternSample?,val at:Long)
+    private val queue=ArrayBlockingQueue<Frame>(4096)
+    @Volatile var closed=false
+        private set
+    @Volatile var failure:String?=null
+        private set
+    @Volatile var ready=0
+        private set
+    private val reader=Thread({
+        try{
+            call.execute().use{response->
+                if(!response.isSuccessful)error("STREAM_HTTP_"+response.code)
+                val source=response.body?.source()?:error("STREAM_EMPTY")
+                var lastSeq=0L
+                var streamId:String?=null
+                while(!closed&&!source.exhausted()){
+                    val frame=JSONObject(source.readUtf8LineStrict(16384))
+                    val at=frame.getLong("at")
+                    require(System.currentTimeMillis()-at in -2000L..5000L){"STREAM_STALE"}
+                    when(frame.getString("type")){
+                        "heartbeat"->ready=frame.optInt("ready",0)
+                        "end"->error(frame.optString("reason","STREAM_END"))
+                        "quote","unavailable"->{
+                            val seq=frame.getLong("seq")
+                            require(seq==lastSeq+1){"RELAY_SEQUENCE_GAP"}
+                            lastSeq=seq
+                            val j=frame.optJSONObject("sample")
+                            val ticker=j?.getString("ticker")?:frame.getString("ticker")
+                            val market=markets.singleOrNull{it.ticker==ticker}?:error("STREAM_WRONG_MARKET")
+                            val sample=if(j==null)null else {
+                                val id=j.getString("streamId")
+                                require(id.isNotBlank()&&(streamId==null||streamId==id)){"STREAM_ID_CHANGED"}
+                                streamId=id
+                                require(j.getLong("streamSeq")==seq&&j.getLong("observedAt")==at&&
+                                    Instant.parse(j.getString("closeTime"))==market.close&&
+                                    j.getInt("exchangeIndex")==market.exchangeIndex){"STREAM_INVALID_SAMPLE"}
+                                require(System.currentTimeMillis()-j.getLong("exchangeAt") in -2000L..5000L){"STREAM_EXCHANGE_STALE"}
+                                val bid=BigDecimal(j.getInt("yesBid")).movePointLeft(2)
+                                val ask=BigDecimal(j.getInt("yesAsk")).movePointLeft(2)
+                                val proof=j.getString("proof")
+                                require(bid>=BigDecimal.ZERO&&bid<ask&&ask<=BigDecimal(100)&&
+                                    (bid>BigDecimal.ZERO||ask<BigDecimal(100))&&proof.length in 40..8192){"STREAM_BAD_QUOTE"}
+                                KalshiPhoneApi.PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(at),bid,ask,id,seq),proof,market.close)
+                            }
+                            if(!queue.offer(Frame(ticker,sample,at)))error("STREAM_OVERFLOW")
+                        }
+                        else->error("STREAM_BAD_MESSAGE")
+                    }
+                }
+            }
+        }catch(e:Exception){
+            if(!closed)failure=e.message?.takeIf{Regex("^[A-Z0-9_]{1,120}$").matches(it)}?:"STREAM_DISCONNECTED"
+        }finally{close()}
+    },"KalshiPatternStreamReader").apply{isDaemon=true;start()}
+    fun next(waitMs:Long):Frame?{
+        if(closed)return null
+        val frame=queue.poll(waitMs,TimeUnit.MILLISECONDS)
+        return if(closed)null else frame
+    }
+    override fun close(){
+        closed=true
+        queue.clear()
+        call.cancel()
+    }
+}
