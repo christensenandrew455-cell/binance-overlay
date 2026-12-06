@@ -178,7 +178,7 @@ internal class KalshiRawHistoryExport {
         }
         error("Kalshi request failed")
     }
-    private fun list(series:String,path:String,archived:Boolean,first:Long,last:Long,cancel:()->Boolean,progress:(String)->Unit):List<Market>{
+    private fun list(series:String,path:String,archived:Boolean,first:Long,last:Long,cancel:()->Boolean,progress:(String)->Unit,allowUnsettled:Boolean=false):List<Market>{
         val result=linkedMapOf<String,Market>()
         val seen=hashSetOf<String>()
         var cursor=""
@@ -190,7 +190,7 @@ internal class KalshiRawHistoryExport {
                 val m=a.getJSONObject(i);val ticker=m.optString("ticker")
                 val close=runCatching{Instant.parse(m.getString("close_time")).epochSecond}.getOrNull()?:continue
                 val side=m.optString("result").lowercase(Locale.US)
-                if(close in first..last&&ticker.matches(Regex(Regex.escape(series)+"-[A-Z0-9-]+"))&&side in setOf("yes","no")){
+                if(close in first..last&&ticker.matches(Regex(Regex.escape(series)+"-[A-Z0-9-]+"))&&(allowUnsettled||side in setOf("yes","no"))){
                     result[ticker]=Market(ticker,close,side,archived,runCatching{Instant.parse(m.getString("settlement_ts")).epochSecond}.getOrNull()?.takeIf{it>=close},m)
                 }
             }
@@ -246,9 +246,9 @@ internal class KalshiRawHistoryExport {
     }
     private data class Job(val path:String,val markets:List<Market>,val archived:Boolean)
     private fun index(series:String,first:Long,last:Long,cutoff:Long,allCoins:Boolean,
-                      cancel:()->Boolean,progress:(String)->Unit):Indexed {
+                      cancel:()->Boolean,progress:(String)->Unit,allowUnsettled:Boolean=false):Indexed {
         val query="series_ticker=$series&limit=1000"
-        val markets=list(series,"/markets?$query&min_close_ts=${first-1}&max_close_ts=${last+1}",false,first,last,cancel,progress).toMutableList()
+        val markets=list(series,"/markets?$query&min_close_ts=${first-1}&max_close_ts=${last+1}",false,first,last,cancel,progress,allowUnsettled).toMutableList()
         if(first<=cutoff)markets+=list(series,"/historical/markets?$query",true,first,last,cancel,progress)
         val selected=markets.distinctBy{it.ticker}.sortedBy{it.close}
         val byClose=selected.groupBy{it.close}
@@ -288,10 +288,13 @@ internal class KalshiRawHistoryExport {
         }
     }
     fun export(series:String?,first:Long,last:Long,destination:File,cancel:()->Boolean,research:Boolean=false,progress:(String)->Unit):String {
+        val recentReplay=!research&&series==KalshiRecentBacktest.SELECTOR
+        val replayRows=mutableListOf<KalshiRecentBacktest.Result>()
         val multiRaw=!research&&series==MultiCoinRawHistory.SELECTOR
         val btcRaw=!research&&series==BtcRawHistory.SERIES
-        val raw=btcRaw||multiRaw
+        val raw=btcRaw||multiRaw||recentReplay
         val coins=if(research)KalshiPatternCatalog.monitoredCoins.sorted().map{"KX${it}15M"}
+            else if(recentReplay)KalshiRecentBacktest.SERIES
             else if(multiRaw)MultiCoinRawHistory.SERIES
             else if(series==null)TenDayCoins.series(get("/series?category=Crypto",cancel,progress).getJSONArray("series")) else listOf(series)
         val cutoff=Instant.parse(get("/historical/cutoff",cancel,progress).getString("market_settled_ts")).epochSecond
@@ -307,7 +310,7 @@ internal class KalshiRawHistoryExport {
                 try{future.get()}catch(e:ExecutionException){throw (e.cause?:e)}
             progress("Finding markets: 0/${coins.size} coins")
             for(coin in coins)indexes.submit(Callable{
-                index(coin,first,last,cutoff,series==null||raw,stopped,retryNotice)
+                index(coin,first,last,cutoff,series==null||raw,stopped,retryNotice,recentReplay)
             })
             val all=mutableListOf<Indexed>()
             while(all.size<coins.size){
@@ -373,6 +376,7 @@ internal class KalshiRawHistoryExport {
                     inflight--
                     for(row in rows){
                         out.appendLine(row.csv(raw))
+                        if(recentReplay)replayRows+=KalshiRecentBacktest.evaluate(row.series,row.close,row.candles,row.market?.archived==true,::quote)
                         processed++
                         if(row.complete){
                             complete++;completeByCoin[row.series]=(completeByCoin[row.series]?:0)+1
@@ -386,6 +390,7 @@ internal class KalshiRawHistoryExport {
                 check(processed==total){"HISTORY_COUNT_MISMATCH"}
                 update(true)
             }
+            if(recentReplay)return KalshiRecentBacktest.report(first,last,replayRows)
             return (if(raw)(if(multiRaw)MultiCoinRawHistory.TITLE else BtcRawHistory.TITLE)+"\nExpected scheduled markets: $total\nRaw market and one-minute candle JSON included; COMPLETE means all 14 interior bid/ask closes, not tick-level coverage.\n" else "")+"Market closes: ${Instant.ofEpochSecond(first)} through ${Instant.ofEpochSecond(last)}\n"+
                 coins.joinToString("\n"){coin->
                     val i=all.single{it.series==coin}

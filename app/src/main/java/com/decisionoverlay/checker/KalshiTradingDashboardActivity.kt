@@ -324,9 +324,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,"Logs copied",Toast.LENGTH_SHORT).show()
     }
 
-    private fun saveBacktestReport(results:Boolean=false){
-        val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this))?:return
-        val filename=(if(results)"Kalshi-100-day-results-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+    private fun saveBacktestReport(results:Boolean=false,recent:Boolean=false){
+        val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this,recent))?:return
+        val filename=(if(results)"Kalshi-100-day-results-" else if(recent)"Kalshi-90-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
                 val values=android.content.ContentValues().apply{
@@ -354,9 +354,11 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()
     }
     private fun backtestPreview(report:String):String = report
-    private fun showOvernightBacktest(newExport:Boolean=false){
+    private fun showOvernightBacktest(newExport:Boolean=false,recent:Boolean=false){
         val service=KalshiOvernightBacktestService.Companion
-        val existing=if(service.running())null else service.result(this)?.takeIf{it.startsWith(MultiCoinRawHistory.TITLE)}
+        val title=if(recent)KalshiRecentBacktest.TITLE else MultiCoinRawHistory.TITLE
+        if(service.running()&&service.runningRecent()!=recent){showOvernightBacktest(recent=service.runningRecent());return}
+        val existing=if(service.running())null else service.result(this,recent)?.takeIf{it.startsWith(title)}
         val starting=!service.running() && (existing==null || newExport)
         if(starting){
             if(ledger.status().active || authorizingStart){
@@ -364,13 +366,13 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 return
             }
             if(!unlocked || authorizingStart || service.running())return
-            val closes=MultiCoinRawHistory.closes(java.time.Instant.now())
+            val closes=if(recent)KalshiRecentBacktest.closes(java.time.Instant.now()) else MultiCoinRawHistory.closes(java.time.Instant.now())
             try {
-                service.launch(this,MultiCoinRawHistory.SELECTOR,closes.first,closes.last,research=false)
-                showOvernightBacktest()
+                service.launch(this,if(recent)KalshiRecentBacktest.SELECTOR else MultiCoinRawHistory.SELECTOR,closes.first,closes.last,research=false)
+                showOvernightBacktest(recent=recent)
                 refresh()
             } catch(e:Exception){
-                Toast.makeText(this,"Could not start ETH/SOL/XRP raw export: "+(e.message?:"unknown error"),Toast.LENGTH_LONG).show()
+                Toast.makeText(this,"Could not start historical backtest: "+(e.message?:"unknown error"),Toast.LENGTH_LONG).show()
             }
             return
         }
@@ -378,32 +380,32 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(8),dp(12),dp(12))
         }
-        panel.addView(label("ETH, SOL, XRP • 100 full UTC days each • raw Kalshi data",16f))
+        panel.addView(label(if(recent)"BTC, ETH, SOL, XRP • latest six completed 15-minute intervals" else "ETH, SOL, XRP • 100 full UTC days each • raw Kalshi data",16f))
         val report=label(existing?.let{backtestPreview(it)}?:"Preparing historical data…",12f)
         report.setTextIsSelectable(true)
         val scroll=ScrollView(this).apply{addView(report)}
         panel.addView(scroll,LinearLayout.LayoutParams(-1,dp(300)))
         var resultText=existing
-        val download=button("DOWNLOAD"){if(resultText!=null)saveBacktestReport()}
+        val download=button("DOWNLOAD"){if(resultText!=null)saveBacktestReport(recent=recent)}
         download.isEnabled=existing!=null
         panel.addView(download)
         panel.addView(button("STOP BACKTEST"){service.cancel()})
         val downloadResults=button("DOWNLOAD RESULTS"){if(resultText!=null)saveBacktestReport(results=true)}
-        downloadResults.visibility=if(existing!=null&&service.resultsFile(this)!=null)android.view.View.VISIBLE else android.view.View.GONE
+        downloadResults.visibility=if(!recent&&existing!=null&&service.resultsFile(this)!=null)android.view.View.VISIBLE else android.view.View.GONE
         panel.addView(downloadResults)
         val dialog=AlertDialog.Builder(this).setTitle("BACKTEST")
             .setView(panel).create()
         if(existing!=null){
-            panel.addView(button("NEW EXPORT"){dialog.dismiss();showOvernightBacktest(newExport=true)})
+            panel.addView(button(if(recent)"RUN LATEST 90 MINUTES" else "NEW EXPORT"){dialog.dismiss();showOvernightBacktest(newExport=true,recent=recent)})
         }
         val poll=object:Runnable{
             override fun run(){
                 if(!dialog.isShowing || isFinishing || isDestroyed)return
                 if(!service.running()){
-                    val saved=service.result(this@KalshiTradingDashboardActivity)
-                    if(saved!=null && saved.startsWith(MultiCoinRawHistory.TITLE) && service.progress(this@KalshiTradingDashboardActivity).startsWith("CSV saved")){
+                    val saved=service.result(this@KalshiTradingDashboardActivity,recent)
+                    if(saved!=null && saved.startsWith(title) && service.progress(this@KalshiTradingDashboardActivity).startsWith("CSV saved")){
                         resultText=saved;report.text=backtestPreview(saved);download.isEnabled=true
-                        downloadResults.visibility=if(service.resultsFile(this@KalshiTradingDashboardActivity)!=null)android.view.View.VISIBLE else android.view.View.GONE
+                        downloadResults.visibility=if(!recent&&service.resultsFile(this@KalshiTradingDashboardActivity)!=null)android.view.View.VISIBLE else android.view.View.GONE
                         scroll.scrollTo(0,0)
                         return
                     }
@@ -451,7 +453,14 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         recoveryButton=button("REVIEW UNRESOLVED TRADE") { recoverSettledTrades() }.also{
             it.visibility=android.view.View.GONE;content.addView(it)
         }
-        content.addView(button("BACKTEST") { showOvernightBacktest() })
+        content.addView(button("BACKTEST") {
+            val service=KalshiOvernightBacktestService.Companion
+            if(service.running())showOvernightBacktest(recent=service.runningRecent())
+            else AlertDialog.Builder(this).setTitle("BACKTEST")
+                .setItems(arrayOf("LAST 90 MINUTES • live strategy","100-DAY RAW EXPORT")){_,which->
+                    showOvernightBacktest(newExport=which==0,recent=which==0)
+                }.setNegativeButton("CANCEL",null).show()
+        })
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
         gainLabel=label("MONEY MADE —",13f,green).also{content.addView(it)}
         gainBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
