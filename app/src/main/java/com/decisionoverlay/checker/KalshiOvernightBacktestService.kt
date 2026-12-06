@@ -26,12 +26,15 @@ class KalshiOvernightBacktestService:Service(){
         private const val EXPORT="kalshi-four-coin-100-day-validation-v1.csv"
         private val lock=Any()
         @Volatile private var active:AtomicBoolean?=null
+        @Volatile private var recentMode=false
         fun running()=active!=null
+        fun runningRecent()=running()&&recentMode
         fun cancel()=synchronized(lock){active?.set(true)}
         fun launch(context:Context,series:String?,first:Long,last:Long,research:Boolean=false){
             synchronized(lock){
                 if(active!=null)return
                 active=AtomicBoolean(false)
+                recentMode=series==KalshiRecentBacktest.SELECTOR
                 try {
                     val intent=Intent(context,KalshiOvernightBacktestService::class.java)
                         .putExtra("series",series).putExtra("first",first).putExtra("last",last).putExtra("research",research)
@@ -41,14 +44,14 @@ class KalshiOvernightBacktestService:Service(){
         }
         fun progress(context:Context):String =
             context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("progress","Ready").orEmpty()
-        private fun slot(context:Context)=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("slot",null)
+        private fun slot(context:Context,recent:Boolean=false)=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString(if(recent)"recent_slot" else "slot",null)
         private fun csv(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-$it.csv"}?:EXPORT)
         private fun summary(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-$it.txt"}?:REPORT)
         private fun results(context:Context,slot:String?)=File(context.filesDir,slot?.let{"history-results-$it.csv"}?:"history-results.csv")
-        fun exportFile(context:Context):File? = csv(context,slot(context)).takeIf{it.isFile}
+        fun exportFile(context:Context,recent:Boolean=false):File? = if(recent&&slot(context,true)==null)null else csv(context,slot(context,recent)).takeIf{it.isFile}
         fun resultsFile(context:Context):File?=results(context,slot(context)).takeIf{it.isFile}
-        fun result(context:Context):String? = if(exportFile(context)==null)null else
-            runCatching{summary(context,slot(context)).takeIf{it.exists()}?.readText(Charsets.UTF_8)}.getOrNull() ?: "Raw Kalshi CSV saved. Tap DOWNLOAD."
+        fun result(context:Context,recent:Boolean=false):String? = if(exportFile(context,recent)==null)null else
+            runCatching{summary(context,slot(context,recent)).takeIf{it.exists()}?.readText(Charsets.UTF_8)}.getOrNull() ?: "Raw Kalshi CSV saved. Tap DOWNLOAD."
         private fun setProgress(context:Context,text:String){
             context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("progress",text).apply()
         }
@@ -95,8 +98,10 @@ class KalshiOvernightBacktestService:Service(){
         }catch(_:Exception){wake=null}
         Thread({
             var finalStatus="Backtest interrupted; open the app to run again."
-            val previous=slot(this)
-            val next=if(previous=="a")"b" else "a"
+            val recent=series==KalshiRecentBacktest.SELECTOR
+            val previous=slot(this,recent)
+            val prefix=if(recent)"recent-" else ""
+            val next=prefix+if(previous==prefix+"a")"b" else "a"
             val exportTmp=csv(this,next)
             val reportTmp=summary(this,next)
             val resultsTmp=results(this,next)
@@ -121,12 +126,14 @@ class KalshiOvernightBacktestService:Service(){
                 synchronized(lock){
                     if(cancelled.get()||ledger.status().active)error("BACKTEST_CANCELLED")
                     reportTmp.writeText(report,Charsets.UTF_8)
-                    if(!getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString("slot",next).commit())
+                    if(!getSharedPreferences(PREFS,MODE_PRIVATE).edit().putString(if(recent)"recent_slot" else "slot",next).commit())
                         error("Could not save export")
                     published=true
-                    csv(this,previous).delete()
-                    summary(this,previous).delete()
-                    results(this,previous).delete()
+                    if(!recent||previous!=null){
+                        csv(this,previous).delete()
+                        summary(this,previous).delete()
+                        results(this,previous).delete()
+                    }
                     finalStatus="CSV saved. Open BACKTEST to download."
                 }
             }catch(e:Exception){
