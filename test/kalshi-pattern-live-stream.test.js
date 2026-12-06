@@ -25,3 +25,11 @@ test("signed observations never invent a missing ask or use pre-window and stale
  assert.equal(sampleFor(c,{yes:null,no:null},close-50000,close-50001,"id",3),null);
  assert.throws(()=>sampleFor(c,q,close-50000,close-52001,"id",4),/UPSTREAM_STALE/);
 });
+
+test("fresh snapshots are requested at both strategy boundaries",()=>{
+ const {boundaryTimes}=require("../lib/kalshi-pattern-live-stream");
+ const close=1000000;
+ assert.deepEqual(boundaryTimes(close,close-135000),[close-120000,close-60000]);
+ assert.deepEqual(boundaryTimes(close,close-90000),[close-60000]);
+ assert.deepEqual(boundaryTimes(close,close-30000),[]);
+});

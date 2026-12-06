@@ -34,9 +34,11 @@ internal class KalshiPatternLiveWorker(
         reversalAnchors.clear()
     }
     private fun maintainLiveStream(now:Long){
-        val eligible=if(active()&&!exposure())markets.values.filter{
+        val candidates=if(active()&&!exposure())markets.values.filter{
             now in (it.close.toEpochMilli()-135_000L) until it.close.toEpochMilli()
         } else emptyList()
+        val earliest=candidates.minOfOrNull{it.close}
+        val eligible=candidates.filter{it.close==earliest}
         val current=liveStream
         if(current!=null&&(current.closed||current.markets.map{it.ticker}.toSet()!=eligible.map{it.ticker}.toSet())){
             val failed=current.closed&&eligible.isNotEmpty()
@@ -50,9 +52,8 @@ internal class KalshiPatternLiveWorker(
         if(eligible.isEmpty()){streamRetryAt=0L;streamBackoff=1000L;return}
         if(liveStream==null&&now>=streamRetryAt){
             // All simultaneous markets use one subscription and one exchange sequence.
-            val sameClose=eligible.filter{it.close==eligible.minOf{m->m.close}}
-            liveStream=api.patternLiveStream(sameClose)
-            ledger.log("PATTERN_STREAM_START","markets="+sameClose.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0")
+            liveStream=api.patternLiveStream(eligible)
+            ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0")
         }
     }
     private var lastCooldownLogAt=0L
@@ -491,34 +492,34 @@ internal class KalshiPatternLiveWorker(
         }
         streamBackoff=1000L
         if(range.entryChecks==1)ledger.log("PATTERN_STREAM_QUOTE","market="+m.ticker+" deliveryMs="+(now-frame.at))
-            range.addAsks(s.quote.ask("YES"),s.quote.ask("NO"))
-            val anchors=reversalAnchors.getOrPut(m.ticker){HashMap()}
-            for(side in listOf("YES","NO")){
-                val ask=s.quote.ask(side)
-                if(ask>BigDecimal.ZERO&&ask<=BigDecimal(10))anchors[side]=s
+        range.addAsks(s.quote.ask("YES"),s.quote.ask("NO"))
+        val anchors=reversalAnchors.getOrPut(m.ticker){HashMap()}
+        for(side in listOf("YES","NO")){
+            val ask=s.quote.ask(side)
+            if(ask>BigDecimal.ZERO&&ask<=BigDecimal(10))anchors[side]=s
+        }
+        if(s.quote.observedAt.isBefore(m.close.minusSeconds(60)))return
+        for(side in listOf("YES","NO")){
+            val prior=anchors[side]?:continue
+            val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,prior.quote,s.quote).firstOrNull{it.side==side}?:continue
+            range.matches++
+            val state=ledger.status()
+            val cost=s.quote.ask(side).add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact()
+            val block=when{
+                ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker) -> "ALREADY_ATTEMPTED"
+                ledger.fundingPending()!=null -> "FUNDING_PENDING"
+                state.wager<cost -> "BUDGET_BELOW_ORDER_COST"
+                (state.cash?:0L)<cost -> "INSUFFICIENT_CASH"
+                balanceRefreshNeeded||wager==null||desiredBudget()<=0L -> "RISK_NOT_READY"
+                else -> null
             }
-            if(s.quote.observedAt.isBefore(m.close.minusSeconds(60)))return
-            for(side in listOf("YES","NO")){
-                val prior=anchors[side]?:continue
-                val rule=Kalshi60LiveStrategy.matches(m.ticker,m.close,prior.quote,s.quote).firstOrNull{it.side==side}?:continue
-                range.matches++
-                val state=ledger.status()
-                val cost=s.quote.ask(side).add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact()
-                val block=when{
-                    ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker) -> "ALREADY_ATTEMPTED"
-                    ledger.fundingPending()!=null -> "FUNDING_PENDING"
-                    state.wager<cost -> "BUDGET_BELOW_ORDER_COST"
-                    (state.cash?:0L)<cost -> "INSUFFICIENT_CASH"
-                    balanceRefreshNeeded||wager==null||desiredBudget()<=0L -> "RISK_NOT_READY"
-                    else -> null
-                }
-                if(block!=null){range.block(block);continue}
-                if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");continue}
-                ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} priorAsk=${prior.quote.ask(side)} ask=${s.quote.ask(side)} stopDistance=5c")
-                if(stream.closed){range.block("STREAM_DISCONNECTED");return}
-                enter(m,rule,prior,s)
-                return
-            }
+            if(block!=null){range.block(block);continue}
+            if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");continue}
+            ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} priorAsk=${prior.quote.ask(side)} ask=${s.quote.ask(side)} stopDistance=5c")
+            if(stream.closed){range.block("STREAM_DISCONNECTED");return}
+            enter(m,rule,prior,s)
+            return
+        }
 
     }
     private fun captureMinute(minute:Long){
@@ -594,7 +595,7 @@ internal class KalshiPatternLiveWorker(
                 sleep(1000)
             }
             // While receiving events, the blocking FIFO wakes immediately on a quote.
-            if(liveStream==null||liveStream?.markets?.none{System.currentTimeMillis() in (it.close.toEpochMilli()-120_000L) until it.close.toEpochMilli()}!=false) sleep(50)
+            if(liveStream?.markets?.any{System.currentTimeMillis() in (it.close.toEpochMilli()-120_000L) until it.close.toEpochMilli()}!=true) sleep(50)
         }
         } finally { closeLiveStream();flushMinute(System.currentTimeMillis(),true);microRecorder.close() }
     }
