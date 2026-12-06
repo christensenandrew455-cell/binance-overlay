@@ -348,8 +348,9 @@ module.exports=async function handler(req,res){
       const close=Date.parse(closeTime);
       if(!p||p.order.reduce_only||!patternSchedule.coinForTicker(ticker)||
         !Number.isSafeInteger(exchangeIndex)||exchangeIndex<0||
-        !Number.isFinite(close)||Date.now()>=close||
+        !Number.isFinite(close)||
         !["YES","NO"].includes(p.rule?.side))return reject(res,409,"INVALID_PATTERN_EXIT");
+      if(Date.now()>=close)return res.status(200).json({sample:null,reason:"MARKET_CLOSED"});
       const params=new URLSearchParams();params.append("tickers",ticker);
       const started=Date.now();
       const result=await kalshi("GET","/markets/orderbooks?"+params.toString());

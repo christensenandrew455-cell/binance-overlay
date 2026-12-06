@@ -8,11 +8,12 @@ const prior={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:6
 const entry={ticker,closeTime,exchangeIndex:2,observedAt:entryAt,yesBid:4900,yesAsk:5100};
 const funds=async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:100000});
 function fake(){
- const writes=[];let positions=[],fillRows=[],nextFill="2.00";
- return {writes,setNextFill:q=>{nextFill=q;},setPositions:p=>{positions=p;},setFills:f=>{fillRows=f;},
+ const writes=[];let positions=[],fillRows=[],nextFill="2.00",book=null;
+ return {writes,setBook:q=>{book=q;},setNextFill:q=>{nextFill=q;},setPositions:p=>{positions=p;},setFills:f=>{fillRows=f;},
   async kalshi(method,path,body){
    if(method==="GET"&&path.startsWith("/portfolio/positions"))return {market_positions:positions,cursor:""};
    if(method==="GET"&&path.startsWith("/portfolio/fills"))return {fills:fillRows,cursor:""};
+   if(method==="GET"&&path.startsWith("/markets/orderbooks?"))return {orderbooks:book?[{ticker,orderbook_fp:book}]:[]};
    if(method==="POST"&&path==="/portfolio/events/orders"){
     writes.push(body);
     return {order_id:"order"+writes.length,client_order_id:body.client_order_id,fill_count:nextFill,remaining_count:"0.00"};
@@ -165,6 +166,7 @@ test("24c total budget submits both 20c entry sides with at most 22c limit",asyn
  const {RULE_ID}=require("../lib/kalshi-60-live");
  for(const mirrored of [false,true]){
   const f=fake();f.setNextFill("1.00");
+  f.setBook(mirrored?{yes_dollars:[["0.80","1.00"]]}:{no_dollars:[["0.80","1.00"]]});
   const p={...prior,observedAt:close-100000,yesBid:mirrored?9000:0,yesAsk:mirrored?10000:1000};
   const e={...entry,observedAt:close-50000,yesBid:mirrored?8000:0,yesAsk:mirrored?10000:2000};
   const args={...base,id:RULE_ID,prior:p,entry:e,mirrored,wagerCents:24,requireFunded:true,now:()=>e.observedAt+100,kalshi:f.kalshi};
@@ -176,4 +178,27 @@ test("24c total budget submits both 20c entry sides with at most 22c limit",asyn
   await assert.rejects(enter({...args,wagerCents:21,kalshi:g.kalshi}),/PATTERN_BUDGET_UNAVAILABLE/);
   assert.equal(g.writes.length,0);
  }
+});
+
+test("fresh pre-submit book rejects the two recorded collapsed 21c signals",async()=>{
+ const {RULE_ID}=require("../lib/kalshi-60-live");
+ for(const [ask,expected] of [["0.0840","PATTERN_ENTRY_MOMENTUM_LOST"],["0.0450","PATTERN_ENTRY_MOMENTUM_LOST"],["0.2300","PATTERN_ENTRY_PRICE_MOVED"]]){
+  for(const mirrored of [false,true]){
+   const f=fake();f.setNextFill("1.00");
+   const bid=(1-Number(ask)).toFixed(4);
+   f.setBook(mirrored?{yes_dollars:[[bid,"1.00"]]}:{no_dollars:[[bid,"1.00"]]});
+   const p={...prior,observedAt:close-100000,yesBid:mirrored?9000:0,yesAsk:mirrored?10000:1000};
+   const e={...entry,observedAt:close-50000,yesBid:mirrored?7900:0,yesAsk:mirrored?10000:2100};
+   await assert.rejects(enter({...base,id:RULE_ID,prior:p,entry:e,mirrored,wagerCents:24,now:()=>e.observedAt+100,kalshi:f.kalshi}),new RegExp(expected));
+   assert.equal(f.writes.length,0);
+  }
+ }
+});
+test("market close during position lookup cannot send an exit",async()=>{
+ const f=fake();const p=await enter({...base,kalshi:f.kalshi});
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-2.00"}]);
+ const q={...entry,observedAt:close-100,yesBid:900,yesAsk:1000};
+ let n=0;
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>++n<3?close-50:close+1}),/PATTERN_MARKET_CLOSED/);
+ assert.equal(f.writes.length,1);
 });
