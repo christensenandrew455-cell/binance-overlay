@@ -353,9 +353,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             runOnUiThread{Toast.makeText(this,saved.fold({"Saved: "+it},{"Trace download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()}
         },"KalshiTraceExport").start()
     }
-    private fun saveBacktestReport(results:Boolean=false,recent:Boolean=false,flow:Boolean=false){
-        val source=(if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this,recent,flow))?:return
-        val filename=(if(results)"Kalshi-100-day-results-" else if(flow)"Kalshi-four-coin-volume-10-day-" else if(recent)"Kalshi-180-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+    private fun saveBacktestReport(results:Boolean=false,recent:Boolean=false,flow:Boolean=false,ticks:Boolean=false){
+        val source=(if(ticks)KalshiOvernightBacktestService.tickFile(this) else if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this,recent,flow))?:return
+        val filename=(if(ticks)"Kalshi-nine-coin-100-day-ticks-" else if(results)"Kalshi-100-day-results-" else if(flow)"Kalshi-four-coin-volume-10-day-" else if(recent)"Kalshi-180-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         Thread({
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
@@ -369,7 +369,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                     ?:error("Cannot create download")
                 try{
                     val output=contentResolver.openOutputStream(uri)?:error("Cannot open download")
-                    output.use{dest->source.inputStream().use{it.copyTo(dest)}}
+                    output.use{dest->if(ticks)KalshiTickHistory.copySnapshot(source,dest) else source.inputStream().use{it.copyTo(dest)}}
                     val done=android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)}
                     contentResolver.update(uri,done,null,null)
                 }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
@@ -377,12 +377,45 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             }else{
                 val dir=getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir
                 val file=java.io.File(dir,filename)
-                source.copyTo(file,overwrite=true)
+                if(ticks)file.outputStream().use{KalshiTickHistory.copySnapshot(source,it)} else source.copyTo(file,overwrite=true)
                 file.absolutePath
             }
         }
         runOnUiThread{Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()}
         },"KalshiBacktestDownload").start()
+    }
+    private fun showTickBacktest(){
+        val service=KalshiOvernightBacktestService.Companion
+        val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
+        panel.addView(label("BTC, ETH, SOL, XRP, BNB, DOGE, ZEC, NEAR, HYPE • 100 full UTC days • every executed trade",16f))
+        val report=label(service.tickProgress(this),12f)
+        report.setTextIsSelectable(true)
+        panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(200)))
+        val start=button("START BACKTEST"){
+            if(!unlocked||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()||service.running()||authorizingStart){
+                Toast.makeText(this,"Stop live trading and other backtests first.",Toast.LENGTH_LONG).show()
+            }else{
+                val closes=BtcRawHistory.closes(java.time.Instant.now())
+                try{service.launch(this,KalshiTickHistory.SELECTOR,closes.first,closes.last,false);refresh()}
+                catch(e:Exception){Toast.makeText(this,e.message?:"Could not start",Toast.LENGTH_LONG).show()}
+            }
+        }
+        panel.addView(start)
+        panel.addView(button("STOP BACKTEST"){if(service.runningTicks())service.cancel()})
+        val download=button("DOWNLOAD CURRENT CSV"){saveBacktestReport(ticks=true)}
+        panel.addView(download)
+        val dialog=AlertDialog.Builder(this).setTitle("100-DAY TICK BACKTEST").setView(panel).create()
+        val poll=object:Runnable{
+            override fun run(){
+                if(!dialog.isShowing||isFinishing||isDestroyed)return
+                report.text=service.tickProgress(this@KalshiTradingDashboardActivity)
+                start.isEnabled=!service.running()&&!KalshiPhoneTradingService.isWorkerRunning()&&!ledger.status().active
+                download.isEnabled=service.tickFile(this@KalshiTradingDashboardActivity)?.length()?.let{it>0}==true
+                handler.postDelayed(this,500)
+            }
+        }
+        dialog.setOnDismissListener{handler.removeCallbacks(poll)}
+        dialog.show();handler.post(poll)
     }
     private fun authorizeIndexBacktest(){
         val field=android.widget.EditText(this).apply{
@@ -523,10 +556,11 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         content.addView(button("BACKTEST") {
             val service=KalshiOvernightBacktestService.Companion
-            if(service.running())showOvernightBacktest(recent=service.runningRecent(),flow=service.runningFlow())
+            if(service.runningTicks())showTickBacktest()
+            else if(service.running())showOvernightBacktest(recent=service.runningRecent(),flow=service.runningFlow())
             else AlertDialog.Builder(this).setTitle("BACKTEST")
-                .setItems(arrayOf("LAST 180 MINUTES • live strategy","100-DAY RAW EXPORT","10-DAY FOUR-COIN VOLUME STUDY")){_,which->
-                    showOvernightBacktest(newExport=which==0,recent=which==0,flow=which==2)
+                .setItems(arrayOf("LAST 180 MINUTES • live strategy","100-DAY RAW EXPORT","10-DAY FOUR-COIN VOLUME STUDY","100-DAY NINE-COIN TICK EXPORT")){_,which->
+                    if(which==3)showTickBacktest() else showOvernightBacktest(newExport=which==0,recent=which==0,flow=which==2)
                 }.setNegativeButton("CANCEL",null).show()
         })
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}

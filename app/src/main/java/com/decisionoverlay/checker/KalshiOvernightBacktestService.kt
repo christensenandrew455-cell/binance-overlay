@@ -28,6 +28,10 @@ class KalshiOvernightBacktestService:Service(){
         @Volatile private var active:AtomicBoolean?=null
         @Volatile private var recentMode=false
         @Volatile private var flowMode=false
+        @Volatile private var tickMode=false
+        fun runningTicks()=running()&&tickMode
+        fun tickFile(context:Context):File?=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("tick_file",null)?.let{File(context.filesDir,it)}?.takeIf{it.isFile}
+        fun tickProgress(context:Context)=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("tick_progress","Ready to collect raw executed trades").orEmpty()
         fun runningFlow()=running()&&flowMode
         fun running()=active!=null
         fun runningRecent()=running()&&recentMode
@@ -37,6 +41,7 @@ class KalshiOvernightBacktestService:Service(){
                 if(active!=null)return
                 check(!KalshiPhoneTradingService.isWorkerRunning()){"Live trader is still stopping. Try again after it stops."}
                 active=AtomicBoolean(false)
+                tickMode=series==KalshiTickHistory.SELECTOR
                 setProgress(context,"Starting backtest service…")
                 recentMode=series==KalshiRecentBacktest.SELECTOR
                 flowMode=series==KalshiIndexVolumeHistory.SELECTOR
@@ -58,7 +63,9 @@ class KalshiOvernightBacktestService:Service(){
         fun result(context:Context,recent:Boolean=false,flow:Boolean=false):String? = if(exportFile(context,recent,flow)==null)null else
             runCatching{summary(context,slot(context,recent,flow)).takeIf{it.exists()}?.readText(Charsets.UTF_8)}.getOrNull() ?: "Raw Kalshi CSV saved. Tap DOWNLOAD."
         private fun setProgress(context:Context,text:String){
-            context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("progress",text).apply()
+            context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("progress",text).apply {
+                if(tickMode)putString("tick_progress",text)
+            }.apply()
         }
     }
     private var worker:AtomicBoolean?=null
@@ -106,8 +113,9 @@ class KalshiOvernightBacktestService:Service(){
             var finalStatus="Backtest did not complete during $phase"
             val recent=series==KalshiRecentBacktest.SELECTOR
             val flow=series==KalshiIndexVolumeHistory.SELECTOR
+            val ticks=series==KalshiTickHistory.SELECTOR
             val previous=slot(this,recent,flow)
-            val prefix=if(flow)"flow-" else if(recent)"recent-" else ""
+            val prefix=if(ticks)"ticks-unused-" else if(flow)"flow-" else if(recent)"recent-" else ""
             val next=prefix+if(previous==prefix+"a")"b" else "a"
             val exportTmp=csv(this,next)
             val reportTmp=summary(this,next)
@@ -117,6 +125,17 @@ class KalshiOvernightBacktestService:Service(){
             try{
                 if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
+                if(ticks){
+                    val file=File(filesDir,"kalshi-ticks-"+System.currentTimeMillis()+".csv")
+                    getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("tick_file",file.name).commit()
+                    phase="tick trade download"
+                    finalStatus=KalshiTickHistory.export(first,last,file,{cancelled.get()||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()}){text->
+                        setProgress(this,text)
+                        runCatching{manager.notify(NOTIFICATION,note(text,true))}
+                    }
+                    published=true
+                    return@Thread
+                }
                 val startingFunds=if(research)KalshiPhoneApi(this).balance() else null
                 phase="history authorization"
                 setProgress(this,"Authorizing historical data…")
@@ -162,7 +181,8 @@ class KalshiOvernightBacktestService:Service(){
                         exportTmp.delete()
                         reportTmp.delete()
                         resultsTmp.delete()
-                        if(cancelled.get())finalStatus="Backtest cancelled. Partial export discarded.\nStage: "+phase
+                        if(cancelled.get())finalStatus=if(ticks)"Tick export stopped. Partial CSV preserved." else "Backtest cancelled. Partial export discarded.\nStage: "+phase
+                        else if(ticks)finalStatus+="\nPartial CSV preserved if available."
                     }
                     setProgress(this,finalStatus)
                     runCatching{ledger.close()}
