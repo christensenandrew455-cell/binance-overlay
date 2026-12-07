@@ -384,6 +384,44 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         runOnUiThread{Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()}
         },"KalshiBacktestDownload").start()
     }
+
+    private fun downloadSecondFiles(){
+        val files=KalshiOvernightBacktestService.secondFiles(this)
+        if(files.isEmpty()){Toast.makeText(this,"No complete market data saved yet",Toast.LENGTH_SHORT).show();return}
+        val choices=arrayOf("All available files ("+files.size+")")+files.map{it.name}.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Download daily CSVs").setItems(choices){_,which->
+            val selected=if(which==0)files else listOf(files[which-1])
+            Thread({
+                var saved=0
+                var failed=0
+                for(source in selected){
+                    val result=runCatching{
+                        val filename=source.name
+                        if(Build.VERSION.SDK_INT>=29){
+                            val values=android.content.ContentValues().apply{
+                                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
+                                put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
+                                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS+"/KalshiSeconds")
+                                put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                            }
+                            val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)?:error("Cannot create download")
+                            try{
+                                (contentResolver.openOutputStream(uri)?:error("Cannot open download")).use{KalshiTickHistory.copySecondSnapshot(source,it)}
+                                contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)},null,null)
+                            }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+                        }else{
+                            val dir=java.io.File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir,"KalshiSeconds")
+                            check(dir.isDirectory||dir.mkdirs()){"Cannot create download folder"}
+                            val file=java.io.File(dir,filename)
+                            file.outputStream().use{KalshiTickHistory.copySecondSnapshot(source,it)}
+                        }
+                    }
+                    if(result.isSuccess)saved++ else failed++
+                }
+                runOnUiThread{Toast.makeText(this,"Saved "+saved+" CSV files; "+failed+" failed. Downloads/KalshiSeconds",Toast.LENGTH_LONG).show()}
+            },"KalshiSecondDownloads").start()
+        }.setNegativeButton("Cancel",null).show()
+    }
     private fun startTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         if(service.runningTicks()){showTickBacktest();return}
@@ -391,10 +429,10 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             Toast.makeText(this,"Stop live trading and other backtests first.",Toast.LENGTH_LONG).show()
             return
         }
-        val closes=BtcRawHistory.closes(java.time.Instant.now())
-        val first=closes.last-(10L*96L-1L)*900L
+        val closes=TenDayCoins.closes(java.time.Instant.now())
+        val first=closes.first
         try{
-            service.launch(this,KalshiTickHistory.FAST_SELECTOR,first,closes.last,false)
+            service.launch(this,KalshiTickHistory.SECOND_SELECTOR,first,closes.last,false)
             refresh()
             showTickBacktest()
         }catch(e:Exception){Toast.makeText(this,e.message?:"Could not start",Toast.LENGTH_LONG).show()}
@@ -402,21 +440,21 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun showTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
-        panel.addView(label("Nine coins • 10 UTC days • Fast price sample • Up to 1,000 trades per market per endpoint. Busy markets may be incomplete.",16f))
+        panel.addView(label("Nine coins • 10 full UTC days • 1-second OHLC • All trade pages • Separate daily CSVs",16f))
         val report=label(service.tickProgress(this),12f)
         report.setTextIsSelectable(true)
         panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(140)))
         val stop=button("STOP BACKTEST"){if(service.runningTicks())service.cancel()}
         panel.addView(stop)
-        val download=button("DOWNLOAD CURRENT CSV"){saveBacktestReport(ticks=true)}
+        val download=button("DOWNLOAD CSV FILES"){downloadSecondFiles()}
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("10-DAY TICK BACKTEST").setView(panel).create()
+        val dialog=AlertDialog.Builder(this).setTitle("10-DAY SECOND BACKTEST").setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
                 if(!dialog.isShowing||isFinishing||isDestroyed)return
                 report.text=service.tickProgress(this@KalshiTradingDashboardActivity)
                 stop.isEnabled=service.runningTicks()
-                download.isEnabled=service.tickFile(this@KalshiTradingDashboardActivity)?.length()?.let{it>0}==true
+                download.isEnabled=service.secondFiles(this@KalshiTradingDashboardActivity).isNotEmpty()
                 handler.postDelayed(this,500)
             }
         }
