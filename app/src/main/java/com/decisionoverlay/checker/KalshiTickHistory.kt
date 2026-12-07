@@ -17,7 +17,8 @@ import java.util.concurrent.atomic.AtomicLong
 internal object KalshiTickHistory {
     const val SELECTOR="NINE_COIN_TICKS"
     const val FAST_SELECTOR="NINE_COIN_TICKS_FAST"
-    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR
+    const val SECOND_SELECTOR="NINE_COIN_SECONDS"
+    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR||s==SECOND_SELECTOR
     val coins=listOf("BTC","ETH","SOL","XRP","BNB","DOGE","ZEC","NEAR","HYPE")
     private const val BASE="https://external-api.kalshi.com/trade-api/v2"
     private val writeLock=Any()
@@ -278,6 +279,199 @@ internal object KalshiTickHistory {
                 client.dispatcher.cancelAll()
                 while(!pool.awaitTermination(1,TimeUnit.SECONDS)){client.dispatcher.cancelAll()}
             }
+        }
+    }
+
+    private const val SECOND_HEADER="status,series,ticker,market_close_epoch,result,target,settlement,second_epoch,seconds_left,yes_open,yes_high,yes_low,yes_close,no_open,no_high,no_low,no_close,volume,trade_count,open_close_tie,detail\n"
+    private class SecondBar {
+        var first:Instant?=null
+        var last:Instant?=null
+        var yo=java.math.BigDecimal.ZERO; var yh=yo; var yl=yo; var yc=yo
+        var no=yo; var nh=yo; var nl=yo; var nc=yo
+        var volume=yo
+        var count=0L
+        var firstTie=false
+        var lastTie=false
+        fun add(t:Instant,y:java.math.BigDecimal,n:java.math.BigDecimal,q:java.math.BigDecimal){
+            if(count==0L){
+                first=t;last=t;yo=y;yh=y;yl=y;yc=y;no=n;nh=n;nl=n;nc=n
+            }else{
+                yh=yh.max(y);yl=yl.min(y);nh=nh.max(n);nl=nl.min(n)
+                if(t<first!!){first=t;yo=y;no=n;firstTie=false}
+                else if(t==first!!&&(y.compareTo(yo)!=0||n.compareTo(no)!=0))firstTie=true
+                if(t>last!!){last=t;yc=y;nc=n;lastTie=false}
+                else if(t==last!!&&(y.compareTo(yc)!=0||n.compareTo(nc)!=0))lastTie=true
+            }
+            count++;volume=volume.add(q)
+        }
+    }
+    fun secondFiles(directory:File):List<File> =
+        directory.listFiles()?.filter{it.isFile&&it.name.endsWith(".csv")&&it.length()>SECOND_HEADER.length}?.sortedBy{it.name}?:emptyList()
+    fun copySecondSnapshot(source:File,dest:OutputStream){
+        synchronized(writeLock){source.inputStream().buffered().use{it.copyTo(dest)}}
+    }
+    private fun secondDay(close:Long)=Instant.ofEpochSecond(close-1).atOffset(java.time.ZoneOffset.UTC).toLocalDate().toString()
+    private fun secondFile(directory:File,coin:String,close:Long)=File(directory,"Kalshi-"+coin+"-1s-"+secondDay(close)+".csv")
+    // Every successful append contains exactly 900 rows. Discard only a torn last market on restart.
+    private fun recoverSecondFile(file:File):Map<Long,String> = synchronized(writeLock){
+        if(!file.isFile||file.length()==0L)return@synchronized emptyMap<Long,String>()
+        val done=linkedMapOf<Long,String>()
+        java.io.RandomAccessFile(file,"rw").use{f->
+            require(f.readLine()==SECOND_HEADER.trimEnd()){"Unknown second CSV format"}
+            var safe=f.filePointer
+            var rows=0
+            var market=0L
+            var state=""
+            while(true){
+                val row=f.readLine()?:break
+                val end=f.filePointer
+                val fields=row.split("\",\"",limit=10)
+                if(fields.size<10)break
+                val close=fields[3].toLongOrNull()?:break
+                val sec=fields[7].toLongOrNull()?:break
+                val status=fields[0].removePrefix("\"")
+                if(rows==0){market=close;state=status}
+                if(close!=market||sec!=close-900L+rows)break
+                rows++
+                if(rows==900){
+                    // Verify the last row actually ended with a newline.
+                    f.seek(end-1);val newline=f.read()==10;f.seek(end)
+                    if(!newline)break
+                    done[market]=state;safe=end;rows=0
+                }
+            }
+            if(f.length()!=safe)f.setLength(safe)
+        }
+        done
+    }
+    fun exportSeconds(first:Long,last:Long,directory:File,cancel:()->Boolean,progress:(String)->Unit):String{
+        require(first<=last&&(last-first)%900L==0L)
+        require(directory.isDirectory||directory.mkdirs()){"Cannot create second export directory"}
+        synchronized(gate){next=0L;spacing=TARGET_SPACING_MS;cooldown=0L;successes=0}
+        rateLimited.set(0)
+        val expected=coins.size*((last-first)/900L+1L)
+        val complete=AtomicLong();val missing=AtomicLong();val failed=AtomicLong()
+        val pagesRead=AtomicLong();val trades=AtomicLong();val seconds=AtomicLong()
+        val perCoin=java.util.concurrent.ConcurrentHashMap<String,AtomicLong>()
+        coins.forEach{perCoin[it]=AtomicLong()}
+        val statusLock=Any()
+        var lastStatus=0L;var lastRateTime=android.os.SystemClock.elapsedRealtime();var lastPages=0L;var rate=0.0
+        fun status(force:Boolean=false)=synchronized(statusLock){
+            val now=android.os.SystemClock.elapsedRealtime()
+            if(force||now-lastStatus>=1000L){
+                if(now-lastRateTime>=3000L){rate=(pagesRead.get()-lastPages)*1000.0/(now-lastRateTime);lastPages=pagesRead.get();lastRateTime=now}
+                lastStatus=now
+                progress("1-second export: "+(complete.get()+missing.get()+failed.get())+"/"+expected+" markets processed\n"+
+                    complete.get()+" fully retrieved • "+missing.get()+" missing • "+failed.get()+" failed\n"+
+                    trades.get()+" new trades processed • "+seconds.get()+" second rows saved\n"+
+                    String.format(java.util.Locale.US,"%.1f pages/sec • %d rate limits",rate,rateLimited.get())+"\n"+
+                    coins.joinToString("  "){it+": "+perCoin.getValue(it).get()}+"\n"+
+                    "Download individual daily CSVs anytime.")
+            }
+        }
+        fun appendMarket(file:File,m:Market,bars:Array<SecondBar?>?,state:String,detail:String){
+            val batch=StringBuilder(160*1024)
+            for(i in 0 until 900){
+                val b=bars?.get(i)
+                val rowState=if(state!="OK")state else if(b==null)"NO_TRADE" else "TRADE"
+                batch.append(line(rowState,m.series,m.ticker,m.close,m.result,m.target,m.settlement,m.close-900+i,900-i,
+                    b?.yo?.toPlainString(),b?.yh?.toPlainString(),b?.yl?.toPlainString(),b?.yc?.toPlainString(),
+                    b?.no?.toPlainString(),b?.nh?.toPlainString(),b?.nl?.toPlainString(),b?.nc?.toPlainString(),
+                    if(state=="OK")b?.volume?.toPlainString()?:"0" else "",if(state=="OK")b?.count?:0L else "",
+                    if(b==null)"" else b.firstTie||b.lastTie,detail))
+            }
+            synchronized(writeLock){
+                val start=file.length()
+                try{
+                    java.io.BufferedWriter(java.io.OutputStreamWriter(java.io.FileOutputStream(file,true),Charsets.UTF_8),128*1024).use{out->
+                        if(start==0L)out.write(SECOND_HEADER)
+                        out.write(batch.toString())
+                    }
+                }catch(e:Exception){
+                    runCatching{java.io.RandomAccessFile(file,"rw").use{it.setLength(start)}}
+                    throw e
+                }
+            }
+            seconds.addAndGet(900)
+        }
+        status(true)
+        val cutoff=get("/historical/cutoff",emptyMap(),cancel)
+        val marketCutoff=Instant.parse(cutoff.getString("market_settled_ts")).epochSecond
+        val tradeCutoff=Instant.parse(cutoff.getString("trades_created_ts"))
+        val pool=Executors.newFixedThreadPool(coins.size)
+        val tasks=ExecutorCompletionService<Unit>(pool)
+        try{
+            for(coin in coins)tasks.submit(Callable<Unit>{
+                val series="KX"+coin+"15M"
+                val indexed=list(series,first,last,marketCutoff,cancel).groupBy{it.close}
+                val dayCache=HashMap<String,Map<Long,String>>()
+                for(close in last downTo first step 900L){
+                    check(cancel)
+                    val file=secondFile(directory,coin,close)
+                    val saved=dayCache.getOrPut(file.name){recoverSecondFile(file)}
+                    val old=saved[close]
+                    if(old!=null){
+                        when(old){"MISSING"->missing.incrementAndGet();"FAILED","AMBIGUOUS"->failed.incrementAndGet();else->complete.incrementAndGet()}
+                        seconds.addAndGet(900);perCoin.getValue(coin).incrementAndGet();status();continue
+                    }
+                    val markets=indexed[close].orEmpty()
+                    if(markets.size!=1){
+                        val state=if(markets.isEmpty())"MISSING" else "AMBIGUOUS"
+                        appendMarket(file,Market(series,"",close,"","",""),null,state,"Market lookup: "+markets.size+" matches")
+                        if(markets.isEmpty())missing.incrementAndGet() else failed.incrementAndGet()
+                    }else{
+                        val m=markets.single()
+                        val start=Instant.ofEpochSecond(close-900)
+                        val end=Instant.ofEpochSecond(close)
+                        val bars=arrayOfNulls<SecondBar>(900)
+                        val seen=HashSet<String>()
+                        var failure:String?=null
+                        try{
+                            val paths=mutableListOf<String>()
+                            if(start<tradeCutoff)paths.add("/historical/trades")
+                            if(end>=tradeCutoff)paths.add("/markets/trades")
+                            for(path in paths)pages(path,mapOf("ticker" to m.ticker,"min_ts" to (close-901).toString(),"max_ts" to (close+1).toString()),"trades",cancel){a->
+                                check(cancel)
+                                for(i in 0 until a.length()){
+                                    val t=a.getJSONObject(i)
+                                    require(t.getString("ticker")==m.ticker){"Unexpected trade market"}
+                                    val time=Instant.parse(t.getString("created_time"))
+                                    if(time<start||time>=end)continue
+                                    val id=t.getString("trade_id")
+                                    if(!seen.add(id))continue
+                                    val y=dollars(t,"yes_price").toBigDecimal()
+                                    val n=dollars(t,"no_price").toBigDecimal()
+                                    val q=str(t,"count_fp").ifEmpty{str(t,"count")}.toBigDecimal()
+                                    require(y.signum()>=0&&y<=java.math.BigDecimal.ONE&&n.signum()>=0&&n<=java.math.BigDecimal.ONE&&q.signum()>=0){"Invalid trade fields"}
+                                    val index=(time.epochSecond-start.epochSecond).toInt()
+                                    val bar=bars[index]?:SecondBar().also{bars[index]=it}
+                                    bar.add(time,y,n,q)
+                                    trades.incrementAndGet()
+                                }
+                                pagesRead.incrementAndGet();status()
+                            }
+                        }catch(e:Exception){
+                            check(cancel)
+                            failure=(e.message?:e.javaClass.simpleName).replace('\n',' ').replace('\r',' ').take(160)
+                        }
+                        check(cancel)
+                        if(failure==null){
+                            appendMarket(file,m,bars,"OK","")
+                            complete.incrementAndGet()
+                        }else{
+                            appendMarket(file,m,null,"FAILED",failure)
+                            failed.incrementAndGet()
+                        }
+                    }
+                    perCoin.getValue(coin).incrementAndGet();status()
+                }
+            })
+            repeat(coins.size){check(cancel);tasks.take().get()}
+            status(true)
+            return "1-second export finished: "+complete.get()+" complete, "+missing.get()+" missing, "+failed.get()+" failed; "+seconds.get()+" second rows in "+secondFiles(directory).size+" daily CSVs."
+        }finally{
+            pool.shutdownNow();client.dispatcher.cancelAll()
+            while(!pool.awaitTermination(1,TimeUnit.SECONDS)){client.dispatcher.cancelAll()}
         }
     }
 }
