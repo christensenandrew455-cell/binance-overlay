@@ -23,7 +23,8 @@ internal object KalshiTickHistory {
     private val writeLock=Any()
     private val gate=Any()
     private var next=0L
-    private var spacing=50L
+    private const val TARGET_SPACING_MS=25L
+    private var spacing=TARGET_SPACING_MS
     private var cooldown=0L
     private var successes=0
     private val rateLimited=AtomicLong()
@@ -54,7 +55,7 @@ internal object KalshiTickHistory {
                     if(r.isSuccessful){
                         synchronized(gate){
                             if(android.os.SystemClock.elapsedRealtime()>=cooldown&&++successes>=50){
-                                spacing=(spacing*9/10).coerceAtLeast(10L);successes=0
+                                spacing=(spacing*9/10).coerceAtLeast(TARGET_SPACING_MS);successes=0
                             }
                         }
                         return JSONObject(r.body?.string()?:error("Empty Kalshi response"))
@@ -133,8 +134,8 @@ internal object KalshiTickHistory {
         val trades=AtomicLong();val completed=AtomicLong();val missing=AtomicLong();val failed=AtomicLong()
         val pagesSaved=AtomicLong()
         val sampled=AtomicLong()
-        synchronized(gate){next=0L;spacing=50L;cooldown=0L;successes=0};rateLimited.set(0)
-        val pool=Executors.newFixedThreadPool(32)
+        synchronized(gate){next=0L;spacing=TARGET_SPACING_MS;cooldown=0L;successes=0};rateLimited.set(0)
+        val pool=Executors.newFixedThreadPool(48)
         val tasks=ExecutorCompletionService<Unit>(pool)
         val statusLock=Any()
         var lastStatus=0L
@@ -265,7 +266,7 @@ internal object KalshiTickHistory {
                 // Keep the queue bounded and prioritize the newest time intervals across all coins.
                 var submitted=0
                 var finished=0
-                while(submitted<minOf(64,ordered.size)){val m=ordered[submitted++];tasks.submit(Callable{collect(m)})}
+                while(submitted<minOf(96,ordered.size)){val m=ordered[submitted++];tasks.submit(Callable{collect(m)})}
                 while(finished<ordered.size){
                     check(cancel);tasks.take().get();finished++
                     if(submitted<ordered.size){val m=ordered[submitted++];tasks.submit(Callable{collect(m)})}
