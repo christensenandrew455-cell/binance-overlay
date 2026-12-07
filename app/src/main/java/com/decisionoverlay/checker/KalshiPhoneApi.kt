@@ -196,7 +196,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternLiveEnabled():Boolean {
         val j=call(JSONObject().put("action","capabilities"))
-        if(j.optString("patternScheduleVersion")!=Kalshi60LiveStrategy.VERSION ||
+        if(j.optString("patternScheduleVersion")!=KalshiDailyBtcStrategy.VERSION ||
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
             j.optString("patternDiscoveryVersion")!="next-market-v1" ||

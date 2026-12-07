@@ -100,7 +100,7 @@ internal class KalshiPatternLiveWorker(
     private var balanceRefreshNeeded=false
     private var lastBalanceAttempt=0L
     private var wager:Long?=ledger.status().let{s->
-        s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=Kalshi60LiveStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=Kalshi60LiveStrategy.MIN_BUDGET_CENTS}
+        s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=KalshiDailyBtcStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=KalshiDailyBtcStrategy.MIN_BUDGET_CENTS}
     }
     private var lastSettlement=0L
     private val exitPollMs=500L // Preserve the existing stop-loss REST cadence.
@@ -156,7 +156,7 @@ internal class KalshiPatternLiveWorker(
     }
     private fun refreshOneMarket(now:Long){
         rollMarkets(now)
-        val coin=Kalshi60LiveStrategy.coins.firstOrNull{
+        val coin=KalshiDailyBtcStrategy.coins.firstOrNull{
             it !in markets && now-(discovered[it]?:0L)>=15_000L
         }
         if(coin!=null){
@@ -172,7 +172,7 @@ internal class KalshiPatternLiveWorker(
         // the same paced read path. Never use future market quotes early.
         val nextClose=(now/900_000L+2L)*900_000L
         if(prefetchClose!=nextClose){prefetchClose=nextClose;prefetched.clear()}
-        val nextCoin=Kalshi60LiveStrategy.coins.firstOrNull{
+        val nextCoin=KalshiDailyBtcStrategy.coins.firstOrNull{
             upcoming[it]?.close?.toEpochMilli()!=nextClose &&
                 now-(prefetched[it]?:0L)>=60_000L
         }?:return
@@ -305,7 +305,7 @@ internal class KalshiPatternLiveWorker(
         val equity=s.equity?:return 0L
         val cash=s.cash?:return 0L
         if(wager==null||s.anchor<=0L||equity<=s.anchor/2L)return 0L
-        return minOf(s.wager,cash).takeIf{it>=Kalshi60LiveStrategy.MIN_BUDGET_CENTS}?:0L
+        return minOf(s.wager,cash).takeIf{it>=KalshiDailyBtcStrategy.MIN_BUDGET_CENTS}?:0L
     }
     private fun needsFunding(m:KalshiPhoneApi.PatternMarket):Boolean {
         val budget=desiredBudget()
@@ -569,11 +569,28 @@ internal class KalshiPatternLiveWorker(
         capture(minute*60_000L)
     }
 
+    private var lastDailyTarget=Long.MIN_VALUE
+    private fun dailyMarket(now:Long):KalshiPhoneApi.PatternMarket? =
+        markets.values.singleOrNull { m ->
+            val target=KalshiDailyBtcStrategy.target(m.close).toEpochMilli()
+            KalshiDailyBtcStrategy.allowed(m.close)&&target!=lastDailyTarget&&now in (target-3000L)..(target+2000L)
+        }
+    private fun captureDaily(m:KalshiPhoneApi.PatternMarket){
+        if(!active()||exposure()||desiredBudget()<=0L)return
+        val target=KalshiDailyBtcStrategy.target(m.close).toEpochMilli()
+        lastDailyTarget=target
+        if(ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker)||ledger.fundingPending()!=null)return
+        val sample=api.patternSamples(listOf(m),target).samples.singleOrNull()?:return
+        val rule=KalshiDailyBtcStrategy.match(m.ticker,m.close,sample.quote)?:return
+        if(ledger.status().wager<sample.quote.yesAsk.add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact())return
+        ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=YES ask=${sample.quote.yesAsk} dailyStake=${ledger.status().wager}")
+        enter(m,rule,sample,sample)
+    }
     fun run(){
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC ETH SOL XRP; observe final 120s; enter final 60s; 90→80 opposite; 5c below fill; 5% compounded; quoteMode=WEBSOCKET_ORDERBOOK_DELTA intervalMs=0")
+        ledger.log("PATTERN_LIVE","BTC YES; exactly 6 minutes left; 55–74c ask; 8AM–8PM ET; 30% daily stake; 65c stop/trail activated at +20c; no TP")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         try {
@@ -591,7 +608,10 @@ internal class KalshiPatternLiveWorker(
                 val now=System.currentTimeMillis()
                 rollMarkets(now)
                 flushMinute(now)
-                maintainLiveStream(now)
+                if(!exposure()&&ledger.refreshDailyStake(Instant.ofEpochMilli(now))){
+                    wager=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L
+                    fundedShards.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
+                }
                 when{
                     pendingEntry!=null || pendingExit!=null -> recoverAccounting(now)
                     position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
@@ -603,15 +623,14 @@ internal class KalshiPatternLiveWorker(
                         wager=ledger.checkRisk(api.balance())
                         balanceRefreshNeeded=false
                     }
-                    active() && !exposure() && now-lastDiscoveryCheck>=5000L && markets.size<Kalshi60LiveStrategy.coins.size -> {
+                    active() && !exposure() && now-lastDiscoveryCheck>=5000L && markets.size<KalshiDailyBtcStrategy.coins.size -> {
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }
+                    active() && !exposure() && dailyMarket(now)!=null -> captureDaily(checkNotNull(dailyMarket(now)))
                     active() && !exposure() && now-lastFundingCheck>=5000L &&
                         (ledger.fundingPending()!=null || fundingPlan!=null ||
                          markets.values.any{needsFunding(it)}) -> prepareFunding(now)
-                    active() && !exposure() && liveStream!=null &&
-                        markets.values.any{now in (it.close.toEpochMilli()-120_000L) until it.close.toEpochMilli()} -> captureLive()
                     !exposure() && now-lastDiscoveryCheck>=5000L -> {
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)

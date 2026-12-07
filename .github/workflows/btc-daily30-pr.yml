@@ -1,0 +1,25 @@
+name: BTC daily strategy offline checks
+on:
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'api/**'
+      - 'lib/**'
+      - 'test/**'
+      - '.github/workflows/btc-daily30-pr.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test test/*.test.js tools/test_vercel_bridge.js
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: chmod +x gradlew && ./gradlew testDebugUnitTest --stacktrace
