@@ -183,7 +183,7 @@ internal object KalshiTickHistory {
         }
         completed.set(done.size.toLong())
         status(true)
-        java.io.FileOutputStream(destination,true).bufferedWriter(Charsets.UTF_8,128*1024).use{out->
+        java.io.BufferedWriter(java.io.OutputStreamWriter(java.io.FileOutputStream(destination,true),Charsets.UTF_8),128*1024).use{out->
             fun append(data:String){synchronized(writeLock){out.write(data);out.flush()}}
             if(destination.length()==0L)append(HEADER)
             try{
