@@ -31,6 +31,7 @@ class KalshiOvernightBacktestService:Service(){
         @Volatile private var tickMode=false
         fun runningTicks()=running()&&tickMode
         fun tickFile(context:Context):File?=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("tick_file",null)?.let{File(context.filesDir,it)}?.takeIf{it.isFile}
+        fun secondFiles(context:Context):List<File> = context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("second_directory",null)?.let{KalshiTickHistory.secondFiles(File(context.filesDir,it))}?:emptyList()
         fun tickProgress(context:Context)=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("tick_progress","Ready to collect raw executed trades").orEmpty()
         fun runningFlow()=running()&&flowMode
         fun running()=active!=null
@@ -126,6 +127,20 @@ class KalshiOvernightBacktestService:Service(){
             try{
                 if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
+                if(series==KalshiTickHistory.SECOND_SELECTOR){
+                    val name="kalshi-seconds-"+first+"-"+last
+                    val directory=File(filesDir,name)
+                    check(directory.isDirectory||directory.mkdirs()){"Cannot create export directory"}
+                    check(getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("second_directory",name).commit()){"Cannot save export directory"}
+                    phase="one-second trade download"
+                    finalStatus=KalshiTickHistory.exportSeconds(first,last,directory,{cancelled.get()||KalshiPhoneTradingService.isWorkerRunning()}){text->
+                        if(ledger.status().active)cancelled.set(true)
+                        setProgress(this,text)
+                        runCatching{manager.notify(NOTIFICATION,note(text,true))}
+                    }
+                    published=true
+                    return@Thread
+                }
                 if(ticks){
                     val prefs=getSharedPreferences(PREFS,Context.MODE_PRIVATE)
                     val key=if(fastTicks)"fast_tick_file" else "raw_tick_file"
@@ -195,7 +210,7 @@ class KalshiOvernightBacktestService:Service(){
                         exportTmp.delete()
                         reportTmp.delete()
                         resultsTmp.delete()
-                        if(cancelled.get())finalStatus=if(ticks)"Tick export stopped. Partial CSV preserved." else "Backtest cancelled. Partial export discarded.\nStage: "+phase
+                        if(cancelled.get())finalStatus=if(ticks)"History export stopped. Saved CSVs preserved." else "Backtest cancelled. Partial export discarded.\nStage: "+phase
                         else if(ticks)finalStatus+="\nPartial CSV preserved if available."
                     }
                     setProgress(this,finalStatus)
