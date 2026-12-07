@@ -355,7 +355,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     private fun saveBacktestReport(results:Boolean=false,recent:Boolean=false,flow:Boolean=false,ticks:Boolean=false){
         val source=(if(ticks)KalshiOvernightBacktestService.tickFile(this) else if(results)KalshiOvernightBacktestService.resultsFile(this) else KalshiOvernightBacktestService.exportFile(this,recent,flow))?:return
-        val filename=(if(ticks)"Kalshi-nine-coin-100-day-ticks-" else if(results)"Kalshi-100-day-results-" else if(flow)"Kalshi-four-coin-volume-10-day-" else if(recent)"Kalshi-180-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
+        val filename=(if(ticks){if(source.name.startsWith("kalshi-ticks-fast-"))"Kalshi-nine-coin-100-day-price-sample-" else "Kalshi-nine-coin-100-day-ticks-"} else if(results)"Kalshi-100-day-results-" else if(flow)"Kalshi-four-coin-volume-10-day-" else if(recent)"Kalshi-180-minute-raw-" else "Kalshi-ETH-SOL-XRP-100-day-raw-")+java.time.LocalDate.now(ZoneId.of("America/New_York"))+"-"+System.currentTimeMillis()+".csv"
         Thread({
         val saved=runCatching{
             if(Build.VERSION.SDK_INT>=29){
@@ -387,20 +387,23 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun showTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
-        panel.addView(label("BTC, ETH, SOL, XRP, BNB, DOGE, ZEC, NEAR, HYPE • 100 full UTC days • every executed trade",16f))
+        panel.addView(label("Nine coins • 100 UTC days. Fast: up to 1,000 trades per market per endpoint; busy markets may be incomplete. Full: every trade.",16f))
         val report=label(service.tickProgress(this),12f)
         report.setTextIsSelectable(true)
-        panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(200)))
-        val start=button("START BACKTEST"){
+        panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(140)))
+        fun launchTicks(fast:Boolean){
             if(!unlocked||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()||service.running()||authorizingStart){
                 Toast.makeText(this,"Stop live trading and other backtests first.",Toast.LENGTH_LONG).show()
             }else{
                 val closes=BtcRawHistory.closes(java.time.Instant.now())
-                try{service.launch(this,KalshiTickHistory.SELECTOR,closes.first,closes.last,false);refresh()}
+                try{service.launch(this,if(fast)KalshiTickHistory.FAST_SELECTOR else KalshiTickHistory.SELECTOR,closes.first,closes.last,false);refresh()}
                 catch(e:Exception){Toast.makeText(this,e.message?:"Could not start",Toast.LENGTH_LONG).show()}
             }
         }
+        val start=button("START FAST PRICE SAMPLE"){launchTicks(true)}
+        val full=button("START / RESUME FULL TICKS"){launchTicks(false)}
         panel.addView(start)
+        panel.addView(full)
         panel.addView(button("STOP BACKTEST"){if(service.runningTicks())service.cancel()})
         val download=button("DOWNLOAD CURRENT CSV"){saveBacktestReport(ticks=true)}
         panel.addView(download)
@@ -410,6 +413,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 if(!dialog.isShowing||isFinishing||isDestroyed)return
                 report.text=service.tickProgress(this@KalshiTradingDashboardActivity)
                 start.isEnabled=!service.running()&&!KalshiPhoneTradingService.isWorkerRunning()&&!ledger.status().active
+                full.isEnabled=start.isEnabled
                 download.isEnabled=service.tickFile(this@KalshiTradingDashboardActivity)?.length()?.let{it>0}==true
                 handler.postDelayed(this,500)
             }
