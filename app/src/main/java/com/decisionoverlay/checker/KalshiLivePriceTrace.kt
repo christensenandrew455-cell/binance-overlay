@@ -48,6 +48,11 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         if(!running||failed)return
         if(!queue.offer(row))dropped.incrementAndGet()
     }
+    fun snapshot(ticker:String,close:Long,yes:BigDecimal?,no:BigDecimal?,reason:String,observed:Long?=null){
+        offer(Row(csv("SNAPSHOT",System.currentTimeMillis(),ticker,close,null,null,observed,null,
+            price(yes),price(no),price(no?.let{BigDecimal(100)-it}),price(yes?.let{BigDecimal(100)-it}),
+            null,null,null,null,reason,null)))
+    }
     fun window(ticker:String,close:Long){
         offer(Row(csv("WINDOW",System.currentTimeMillis(),ticker,close,null,null,null,null,null,null,null,null,null,null,null,null,"SUBSCRIBE",null),close=close,expectedTicker=ticker))
     }
@@ -67,7 +72,7 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         if(name !in setOf("PATTERN_SIGNAL","PATTERN_CLAIM","PATTERN_ENTRY_RECEIPT","PATTERN_ORDER_BUDGET",
                 "PATTERN_NO_FILL","PATTERN_OPEN","PATTERN_EXIT_SENT","PATTERN_EXIT_RECEIPT","PATTERN_EXIT_FILL",
                 "PATTERN_EXIT_RETRY","PATTERN_EXIT_TRIGGER","PATTERN_SETTLED","PATTERN_STREAM_START","PATTERN_STREAM_END",
-                "PATTERN_SKIP","PATTERN_BUDGET_BLOCK","PATTERN_FILL_READ","FORCE_STOP","STOP","LIVE_BALANCE"))return
+                "PATTERN_HEARTBEAT","PATTERN_AUDIT","PATTERN_WORKER_ERROR","PATTERN_WATCH","PATTERN_PREFETCH","PATTERN_LIVE_SCAN","POSITION_WARNING","PATTERN_SKIP","PATTERN_BUDGET_BLOCK","PATTERN_FILL_READ","FORCE_STOP","STOP","LIVE_BALANCE"))return
         val ticker=Regex("market=([A-Za-z0-9-]+)").find(detail)?.groupValues?.get(1)
         offer(Row(csv("EVENT",at,ticker,null,null,null,null,null,null,null,null,null,null,null,null,null,name,detail)))
     }
