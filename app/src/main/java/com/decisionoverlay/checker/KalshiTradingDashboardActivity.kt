@@ -173,7 +173,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             if(ledger.liveBalance()>0)setText(BigDecimal(ledger.liveBalance()).movePointLeft(2).toPlainString())
         }
         layout.addView(label("Session balance ($)",14f));layout.addView(balanceInput)
-        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 30% of the opening Eastern-day session balance. BTC YES/NO; 65¢ stop and 65¢ trailing stop activated at +20¢. Orders cannot exceed available cash.")
+        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 30% of the opening Eastern-day session balance. BTC YES/NO; 54¢ stop and 43¢ trailing stop activated at +4¢. Orders cannot exceed available cash.")
             .setView(layout).setNegativeButton("Cancel",null)
             .setPositiveButton("Save"){_,_->
                 val result=runCatching{
@@ -726,7 +726,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val target=ledger.dailyStake()
         wager.text="MAX TRADE AMOUNT  "+(if(manual>0)money(target) else "—")+
             (if(manual>0 && target<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
-        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  30% DAILY COMPOUNDING · 65¢ STOP/TRAIL"
+        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  30% DAILY COMPOUNDING · 54¢ STOP / 43¢ TRAIL (+4¢)"
         liveSettingsButton.isEnabled=!s.active&&!KalshiPhoneTradingService.isWorkerRunning()&&!authorizingStart&&!ledger.hasUnresolvedPattern()
         startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true
