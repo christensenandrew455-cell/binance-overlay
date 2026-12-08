@@ -3,6 +3,8 @@
 // Clients get a short-lived, HMAC-protected session only after password check.
 const crypto=require("node:crypto");
 const LIFETIME_MS=8*60*60*1000;
+const ORDER_LIFETIME_MS=24*60*60*1000;
+const lifetime=scope=>scope==="kalshi-orders-v1"?ORDER_LIFETIME_MS:LIFETIME_MS;
 function fail(error,status=403) {
   throw Object.assign(new Error(error),{status});
 }
@@ -30,7 +32,7 @@ function startSession(body,scope="kalshi-orders-v1") {
   return issueSession(scope);
 }
 function issueSession(scope) {
-  const expiresAt=Date.now()+LIFETIME_MS;
+  const expiresAt=Date.now()+lifetime(scope);
   const data=Buffer.from(JSON.stringify({
     scope,issuedAt:Date.now(),expiresAt,
     nonce:crypto.randomBytes(16).toString("hex")
@@ -60,7 +62,7 @@ function authenticate(req,scope="kalshi-orders-v1") {
       !Number.isSafeInteger(session.issuedAt) ||
       session.issuedAt>now+10000 ||
       !Number.isSafeInteger(session.expiresAt) ||
-      session.expiresAt>session.issuedAt+LIFETIME_MS ||
+      session.expiresAt>session.issuedAt+lifetime(scope) ||
       session.expiresAt<=now)
     fail("TRADING_SESSION_EXPIRED");
 }
