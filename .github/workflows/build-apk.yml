@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -29,7 +29,7 @@ jobs:
           node-version: "22"
 
       - name: Verify password authorization and Kalshi bridge tests
-        run: node --test tools/test_vercel_bridge.js
+        run: node --test tools/test_vercel_bridge.js test/kalshi-daily-btc.test.js
 
       - name: Install Android SDK packages
         run: |
