@@ -173,7 +173,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             if(ledger.liveBalance()>0)setText(BigDecimal(ledger.liveBalance()).movePointLeft(2).toPlainString())
         }
         layout.addView(label("Session balance ($)",14f));layout.addView(balanceInput)
-        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 5% of the running session balance. Fixed 5¢ stop below fill. Orders cannot exceed available cash.")
+        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 30% of the opening Eastern-day session balance. BTC YES only; 65¢ stop and 65¢ trailing stop activated at +20¢. Orders cannot exceed available cash.")
             .setView(layout).setNegativeButton("Cancel",null)
             .setPositiveButton("Save"){_,_->
                 val result=runCatching{
@@ -723,10 +723,10 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             (if(recent)"VERIFIED " else "STALE · LAST VERIFIED ")+java.time.Instant.ofEpochMilli(s.updated)
                 .atZone(ZoneId.of("America/New_York")).toLocalTime().withNano(0).toString()+" ET"
         val manual=ledger.liveBalance()
-        val target=Kalshi60LiveStrategy.stake(manual)
+        val target=ledger.dailyStake()
         wager.text="MAX TRADE AMOUNT  "+(if(manual>0)money(target) else "—")+
-            (if(manual>0 && target<Kalshi60LiveStrategy.MIN_BUDGET_CENTS)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
-        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  5% COMPOUNDING · 5¢ STOP"
+            (if(manual>0 && target<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
+        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  30% DAILY COMPOUNDING · 65¢ STOP/TRAIL"
         liveSettingsButton.isEnabled=!s.active&&!KalshiPhoneTradingService.isWorkerRunning()&&!authorizingStart&&!ledger.hasUnresolvedPattern()
         startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true

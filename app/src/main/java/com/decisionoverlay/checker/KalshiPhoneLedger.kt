@@ -10,7 +10,7 @@ import java.util.UUID
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 4) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 5) {
     val traceDirectory=java.io.File(context.applicationContext.filesDir,"kalshi-live-traces")
     @Volatile var liveTrace:KalshiLivePriceTrace?=null
     private val zone = ZoneId.of("America/New_York")
@@ -22,8 +22,8 @@ internal class KalshiPhoneLedger(context: Context) :
         val db=writableDatabase
         db.beginTransaction()
         try{
-            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=? WHERE id=1",arrayOf(balance,Kalshi60LiveStrategy.STOP_CENTS))
-            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(Kalshi60LiveStrategy.stake(balance)))
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=? WHERE id=1",arrayOf(balance,KalshiDailyBtcStrategy.STOP_CENTS))
+            setDayStake(db,KalshiDailyBtcStrategy.day(),balance)
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
     }
@@ -42,19 +42,47 @@ internal class KalshiPhoneLedger(context: Context) :
         createPatternJournal(db)
         createFundingJournal(db)
         createLiveSettings(db)
+        createDailySettings(db)
     }
     private fun createLiveSettings(db:SQLiteDatabase){
         db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL)")
         db.execSQL("INSERT OR IGNORE INTO live_settings(id,balance_cents,trail_cents) VALUES(1,?,?)",arrayOf(livePrefs.getLong("balanceCents",0L),livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)))
     }
+    private fun createDailySettings(db:SQLiteDatabase){
+        db.execSQL("CREATE TABLE IF NOT EXISTS daily_settings(id INTEGER PRIMARY KEY CHECK(id=1),day TEXT NOT NULL,opening_cents INTEGER NOT NULL)")
+        db.execSQL("INSERT OR IGNORE INTO daily_settings(id,day,opening_cents) VALUES(1,'',0)")
+    }
+    private fun setDayStake(db:SQLiteDatabase,day:String,opening:Long){
+        db.execSQL("UPDATE daily_settings SET day=?,opening_cents=? WHERE id=1",arrayOf(day,opening))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDailyBtcStrategy.stake(opening)))
+    }
+    @Synchronized fun dailyStake(now:Instant=Instant.now()):Long {
+        val today=KalshiDailyBtcStrategy.day(now)
+        val opening=readableDatabase.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
+            check(it.moveToFirst());if(it.getString(0)==today)it.getLong(1) else liveBalance()
+        }
+        return KalshiDailyBtcStrategy.stake(opening)
+    }
+    @Synchronized fun refreshDailyStake(now:Instant=Instant.now()):Boolean {
+        val today=KalshiDailyBtcStrategy.day(now)
+        val db=writableDatabase
+        db.beginTransaction()
+        try {
+            val old=db.rawQuery("SELECT day FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());it.getString(0)}
+            if(old==today){db.setTransactionSuccessful();return false}
+            setDayStake(db,today,liveBalance())
+            db.setTransactionSuccessful()
+            return true
+        }finally{db.endTransaction()}
+    }
     /** Must execute in the same transaction as confirmed settlement, never on a quote or unconfirmed fill. */
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long){
-        if(ruleId!=Kalshi60LiveStrategy.RULE_ID)return
+        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID)return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
         val after=Kalshi60LiveStrategy.balanceAfterTrade(before,pnl)
         db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))
-        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(Kalshi60LiveStrategy.stake(after)))
-        log("LIVE_BALANCE","beforeCents=$before netPnlCents=$pnl balanceCents=$after nextStakeCents=${Kalshi60LiveStrategy.stake(after)}")
+        // Confirmed net P/L changes the running balance, never the fixed daily stake.
+        log("LIVE_BALANCE","beforeCents=$before netPnlCents=$pnl balanceCents=$after")
     }
     private fun createPatternJournal(db:SQLiteDatabase){
         db.execSQL("""CREATE TABLE IF NOT EXISTS pattern_orders(
@@ -68,6 +96,7 @@ internal class KalshiPhoneLedger(context: Context) :
         if(old<2)createPatternJournal(db)
         if(old<3)createFundingJournal(db)
         if(old<4)createLiveSettings(db)
+        if(old<5)createDailySettings(db)
     }
     private fun createFundingJournal(db:SQLiteDatabase){
         db.execSQL("""CREATE TABLE IF NOT EXISTS funding_pending(
@@ -295,12 +324,13 @@ internal class KalshiPhoneLedger(context: Context) :
         val manual=liveBalance()
         if(manual<=0L)return "Set trading balance first"
         val anchor=if(s.anchor == 0L) funds.equityCents else s.anchor
-        val wager=Kalshi60LiveStrategy.stake(manual)
+        refreshDailyStake()
+        val wager=dailyStake()
         writableDatabase.execSQL("""UPDATE state SET active=1,anchor=?,wager=?,reason='TRADING_ACTIVE',
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        if(wager<Kalshi60LiveStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the 20c minimum entry price and 2c fee reserve.")
+        if(wager<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the 55c minimum entry price and 2c fee reserve.")
         return "ACTIVE"
     }
 
@@ -335,8 +365,10 @@ internal class KalshiPhoneLedger(context: Context) :
             forceStop("50% drawdown: automatic trading locked")
             return null
         }
-        // Stake is updated atomically with each confirmed live-strategy net settlement.
-        if(s.wager<Kalshi60LiveStrategy.MIN_BUDGET_CENTS || funds.cashCents<Kalshi60LiveStrategy.MIN_BUDGET_CENTS)return null
+        // The daily stake is rolled only while flat.
+        refreshDailyStake()
+        s=status()
+        if(s.wager<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS || funds.cashCents<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS)return null
         return s.wager
     }
 

@@ -301,7 +301,7 @@ module.exports=async function handler(req,res){
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
       scheduleVersion:"original-hours-v1",
-      patternScheduleVersion:require("../lib/kalshi-60-live").VERSION,
+      patternScheduleVersion:require("../lib/kalshi-daily-btc").enabled()?require("../lib/kalshi-daily-btc").VERSION:require("../lib/kalshi-60-live").VERSION,
       patternLiveExecutionEnabled:patternExecutionEnabled(),
       patternExitVersion:"off-minute-fok-entry-v1",
       patternRiskVersion:"fresh-balance-v1",
@@ -466,7 +466,8 @@ module.exports=async function handler(req,res){
       if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
       const gateway=require("../lib/kalshi-pattern-gateway");
       if(action==="pattern_buy"){
-        if(body.ruleId!==require("../lib/kalshi-60-live").RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED");
+        const daily=require("../lib/kalshi-daily-btc");
+        if(body.ruleId!==(daily.enabled()?daily.RULE_ID:require("../lib/kalshi-60-live").RULE_ID))return reject(res,409,"PATTERN_NOT_MATCHED");
         const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         const started=Date.now();
         const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});
