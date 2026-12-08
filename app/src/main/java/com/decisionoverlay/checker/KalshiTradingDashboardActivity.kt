@@ -173,7 +173,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             if(ledger.liveBalance()>0)setText(BigDecimal(ledger.liveBalance()).movePointLeft(2).toPlainString())
         }
         layout.addView(label("Session balance ($)",14f));layout.addView(balanceInput)
-        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 30% of the opening Eastern-day session balance. BTC YES only; 65¢ stop and 65¢ trailing stop activated at +20¢. Orders cannot exceed available cash.")
+        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 30% of the opening Eastern-day session balance. BTC YES/NO; 65¢ stop and 65¢ trailing stop activated at +20¢. Orders cannot exceed available cash.")
             .setView(layout).setNegativeButton("Cancel",null)
             .setPositiveButton("Save"){_,_->
                 val result=runCatching{
