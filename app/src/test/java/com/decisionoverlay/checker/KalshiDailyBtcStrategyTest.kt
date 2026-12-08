@@ -18,9 +18,10 @@ class KalshiDailyBtcStrategyTest {
         val s=KalshiDailyBtcStrategy
         assertEquals(2400L,s.stake(8000L))
         assertEquals(2700L,s.stake(9000L))
-        assertEquals("stop_loss",s.exit(BigDecimal(5),BigDecimal(70),BigDecimal(70)))
-        assertNull(s.exit(BigDecimal(15),BigDecimal(70),BigDecimal(89)))
-        assertEquals("trailing_stop",s.exit(BigDecimal(25),BigDecimal(70),BigDecimal(90)))
-        assertNull(s.exit(BigDecimal(26),BigDecimal(70),BigDecimal(90)))
+        assertEquals("stop_loss",s.exit(BigDecimal(16),BigDecimal(70),BigDecimal(70)))
+        assertNull(s.exit(BigDecimal(17),BigDecimal(70),BigDecimal(73)))
+        assertNull(s.exit(BigDecimal(30),BigDecimal(70),BigDecimal(73)))
+        assertEquals("trailing_stop",s.exit(BigDecimal(31),BigDecimal(70),BigDecimal(74)))
+        assertNull(s.exit(BigDecimal(32),BigDecimal(70),BigDecimal(74)))
     }
 }
