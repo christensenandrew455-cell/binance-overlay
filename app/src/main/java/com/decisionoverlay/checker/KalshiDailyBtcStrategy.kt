@@ -6,7 +6,7 @@ import java.time.ZoneId
 
 /** Exploratory BTC candidate; only signed checkpoint observations qualify. */
 internal object KalshiDailyBtcStrategy {
-    const val VERSION = "btc-yes-six-minutes-daily30-v1"
+    const val VERSION = "btc-both-six-minutes-daily30-v2"
     const val RULE_ID = 92
     const val STOP_CENTS = 65
     const val MIN_BUDGET_CENTS = 57L
@@ -23,8 +23,9 @@ internal object KalshiDailyBtcStrategy {
         val t=target(close)
         if(KalshiPatternCatalog.coinFor(market)!="BTC"||q.market!=market||!allowed(close)||
             q.observedAt.isBefore(t)||q.observedAt.isAfter(t.plusSeconds(2))||
-            q.yesBid>=q.yesAsk||q.yesAsk<BigDecimal(55)||q.yesAsk>BigDecimal(74))return null
-        return KalshiPatternCatalog.Rule(RULE_ID,false,55,74,0,6,"YES",8,12,0,65,65,coins)
+            q.yesBid>=q.yesAsk)return null
+        val side=listOf("YES","NO").singleOrNull { q.ask(it)>=BigDecimal(55)&&q.ask(it)<=BigDecimal(74) } ?: return null
+        return KalshiPatternCatalog.Rule(RULE_ID,side=="NO",55,74,0,6,side,8,12,0,65,65,coins)
     }
     fun exit(bid:BigDecimal,entry:BigDecimal,peak:BigDecimal):String? {
         if(bid.signum()<=0)return null
