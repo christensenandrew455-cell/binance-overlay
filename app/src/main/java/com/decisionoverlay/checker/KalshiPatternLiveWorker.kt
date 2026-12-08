@@ -590,7 +590,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC YES/NO; exactly 6 minutes left; 55–74c ask; 8AM–8PM ET; 30% daily stake; 65c stop/trail activated at +20c; no TP")
+        ledger.log("PATTERN_LIVE","BTC YES/NO; exactly 6 minutes left; 55–74c ask; 8AM–8PM ET; 30% daily stake; 54c stop; 43c trail activated at +4c; no TP")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         try {
