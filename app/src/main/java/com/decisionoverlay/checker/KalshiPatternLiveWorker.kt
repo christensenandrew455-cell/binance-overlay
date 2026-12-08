@@ -582,15 +582,15 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker)||ledger.fundingPending()!=null)return
         val sample=api.patternSamples(listOf(m),target).samples.singleOrNull()?:return
         val rule=KalshiDailyBtcStrategy.match(m.ticker,m.close,sample.quote)?:return
-        if(ledger.status().wager<sample.quote.yesAsk.add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact())return
-        ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=YES ask=${sample.quote.yesAsk} dailyStake=${ledger.status().wager}")
+        if(ledger.status().wager<sample.quote.ask(rule.side).add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact())return
+        ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=${sample.quote.ask(rule.side)} dailyStake=${ledger.status().wager}")
         enter(m,rule,sample,sample)
     }
     fun run(){
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC YES; exactly 6 minutes left; 55–74c ask; 8AM–8PM ET; 30% daily stake; 65c stop/trail activated at +20c; no TP")
+        ledger.log("PATTERN_LIVE","BTC YES/NO; exactly 6 minutes left; 55–74c ask; 8AM–8PM ET; 30% daily stake; 65c stop/trail activated at +20c; no TP")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         try {
