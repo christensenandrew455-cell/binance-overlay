@@ -6,9 +6,11 @@ import java.time.ZoneId
 
 /** Exploratory BTC candidate; only signed checkpoint observations qualify. */
 internal object KalshiDailyBtcStrategy {
-    const val VERSION = "btc-both-six-minutes-daily30-v2"
+    const val VERSION = "btc-both-six-minutes-daily30-v3"
     const val RULE_ID = 92
-    const val STOP_CENTS = 65
+    const val STOP_CENTS = 54
+    const val TRAIL_CENTS = 43
+    const val TRAIL_ACTIVATION_CENTS = 4
     const val MIN_BUDGET_CENTS = 57L
     val coins = setOf("BTC")
     private val zone = ZoneId.of("America/New_York")
@@ -25,12 +27,12 @@ internal object KalshiDailyBtcStrategy {
             q.observedAt.isBefore(t)||q.observedAt.isAfter(t.plusSeconds(2))||
             q.yesBid>=q.yesAsk)return null
         val side=listOf("YES","NO").singleOrNull { q.ask(it)>=BigDecimal(55)&&q.ask(it)<=BigDecimal(74) } ?: return null
-        return KalshiPatternCatalog.Rule(RULE_ID,side=="NO",55,74,0,6,side,8,12,0,65,65,coins)
+        return KalshiPatternCatalog.Rule(RULE_ID,side=="NO",55,74,0,6,side,8,12,0,STOP_CENTS,TRAIL_CENTS,coins)
     }
     fun exit(bid:BigDecimal,entry:BigDecimal,peak:BigDecimal):String? {
         if(bid.signum()<=0)return null
-        if(bid<=entry-BigDecimal(65))return "stop_loss"
-        if(peak>=entry+BigDecimal(20)&&bid<=peak-BigDecimal(65))return "trailing_stop"
+        if(bid<=entry-BigDecimal(STOP_CENTS))return "stop_loss"
+        if(peak>=entry+BigDecimal(TRAIL_ACTIVATION_CENTS)&&bid<=peak-BigDecimal(TRAIL_CENTS))return "trailing_stop"
         return null
     }
 }
