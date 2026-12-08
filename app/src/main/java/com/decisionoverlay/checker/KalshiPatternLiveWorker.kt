@@ -288,6 +288,7 @@ internal class KalshiPatternLiveWorker(
         val range=rangeFor(p.market.ticker,now)
         range.exitChecks++
         val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
+        if(q!=null)trace?.snapshot(p.market.ticker,p.market.close.toEpochMilli(),q.quote.ask("YES"),q.quote.ask("NO"),"EXIT_MONITOR",q.quote.observedAt.toEpochMilli())
         if(q==null){
             if(System.currentTimeMillis()>=p.market.close.toEpochMilli())return
             range.reject("NO_HELD_SIDE_BID")
@@ -569,6 +570,29 @@ internal class KalshiPatternLiveWorker(
         capture(minute*60_000L)
     }
 
+    private var lastAuditMinute=Long.MIN_VALUE
+    private var lastAuditQuote=0L
+    private fun auditHours(now:Long)=Instant.ofEpochMilli(now).atZone(java.time.ZoneId.of("America/New_York")).hour in 8..19
+    private fun auditHeartbeat(now:Long){
+        if(!auditHours(now)||now/60000L==lastAuditMinute)return
+        lastAuditMinute=now/60000L
+        val m=markets.values.firstOrNull()
+        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stake=${desiredBudget()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} nextTarget=${m?.let{KalshiDailyBtcStrategy.target(it.close)}}")
+    }
+    private fun auditQuote(now:Long){
+        if(!auditHours(now)||exposure()||now-lastAuditQuote<15000L)return
+        val m=markets.values.firstOrNull()?:return
+        val target=KalshiDailyBtcStrategy.target(m.close).toEpochMilli()
+        // Do not start a diagnostic request near the exact entry checkpoint.
+        if(now in (target-30000L)..(target+3000L))return
+        lastAuditQuote=now
+        try{
+            val q=api.asks(m.ticker)
+            trace?.snapshot(m.ticker,m.close.toEpochMilli(),q.yes,q.no,if(q.yes==null||q.no==null)"MISSING_QUOTE" else "OBSERVE")
+        }catch(e:Exception){
+            ledger.log("PATTERN_AUDIT","market=${m.ticker} reason=QUOTE_ERROR code=${errorCode(e)}")
+        }
+    }
     private var lastDailyTarget=Long.MIN_VALUE
     private fun dailyMarket(now:Long):KalshiPhoneApi.PatternMarket? =
         markets.values.singleOrNull { m ->
@@ -576,13 +600,17 @@ internal class KalshiPatternLiveWorker(
             KalshiDailyBtcStrategy.allowed(m.close)&&target!=lastDailyTarget&&now in (target-3000L)..(target+2000L)
         }
     private fun captureDaily(m:KalshiPhoneApi.PatternMarket){
-        if(!active()||exposure()||desiredBudget()<=0L)return
         val target=KalshiDailyBtcStrategy.target(m.close).toEpochMilli()
         lastDailyTarget=target
-        if(ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker)||ledger.fundingPending()!=null)return
-        val sample=api.patternSamples(listOf(m),target).samples.singleOrNull()?:return
-        val rule=KalshiDailyBtcStrategy.match(m.ticker,m.close,sample.quote)?:return
-        if(ledger.status().wager<sample.quote.ask(rule.side).add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact())return
+        fun skip(reason:String){ledger.log("PATTERN_AUDIT","market=${m.ticker} target=$target reason=$reason")}
+        if(!active()||exposure()||desiredBudget()<=0L){skip("INACTIVE_EXPOSURE_OR_BUDGET");return}
+        if(ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker)||ledger.fundingPending()!=null){skip("CLAIM_OR_FUNDING_PENDING");return}
+        val sample=api.patternSamples(listOf(m),target).samples.singleOrNull()
+        if(sample==null){skip("NO_CHECKPOINT_QUOTE");return}
+        val rule=KalshiDailyBtcStrategy.match(m.ticker,m.close,sample.quote)
+        trace?.snapshot(m.ticker,m.close.toEpochMilli(),sample.quote.ask("YES"),sample.quote.ask("NO"),if(rule==null)"NO_MATCH" else "MATCH_${rule.side}",sample.quote.observedAt.toEpochMilli())
+        if(rule==null){skip("NO_MATCH");return}
+        if(ledger.status().wager<sample.quote.ask(rule.side).add(BigDecimal(2)).setScale(0,RoundingMode.CEILING).longValueExact()){skip("INSUFFICIENT_STAKE");return}
         ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=${sample.quote.ask(rule.side)} dailyStake=${ledger.status().wager}")
         enter(m,rule,sample,sample)
     }
@@ -596,6 +624,7 @@ internal class KalshiPatternLiveWorker(
         try {
         while(KalshiPositionSafety.keepMonitoring(stopped(),active(),exposure())){
             try{
+                auditHeartbeat(System.currentTimeMillis())
                 if(KalshiPhoneApi.inRateLimitCooldown()){
                     if(exposure())alert("API cooldown with open or unverified position; check Kalshi directly.")
                     val cooldownNow=System.currentTimeMillis()
@@ -635,6 +664,7 @@ internal class KalshiPatternLiveWorker(
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }
+                    else -> auditQuote(now)
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
