@@ -388,9 +388,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun downloadSecondFiles(){
         val files=KalshiOvernightBacktestService.secondFiles(this)
         if(files.isEmpty()){Toast.makeText(this,"No complete market data saved yet",Toast.LENGTH_SHORT).show();return}
-        val choices=arrayOf("All available files ("+files.size+")")+files.map{it.name}.toTypedArray()
-        AlertDialog.Builder(this).setTitle("Download daily CSVs").setItems(choices){_,which->
-            val selected=if(which==0)files else listOf(files[which-1])
+        val selected=files
+        run {
             Thread({
                 var saved=0
                 var failed=0
@@ -420,7 +419,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 }
                 runOnUiThread{Toast.makeText(this,"Saved "+saved+" CSV files; "+failed+" failed. Downloads/KalshiSeconds",Toast.LENGTH_LONG).show()}
             },"KalshiSecondDownloads").start()
-        }.setNegativeButton("Cancel",null).show()
+        }
     }
     private fun startTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
@@ -429,32 +428,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             Toast.makeText(this,"Stop live trading and other backtests first.",Toast.LENGTH_LONG).show()
             return
         }
-        fun launch(selector:String,closes:LongRange){
-            try{
-                if(!unlocked||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()||service.running()||authorizingStart)
-                    error("Stop live trading and other backtests first.")
-                service.launch(this,selector,closes.first,closes.last,false)
-                refresh()
-                showTickBacktest()
-            }catch(e:Exception){Toast.makeText(this,e.message?:"Could not start",Toast.LENGTH_LONG).show()}
-        }
-        val latest=KalshiStrategy92Audit.latestDay(java.time.Instant.now())
-        AlertDialog.Builder(this).setTitle("BACKTEST").setItems(arrayOf(
-            "Strategy #92 — last six minutes (select date)",
-            "BTC 100-day second export")){_,which->
-            if(which==0){
-                android.app.DatePickerDialog(this,{_,year,month,day->
-                    val selected=java.time.LocalDate.of(year,month+1,day)
-                    if(selected>latest)Toast.makeText(this,"Select a completed Eastern trading day.",Toast.LENGTH_LONG).show()
-                    else launch(KalshiStrategy92Audit.SELECTOR,KalshiStrategy92Audit.closes(selected))
-                },latest.year,latest.monthValue-1,latest.dayOfMonth).show()
-            }else launch(KalshiTickHistory.BTC_100_DAY_SECOND_SELECTOR,BtcHundredDaySeconds.closes(java.time.Instant.now()))
-        }.setNegativeButton("Cancel",null).show()
+        authorizeIndexBacktest()
     }
     private fun showTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
-        panel.addView(label("BTC historical trade prices. Strategy #92: selected Eastern day, 8 AM–8 PM, final 360 seconds per market, 55–74¢ YES/NO checkpoint proxy. The 100-day export uses sampled trade prices. Neither mode provides executable historical bid/ask.",16f))
+        panel.addView(label("Exact Kalshi CF Benchmarks Bitcoin index (BRTI), Nov 26–Dec 5, 2026 UTC, all 24 hours per day. 864,000 expected seconds. Missing observations are marked, not estimated.",16f))
         val report=label(service.tickProgress(this),12f)
         report.setTextIsSelectable(true)
         panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(220)))
@@ -481,7 +460,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             hint="Vercel password";isSingleLine=true
         }
         AlertDialog.Builder(this).setTitle("Read-only index history")
-            .setMessage("Kalshi's licensed historical index feed requires a protected session. No orders can be placed.")
+            .setMessage("Download BRTI for Nov 26–Dec 5, 2026 UTC. Your existing protected read-only session is required. No orders can be placed.")
             .setView(field).setNegativeButton("CANCEL",null).setPositiveButton("RUN"){_,_->
                 val password=field.text.toString();field.text.clear()
                 if(password.isBlank()||authorizingStart)return@setPositiveButton
@@ -491,10 +470,10 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                     runOnUiThread{
                         authorizingStart=false
                         if(attempt.isSuccess&&unlocked&&!isFinishing&&!ledger.status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!KalshiOvernightBacktestService.running()){
-                            val closes=KalshiIndexVolumeHistory.closes(java.time.Instant.now())
+                            val closes=KalshiIndexVolumeHistory.btcSecondRange()
                             try{
-                                KalshiOvernightBacktestService.launch(this,KalshiIndexVolumeHistory.SELECTOR,closes.first,closes.last,false)
-                                showOvernightBacktest(flow=true)
+                                KalshiOvernightBacktestService.launch(this,KalshiIndexVolumeHistory.BTC_SECOND_SELECTOR,closes.first,closes.last,false)
+                                showTickBacktest()
                                 refresh()
                             }catch(e:Exception){
                                 KalshiIndexVolumeHistory.clear()
