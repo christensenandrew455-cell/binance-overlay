@@ -440,7 +440,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun showTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
-        panel.addView(label("BTC only • 100 full UTC days • 24 hours/day • one-second OHLC • all trade pages • parallel daily downloads • resumable CSVs",16f))
+        panel.addView(label("BTC only • 100 full UTC days • 24 hours/day • one actual trade per second • adaptive time windows • resumable daily CSVs. Sample prices are NOT full one-second OHLC or executable bid/ask.",16f))
         val report=label(service.tickProgress(this),12f)
         report.setTextIsSelectable(true)
         panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(140)))
