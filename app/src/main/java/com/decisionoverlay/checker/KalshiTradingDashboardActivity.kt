@@ -429,10 +429,10 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             Toast.makeText(this,"Stop live trading and other backtests first.",Toast.LENGTH_LONG).show()
             return
         }
-        val closes=TenDayCoins.closes(java.time.Instant.now())
+        val closes=BtcHundredDaySeconds.closes(java.time.Instant.now())
         val first=closes.first
         try{
-            service.launch(this,KalshiTickHistory.SECOND_SELECTOR,first,closes.last,false)
+            service.launch(this,KalshiTickHistory.BTC_100_DAY_SECOND_SELECTOR,first,closes.last,false)
             refresh()
             showTickBacktest()
         }catch(e:Exception){Toast.makeText(this,e.message?:"Could not start",Toast.LENGTH_LONG).show()}
@@ -440,7 +440,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun showTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
-        panel.addView(label("Nine coins • 10 full UTC days • 1-second OHLC • All trade pages • Separate daily CSVs",16f))
+        panel.addView(label("BTC only • 100 full UTC days • 24 hours/day • one-second OHLC • all trade pages • parallel daily downloads • resumable CSVs",16f))
         val report=label(service.tickProgress(this),12f)
         report.setTextIsSelectable(true)
         panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(140)))
@@ -448,7 +448,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         panel.addView(stop)
         val download=button("DOWNLOAD CSV FILES"){downloadSecondFiles()}
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("10-DAY SECOND BACKTEST").setView(panel).create()
+        val dialog=AlertDialog.Builder(this).setTitle("BTC 100-DAY SECOND BACKTEST").setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
                 if(!dialog.isShowing||isFinishing||isDestroyed)return

@@ -65,6 +65,14 @@ internal object MultiCoinRawHistory {
     fun closes(now:Instant):LongRange = BtcRawHistory.closes(now)
 }
 
+internal object BtcHundredDaySeconds {
+    /** 100 complete UTC days, 96 fifteen-minute markets per day. */
+    fun closes(now:Instant):LongRange {
+        val midnight=now.truncatedTo(java.time.temporal.ChronoUnit.DAYS).epochSecond
+        return (midnight-100L*86400L+900L)..midnight
+    }
+}
+
 internal object TenDayCoins {
     fun closes(now:Instant):LongRange {
         val midnight=now.truncatedTo(java.time.temporal.ChronoUnit.DAYS).epochSecond

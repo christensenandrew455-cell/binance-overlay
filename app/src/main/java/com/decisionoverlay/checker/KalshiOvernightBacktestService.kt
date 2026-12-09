@@ -127,13 +127,14 @@ class KalshiOvernightBacktestService:Service(){
             try{
                 if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
-                if(series==KalshiTickHistory.SECOND_SELECTOR){
-                    val name="kalshi-seconds-"+first+"-"+last
+                if(series==KalshiTickHistory.SECOND_SELECTOR || series==KalshiTickHistory.BTC_100_DAY_SECOND_SELECTOR){
+                    val btcOnly=series==KalshiTickHistory.BTC_100_DAY_SECOND_SELECTOR
+                    val name=(if(btcOnly)"kalshi-btc-100day-seconds-" else "kalshi-seconds-")+first+"-"+last
                     val directory=File(filesDir,name)
                     check(directory.isDirectory||directory.mkdirs()){"Cannot create export directory"}
                     check(getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("second_directory",name).commit()){"Cannot save export directory"}
                     phase="one-second trade download"
-                    finalStatus=KalshiTickHistory.exportSeconds(first,last,directory,{cancelled.get()||KalshiPhoneTradingService.isWorkerRunning()}){text->
+                    finalStatus=KalshiTickHistory.exportSeconds(first,last,directory,{cancelled.get()||KalshiPhoneTradingService.isWorkerRunning()},btcOnly=btcOnly){text->
                         if(ledger.status().active)cancelled.set(true)
                         setProgress(this,text)
                         runCatching{manager.notify(NOTIFICATION,note(text,true))}
