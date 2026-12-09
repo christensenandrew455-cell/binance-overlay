@@ -194,9 +194,13 @@ internal class KalshiPhoneApi(private val context: Context) {
         val rows=result.optJSONArray("fills")?:JSONArray()
         return (0 until rows.length()).map {rows.getJSONObject(it)}
     }
+    var momentumMode:Boolean=false
+        private set
     fun patternLiveEnabled():Boolean {
         val j=call(JSONObject().put("action","capabilities"))
-        if(j.optString("patternScheduleVersion")!=KalshiDailyBtcStrategy.VERSION ||
+        val schedule=j.optString("patternScheduleVersion")
+        momentumMode=schedule==KalshiBtcMomentumStrategy.VERSION
+        if((!momentumMode&&schedule!=KalshiDailyBtcStrategy.VERSION) ||
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
             j.optString("patternDiscoveryVersion")!="next-market-v1" ||
@@ -246,6 +250,24 @@ internal class KalshiPhoneApi(private val context: Context) {
         }.also { require(it.map{q->q.quote.market}.distinct().size==it.size) }
         return PatternBatch(samples,response.optJSONObject("diagnostics"))
     }
+    fun patternMomentumSample(market:PatternMarket,previous:PatternMarket,target:Long):Pair<PatternSample,KalshiPatternCatalog.Rule>? {
+        val response=call(JSONObject().put("action","pattern_momentum_sample").put("market",market.proof)
+            .put("previous",previous.proof).put("targetMs",target))
+        val j=response.optJSONObject("sample")?:return null
+        val side=response.getString("side")
+        val close=Instant.parse(j.getString("closeTime"))
+        require(j.getString("ticker")==market.ticker&&close==market.close)
+        val q=KalshiPatternCatalog.Quote(market.ticker,Instant.ofEpochMilli(j.getLong("observedAt")),
+            BigDecimal(j.getInt("yesBid")).movePointLeft(2),BigDecimal(j.getInt("yesAsk")).movePointLeft(2))
+        val e=j.getJSONObject("momentum")
+        val rule=KalshiBtcMomentumStrategy.match(market.ticker,close,previous.ticker,previous.close,target,q,
+            e.getInt("current"),e.getInt("prior"),e.getInt("previous"))?:return null
+        require(rule.side==side&&e.getLong("target")==target&&e.getString("previousTicker")==previous.ticker&&
+            Instant.parse(e.getString("previousCloseTime"))==previous.close)
+        val proof=j.getString("proof")
+        require(proof.length in 40..8192)
+        return PatternSample(q,proof,close) to rule
+    }
     // Exit-only observation: never insert these quotes into minute entry history.
     fun patternExitSample(market:PatternMarket,side:String,position:PatternReceipt):PatternSample? {
         require(side=="YES"||side=="NO")
@@ -290,7 +312,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
         return patternReceipt(callSerial(JSONObject().put("action","pattern_buy")
             .put("prior",prior.proof).put("entry",entry.proof).put("ruleId",rule.id)
-            .put("mirrored",rule.mirrored).put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true),urgent=true))
+            .put("mirrored",rule.mirrored).put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",rule.id!=KalshiBtcMomentumStrategy.RULE_ID),urgent=true))
     }
     fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")

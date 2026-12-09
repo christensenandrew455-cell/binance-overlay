@@ -301,7 +301,7 @@ module.exports=async function handler(req,res){
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
       scheduleVersion:"original-hours-v1",
-      patternScheduleVersion:require("../lib/kalshi-daily-btc").enabled()?require("../lib/kalshi-daily-btc").VERSION:require("../lib/kalshi-60-live").VERSION,
+      patternScheduleVersion:require("../lib/kalshi-btc-momentum").enabled()?require("../lib/kalshi-btc-momentum").VERSION:require("../lib/kalshi-daily-btc").enabled()?require("../lib/kalshi-daily-btc").VERSION:require("../lib/kalshi-60-live").VERSION,
       patternLiveExecutionEnabled:patternExecutionEnabled(),
       patternExitVersion:"off-minute-fok-entry-v1",
       patternRiskVersion:"fresh-balance-v1",
@@ -377,6 +377,36 @@ module.exports=async function handler(req,res){
       if(!q)return res.status(200).json({sample:null,reason:"NO_HELD_SIDE_BID"});
       const sample={ticker,closeTime,exchangeIndex,observedAt,...q};
       return res.status(200).json({sample:{...sample,proof:patternProof(req,"exit_quote",sample)}});
+    }
+    // Read-only exact-second trade observations; signed by the authenticated bridge.
+    if(action==="pattern_momentum_sample"){
+      authenticate(req);
+      const momentum=require("../lib/kalshi-btc-momentum");
+      if(!momentum.enabled())return reject(res,409,"PATTERN_NOT_MATCHED");
+      const market=readPatternProof(req,body.market,"market");
+      const previous=readPatternProof(req,body.previous,"market");
+      const target=body.targetMs,now=Date.now();
+      const skip=reason=>res.status(200).json({sample:null,reason});
+      if(!momentum.checkpoint(market,previous,target)||now<target+1000||now>target+5000)
+        return skip("MISSING_OR_LATE_CHECKPOINT");
+      const [current,prior,prev]=await Promise.all([
+        momentum.tradeAt(kalshi,market.ticker,target),
+        momentum.tradeAt(kalshi,market.ticker,target-60000),
+        momentum.tradeAt(kalshi,previous.ticker,target-900000)
+      ]);
+      const match=momentum.matchPrices(current,prior,prev);
+      if(!match)return skip("NO_TRADE_PRICE_MATCH");
+      if(Date.now()>target+5000)return skip("TRADE_READ_LATE");
+      const result=await kalshi("GET","/markets/orderbooks?"+new URLSearchParams({tickers:market.ticker}));
+      const observedAt=Date.now();
+      const rows=Array.isArray(result?.orderbooks)?result.orderbooks.filter(x=>x.ticker===market.ticker):[];
+      const q=rows.length===1?require("../lib/kalshi-pattern-gateway").bookSample(rows[0].orderbook_fp):null;
+      if(!q)return skip("NO_EXECUTABLE_BOOK");
+      const sample={ticker:market.ticker,closeTime:market.closeTime,exchangeIndex:market.exchangeIndex,observedAt,...q,
+        momentum:{target,current,prior,previous:prev,previousTicker:previous.ticker,previousCloseTime:previous.closeTime}};
+      const rule=momentum.momentumEvidence(sample,momentum.RULE_ID,match.side==="NO");
+      if(!rule)return skip("ENTRY_PRICE_MOVED_OR_LATE");
+      return res.status(200).json({sample:{...sample,proof:patternProof(req,"quote",sample)},side:rule.side,signalUnits:rule.signalUnits});
     }
     if(action==="pattern_samples"||action==="pattern_live_samples"){
       authenticate(req);
@@ -467,7 +497,8 @@ module.exports=async function handler(req,res){
       const gateway=require("../lib/kalshi-pattern-gateway");
       if(action==="pattern_buy"){
         const daily=require("../lib/kalshi-daily-btc");
-        if(body.ruleId!==(daily.enabled()?daily.RULE_ID:require("../lib/kalshi-60-live").RULE_ID))return reject(res,409,"PATTERN_NOT_MATCHED");
+        const momentum=require("../lib/kalshi-btc-momentum");
+        if(body.ruleId!==(momentum.enabled()?momentum.RULE_ID:daily.enabled()?daily.RULE_ID:require("../lib/kalshi-60-live").RULE_ID))return reject(res,409,"PATTERN_NOT_MATCHED");
         const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         const started=Date.now();
         const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});

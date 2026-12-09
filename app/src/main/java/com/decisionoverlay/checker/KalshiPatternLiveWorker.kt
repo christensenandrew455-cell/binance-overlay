@@ -23,6 +23,8 @@ internal class KalshiPatternLiveWorker(
     private val history=HashMap<String,MutableMap<Int,KalshiPhoneApi.PatternSample>>()
     private val discovered=HashMap<String,Long>()
     private val upcoming=linkedMapOf<String,KalshiPhoneApi.PatternMarket>()
+    private var previousMomentumMarket:KalshiPhoneApi.PatternMarket?=null
+    private var lastMomentumTarget=Long.MIN_VALUE
     private val prefetched=HashMap<String,Long>()
     private var prefetchClose=0L
     private var lastMinute=Long.MIN_VALUE
@@ -140,6 +142,7 @@ internal class KalshiPatternLiveWorker(
     private fun sleep(ms:Long){try{Thread.sleep(ms)}catch(_:InterruptedException){throw IllegalStateException("WORKER_INTERRUPTED")}}
     private fun rollMarkets(now:Long){
         val instant=Instant.ofEpochMilli(now)
+        if(api.momentumMode)markets["BTC"]?.takeIf{!instant.isBefore(it.close)}?.let{previousMomentumMarket=it}
         markets.entries.removeAll{!instant.isBefore(it.value.close)}
         for((coin,m) in upcoming.toMap()){
             if(!instant.isBefore(m.close)){upcoming.remove(coin);continue}
@@ -614,11 +617,29 @@ internal class KalshiPatternLiveWorker(
         ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=${sample.quote.ask(rule.side)} dailyStake=${ledger.status().wager}")
         enter(m,rule,sample,sample)
     }
+    private fun momentumMarket(now:Long):KalshiPhoneApi.PatternMarket? =
+        markets["BTC"]?.takeIf { m ->
+            KalshiBtcMomentumStrategy.target(m.close,now)?.let{it!=lastMomentumTarget}==true
+        }
+    private fun captureMomentum(m:KalshiPhoneApi.PatternMarket,now:Long){
+        val target=KalshiBtcMomentumStrategy.target(m.close,now)?:return
+        lastMomentumTarget=target
+        val previous=previousMomentumMarket
+        fun skip(reason:String){ledger.log("BTC_MOMENTUM_SCAN","market=${m.ticker} target=$target reason=$reason")}
+        if(previous==null||previous.close!=m.close.minusSeconds(900)){skip("WAIT_PREVIOUS_MARKET");return}
+        if(!active()||exposure()||desiredBudget()<=0L||ledger.hasPatternMarket(m.ticker)||
+            ledger.hasMarket(m.ticker)||ledger.fundingPending()!=null){skip("RISK_OR_ALREADY_ATTEMPTED");return}
+        val candidate=api.patternMomentumSample(m,previous,target)
+        if(candidate==null){skip("NO_MATCH_OR_MISSING_TRADE");return}
+        val (sample,rule)=candidate
+        ledger.log("BTC_MOMENTUM_SIGNAL","market=${m.ticker} side=${rule.side} ask=${sample.quote.ask(rule.side)} maxContracts=10 exit=settlement")
+        enter(m,rule,sample,sample)
+    }
     fun run(){
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC YES/NO; exactly 6 minutes left; 55–74c ask; 8AM–8PM ET; 30% daily stake; 54c stop; 43c trail activated at +4c; no TP")
+        ledger.log("PATTERN_LIVE",if(api.momentumMode)"BTC rule 93; 1m and 15m trade-price declines >=10c; 20–39.99c signal; 7–10 minutes left; max 10 contracts; settlement only; 24h" else "BTC YES/NO; exactly 6 minutes left; 55–74c ask; 8AM–8PM ET; 30% daily stake; 54c stop; 43c trail activated at +4c; no TP")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         try {
@@ -646,7 +667,7 @@ internal class KalshiPatternLiveWorker(
                     position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
                     // An open position must not wait at the minute boundary for an exit.
                     // Preserve minute entry history when possible, but do not pre-wait six seconds.
-                    position!=null && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
+                    position!=null && position?.rule?.id!=KalshiBtcMomentumStrategy.RULE_ID && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
                     !exposure() && balanceRefreshNeeded && now-lastBalanceAttempt>=5000L -> {
                         lastBalanceAttempt=now
                         wager=ledger.checkRisk(api.balance())
@@ -656,15 +677,16 @@ internal class KalshiPatternLiveWorker(
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }
-                    active() && !exposure() && dailyMarket(now)!=null -> captureDaily(checkNotNull(dailyMarket(now)))
+                    api.momentumMode && active() && !exposure() && momentumMarket(now)!=null -> captureMomentum(checkNotNull(momentumMarket(now)),now)
+                    !api.momentumMode && active() && !exposure() && dailyMarket(now)!=null -> captureDaily(checkNotNull(dailyMarket(now)))
                     active() && !exposure() && now-lastFundingCheck>=5000L &&
-                        (ledger.fundingPending()!=null || fundingPlan!=null ||
-                         markets.values.any{needsFunding(it)}) -> prepareFunding(now)
+                        (ledger.fundingPending()!=null || (!api.momentumMode&&(fundingPlan!=null ||
+                         markets.values.any{needsFunding(it)}))) -> prepareFunding(now)
                     !exposure() && now-lastDiscoveryCheck>=5000L -> {
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }
-                    else -> auditQuote(now)
+                    else -> if(!api.momentumMode)auditQuote(now)
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
