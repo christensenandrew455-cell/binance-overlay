@@ -425,7 +425,8 @@ internal object KalshiTickHistory {
         val tradeCutoff=Instant.parse(cutoff.getString("trades_created_ts"))
         // A daily CSV has one writer. Several days can download at once without
         // fighting over file append order, and completed markets resume safely.
-        val pool=Executors.newFixedThreadPool(if(btcOnly)6 else selectedCoins.size)
+        // Independent daily CSV writers hide network latency; the shared API rate gate remains enforced.
+        val pool=Executors.newFixedThreadPool(if(btcOnly)12 else selectedCoins.size)
         val tasks=ExecutorCompletionService<Unit>(pool)
         try{
             var submitted=0
