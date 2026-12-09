@@ -318,9 +318,9 @@ internal object KalshiTickHistory {
                 while(input.filePointer<input.length()){
                     val start=input.filePointer
                     val first=input.readLine()?:break
-                    val fields=first.split("\\",\\\"",limit=9)
+                    val fields=first.split(',',limit=9)
                     require(fields.size>=9){"Corrupted second history row"}
-                    val close=fields[3].toLongOrNull()?:error("Invalid market close")
+                    val close=fields[3].trim('"').toLongOrNull()?:error("Invalid market close")
                     repeat(899){require(input.readLine()!=null){"Incomplete market block"}}
                     blocks.add(Block(close,start,input.filePointer-start))
                 }
