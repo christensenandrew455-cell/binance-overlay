@@ -18,7 +18,8 @@ internal object KalshiTickHistory {
     const val SELECTOR="NINE_COIN_TICKS"
     const val FAST_SELECTOR="NINE_COIN_TICKS_FAST"
     const val SECOND_SELECTOR="NINE_COIN_SECONDS"
-    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR||s==SECOND_SELECTOR
+    const val BTC_100_DAY_SECOND_SELECTOR="BTC_100_DAY_SECONDS"
+    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR||s==SECOND_SELECTOR||s==BTC_100_DAY_SECOND_SELECTOR
     val coins=listOf("BTC","ETH","SOL","XRP","BNB","DOGE","ZEC","NEAR","HYPE")
     private const val BASE="https://external-api.kalshi.com/trade-api/v2"
     private val writeLock=Any()
@@ -344,16 +345,17 @@ internal object KalshiTickHistory {
         }
         done
     }
-    fun exportSeconds(first:Long,last:Long,directory:File,cancel:()->Boolean,progress:(String)->Unit):String{
+    fun exportSeconds(first:Long,last:Long,directory:File,cancel:()->Boolean,btcOnly:Boolean=false,progress:(String)->Unit):String{
         require(first<=last&&(last-first)%900L==0L)
+        val selectedCoins=if(btcOnly)listOf("BTC") else coins
         require(directory.isDirectory||directory.mkdirs()){"Cannot create second export directory"}
         synchronized(gate){next=0L;spacing=TARGET_SPACING_MS;cooldown=0L;successes=0}
         rateLimited.set(0)
-        val expected=coins.size*((last-first)/900L+1L)
+        val expected=selectedCoins.size*((last-first)/900L+1L)
         val complete=AtomicLong();val missing=AtomicLong();val failed=AtomicLong()
         val pagesRead=AtomicLong();val trades=AtomicLong();val seconds=AtomicLong()
         val perCoin=java.util.concurrent.ConcurrentHashMap<String,AtomicLong>()
-        coins.forEach{perCoin[it]=AtomicLong()}
+        selectedCoins.forEach{perCoin[it]=AtomicLong()}
         val statusLock=Any()
         var lastStatus=0L;var lastRateTime=android.os.SystemClock.elapsedRealtime();var lastPages=0L;var rate=0.0
         fun status(force:Boolean=false)=synchronized(statusLock){
@@ -365,7 +367,7 @@ internal object KalshiTickHistory {
                     complete.get()+" fully retrieved • "+missing.get()+" missing • "+failed.get()+" failed\n"+
                     trades.get()+" new trades processed • "+seconds.get()+" second rows saved\n"+
                     String.format(java.util.Locale.US,"%.1f pages/sec • %d rate limits",rate,rateLimited.get())+"\n"+
-                    coins.joinToString("  "){it+": "+perCoin.getValue(it).get()}+"\n"+
+                    selectedCoins.joinToString("  "){it+": "+perCoin.getValue(it).get()}+"\n"+
                     "Download individual daily CSVs anytime.")
             }
         }
@@ -398,18 +400,24 @@ internal object KalshiTickHistory {
         val cutoff=get("/historical/cutoff",emptyMap(),cancel)
         val marketCutoff=Instant.parse(cutoff.getString("market_settled_ts")).epochSecond
         val tradeCutoff=Instant.parse(cutoff.getString("trades_created_ts"))
-        val pool=Executors.newFixedThreadPool(coins.size)
+        // A daily CSV has one writer. Several days can download at once without
+        // fighting over file append order, and completed markets resume safely.
+        val pool=Executors.newFixedThreadPool(if(btcOnly)6 else selectedCoins.size)
         val tasks=ExecutorCompletionService<Unit>(pool)
         try{
-            for(coin in coins)tasks.submit(Callable<Unit>{
+            var submitted=0
+            for(coin in selectedCoins){
+                check(cancel)
                 val series="KX"+coin+"15M"
                 val indexed=list(series,first,last,marketCutoff,cancel).groupBy{it.close}
-                val dayCache=HashMap<String,Map<Long,String>>()
-                for(close in last downTo first step 900L){
-                    check(cancel)
-                    val file=secondFile(directory,coin,close)
-                    val saved=dayCache.getOrPut(file.name){recoverSecondFile(file)}
-                    val old=saved[close]
+                val dayBatches=(last downTo first step 900L).groupBy{secondDay(it)}
+                for(dayCloses in dayBatches.values){
+                    tasks.submit(Callable<Unit>{
+                        val file=secondFile(directory,coin,dayCloses.first())
+                        val saved=recoverSecondFile(file)
+                        for(close in dayCloses){
+                            check(cancel)
+                            val old=saved[close]
                     if(old!=null){
                         when(old){"MISSING"->missing.incrementAndGet();"FAILED","AMBIGUOUS"->failed.incrementAndGet();else->complete.incrementAndGet()}
                         seconds.addAndGet(900);perCoin.getValue(coin).incrementAndGet();status();continue
@@ -463,10 +471,13 @@ internal object KalshiTickHistory {
                             failed.incrementAndGet()
                         }
                     }
-                    perCoin.getValue(coin).incrementAndGet();status()
+                            perCoin.getValue(coin).incrementAndGet();status()
+                        }
+                    })
+                    submitted++
                 }
-            })
-            repeat(coins.size){check(cancel);tasks.take().get()}
+            }
+            repeat(submitted){check(cancel);tasks.take().get()}
             status(true)
             return "1-second export finished: "+complete.get()+" complete, "+missing.get()+" missing, "+failed.get()+" failed; "+seconds.get()+" second rows in "+secondFiles(directory).size+" daily CSVs."
         }finally{
