@@ -19,7 +19,7 @@ internal object KalshiTickHistory {
     const val FAST_SELECTOR="NINE_COIN_TICKS_FAST"
     const val SECOND_SELECTOR="NINE_COIN_SECONDS"
     const val BTC_100_DAY_SECOND_SELECTOR="BTC_100_DAY_SECONDS"
-    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR||s==SECOND_SELECTOR||s==BTC_100_DAY_SECOND_SELECTOR||s==KalshiStrategy92Audit.SELECTOR
+    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR||s==SECOND_SELECTOR||s==BTC_100_DAY_SECOND_SELECTOR||s==KalshiStrategy92Audit.SELECTOR||s==KalshiIndexVolumeHistory.BTC_SECOND_SELECTOR
     val coins=listOf("BTC","ETH","SOL","XRP","BNB","DOGE","ZEC","NEAR","HYPE")
     private const val BASE="https://external-api.kalshi.com/trade-api/v2"
     private val writeLock=Any()
@@ -310,6 +310,10 @@ internal object KalshiTickHistory {
         directory.listFiles()?.filter{it.isFile&&it.name.endsWith(".csv")&&it.length()>SECOND_HEADER.length}?.sortedBy{it.name}?:emptyList()
     /** Exports daily CSV rows in true chronological second order, even if downloaded newest-first. */
     fun copySecondSnapshot(source:File,dest:OutputStream){
+        if(source.name.startsWith(KalshiIndexVolumeHistory.BTC_SECOND_PREFIX)){
+            source.inputStream().use{it.copyTo(dest)}
+            return
+        }
         synchronized(writeLock){
             java.io.RandomAccessFile(source,"r").use{input->
                 require(input.readLine()==SECOND_HEADER.trimEnd()){"Invalid second history header"}
