@@ -19,7 +19,7 @@ internal object KalshiTickHistory {
     const val FAST_SELECTOR="NINE_COIN_TICKS_FAST"
     const val SECOND_SELECTOR="NINE_COIN_SECONDS"
     const val BTC_100_DAY_SECOND_SELECTOR="BTC_100_DAY_SECONDS"
-    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR||s==SECOND_SELECTOR||s==BTC_100_DAY_SECOND_SELECTOR
+    fun isSelector(s:String?)=s==SELECTOR||s==FAST_SELECTOR||s==SECOND_SELECTOR||s==BTC_100_DAY_SECOND_SELECTOR||s==KalshiStrategy92Audit.SELECTOR
     val coins=listOf("BTC","ETH","SOL","XRP","BNB","DOGE","ZEC","NEAR","HYPE")
     private const val BASE="https://external-api.kalshi.com/trade-api/v2"
     private val writeLock=Any()
@@ -321,7 +321,8 @@ internal object KalshiTickHistory {
                     val fields=first.split(',',limit=9)
                     require(fields.size>=9){"Corrupted second history row"}
                     val close=fields[3].trim('"').toLongOrNull()?:error("Invalid market close")
-                    repeat(899){require(input.readLine()!=null){"Incomplete market block"}}
+                    val blockRows=if(source.name.startsWith("Kalshi-BTC-6m-"))KalshiStrategy92Audit.SECONDS else 900
+                    repeat(blockRows-1){require(input.readLine()!=null){"Incomplete market block"}}
                     blocks.add(Block(close,start,input.filePointer-start))
                 }
                 dest.write(SECOND_HEADER.toByteArray(Charsets.UTF_8))
@@ -393,6 +394,134 @@ internal object KalshiTickHistory {
                 if(second>=from&&second<until)onTrade(trade)
             }
         }
+    }
+
+
+    /** One completed Eastern session; only the final 360 seconds of each market.
+     * Full cursor pagination, no interpolation or forward filling. */
+    fun exportStrategy92(first:Long,last:Long,directory:File,cancel:()->Boolean,progress:(String)->Unit):String {
+        val day=java.time.LocalDate.parse(KalshiStrategy92Audit.date(first))
+        val expected=KalshiStrategy92Audit.closes(day)
+        require(first==expected.first&&last==expected.last){"Invalid session"}
+        require(Instant.now().epochSecond>=last){"Trading session not complete"}
+        require(directory.isDirectory||directory.mkdirs()){"Cannot create audit directory"}
+        synchronized(gate){next=0L;spacing=TARGET_SPACING_MS;cooldown=0L;successes=0}
+        rateLimited.set(0)
+        val cutoff=get("/historical/cutoff",emptyMap(),cancel)
+        val marketCutoff=Instant.parse(cutoff.getString("market_settled_ts")).epochSecond
+        val tradeCutoff=Instant.parse(cutoff.getString("trades_created_ts"))
+        val markets=list("KXBTC15M",first,last,marketCutoff,cancel).groupBy{it.close}
+        val file=File(directory,"Kalshi-BTC-6m-"+day+".csv")
+        val tmp=File(directory,file.name+".tmp")
+        var done=0;var matches=0;var exact=0;var late=0;var noMatch=0
+        var noCheckpoint=0;var missing=0;var failed=0;var laterOnly=0;var rowsWithTrades=0
+        var after430=0;var after430Matches=0
+        val details=mutableListOf<String>()
+        fun report():String = "BTC Strategy #92 | "+day+" | 8 AM–8 PM ET\n"+
+            "$done/48 markets • $matches checkpoint matches ($exact in first second, $late in grace)\n"+
+            "$noMatch out of range • $noCheckpoint missing/ambiguous checkpoint prints • $missing missing markets • $failed failed/ambiguous downloads\n"+
+            "$laterOnly nonmatching markets with a later in-range print (NOT entries)\n"+
+            "After 4:30 PM close: $after430Matches matches / $after430 markets\n"+
+            "$rowsWithTrades observed trade seconds / "+(done*360)+" scheduled seconds\n"+
+            "Trade-print proxy only; not bid/ask, fills or verified missed orders.\n\n"+
+            details.joinToString("\n")
+        try {
+            tmp.bufferedWriter(Charsets.UTF_8).use { out ->
+                out.write(SECOND_HEADER)
+                for(close in first..last step 900L){
+                    check(cancel)
+                    val candidates=markets[close].orEmpty()
+                    val market=candidates.singleOrNull()?:Market("KXBTC15M","",close,"","","")
+                    val start=Instant.ofEpochSecond(close-360)
+                    val end=Instant.ofEpochSecond(close)
+                    val bars=arrayOfNulls<SecondBar>(360)
+                    val checkpoint=mutableListOf<KalshiStrategy92Audit.Print>()
+                    val ids=HashSet<String>()
+                    var laterInRange=false
+                    var state="OK"
+                    var detail=""
+                    var matched=false
+                    val after=Instant.ofEpochSecond(close).atZone(java.time.ZoneId.of("America/New_York")).toLocalTime()>java.time.LocalTime.of(16,30)
+                    if(after)after430++
+                    if(candidates.size!=1){
+                        state=if(candidates.isEmpty())"MISSING" else "AMBIGUOUS"
+                        detail="Market lookup: "+candidates.size+" matches"
+                        if(candidates.isEmpty())missing++ else failed++
+                    }else{
+                        try{
+                            val paths=mutableListOf<String>()
+                            if(start<tradeCutoff)paths.add("/historical/trades")
+                            if(end>=tradeCutoff)paths.add("/markets/trades")
+                            for(path in paths){
+                                pages(path,mapOf("ticker" to market.ticker,"min_ts" to (close-361).toString(),
+                                    "max_ts" to (close+1).toString()),"trades",cancel){a->
+                                    for(i in 0 until a.length()){
+                                        check(cancel)
+                                        val q=a.getJSONObject(i)
+                                        require(q.getString("ticker")==market.ticker){"Unexpected trade market"}
+                                        val time=Instant.parse(q.getString("created_time"))
+                                        if(time<start||time>=end||!ids.add(q.getString("trade_id")))continue
+                                        val y=dollars(q,"yes_price").toBigDecimal()
+                                        val n=dollars(q,"no_price").toBigDecimal()
+                                        val size=str(q,"count_fp").ifEmpty{str(q,"count")}.toBigDecimal()
+                                        require(y.signum()>=0&&y<=java.math.BigDecimal.ONE&&n.signum()>=0&&n<=java.math.BigDecimal.ONE&&size.signum()>=0)
+                                        val sec=(time.epochSecond-start.epochSecond).toInt()
+                                        val bar=bars[sec]?:SecondBar().also{bars[sec]=it}
+                                        bar.add(time,y,n,size)
+                                        val print=KalshiStrategy92Audit.Print(time,y,n)
+                                        if(!time.isAfter(start.plusSeconds(2)))checkpoint.add(print)
+                                        else if(KalshiStrategy92Audit.side(print)!=null)laterInRange=true
+                                    }
+                                }
+                            }
+                            val signal=KalshiStrategy92Audit.signal(close,checkpoint)
+                            matched=signal.matched
+                            if(matched){
+                                matches++
+                                if(signal.print!!.time.epochSecond==start.epochSecond)exact++ else late++
+                                if(after)after430Matches++
+                            }else{
+                                if(signal.status=="NO_MATCH")noMatch++ else noCheckpoint++
+                                if(laterInRange)laterOnly++
+                            }
+                            val print=signal.print
+                            val price=if(signal.side=="YES")print?.yes else if(signal.side=="NO")print?.no else null
+                            detail=signal.status+"; side="+(signal.side?:"NA")+
+                                "; checkpoint="+(print?.time?.toString()?:"NA")+
+                                "; yes="+(print?.yes?.toPlainString()?:"NA")+"; no="+(print?.no?.toPlainString()?:"NA")+
+                                "; proxy_entry_c="+(price?.movePointRight(2)?.toPlainString()?:"NA")+
+                                "; later_in_range="+laterInRange+"; settlement="+market.result
+                        }catch(e:Exception){
+                            check(cancel)
+                            state="FAILED";failed++
+                            detail=(e.message?:e.javaClass.simpleName).replace('\n',' ').replace('\r',' ').take(160)
+                        }
+                    }
+                    check(cancel)
+                    val batch=StringBuilder(64*1024)
+                    for(i in 0 until 360){
+                        val bar=if(state=="OK")bars[i] else null
+                        val rowState=if(state!="OK")state else if(bar==null)"NO_TRADE" else "TRADE"
+                        if(bar!=null)rowsWithTrades++
+                        batch.append(line(rowState,market.series,market.ticker,close,market.result,market.target,market.settlement,
+                            close-360+i,360-i,bar?.yo?.toPlainString(),bar?.yh?.toPlainString(),bar?.yl?.toPlainString(),bar?.yc?.toPlainString(),
+                            bar?.no?.toPlainString(),bar?.nh?.toPlainString(),bar?.nl?.toPlainString(),bar?.nc?.toPlainString(),
+                            if(state=="OK")bar?.volume?.toPlainString()?:"0" else "",if(state=="OK")bar?.count?:0L else "",
+                            if(bar==null)"" else bar.firstTie||bar.lastTie,if(i==0)detail else ""))
+                    }
+                    out.write(batch.toString())
+                    done++
+                    details.add(KalshiStrategy92Audit.localTime(close)+" close / "+KalshiStrategy92Audit.localTime(close-360)+" checkpoint: "+detail)
+                    progress(report())
+                }
+            }
+            check(cancel)
+            synchronized(writeLock){
+                java.nio.file.Files.move(tmp.toPath(),file.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            return report()+"\n\n"+(if(missing+failed+noCheckpoint>0)"INCOMPLETE CHECKPOINT COVERAGE" else "All checkpoints have unambiguous prints")+
+                " • 17,280 CSV rows saved. Download CSV for full per-second data."
+        }finally{tmp.delete()}
     }
 
     fun exportSeconds(first:Long,last:Long,directory:File,cancel:()->Boolean,btcOnly:Boolean=false,progress:(String)->Unit):String{

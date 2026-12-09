@@ -429,26 +429,40 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             Toast.makeText(this,"Stop live trading and other backtests first.",Toast.LENGTH_LONG).show()
             return
         }
-        val closes=BtcHundredDaySeconds.closes(java.time.Instant.now())
-        val first=closes.first
-        try{
-            service.launch(this,KalshiTickHistory.BTC_100_DAY_SECOND_SELECTOR,first,closes.last,false)
-            refresh()
-            showTickBacktest()
-        }catch(e:Exception){Toast.makeText(this,e.message?:"Could not start",Toast.LENGTH_LONG).show()}
+        fun launch(selector:String,closes:LongRange){
+            try{
+                if(!unlocked||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()||service.running()||authorizingStart)
+                    error("Stop live trading and other backtests first.")
+                service.launch(this,selector,closes.first,closes.last,false)
+                refresh()
+                showTickBacktest()
+            }catch(e:Exception){Toast.makeText(this,e.message?:"Could not start",Toast.LENGTH_LONG).show()}
+        }
+        val latest=KalshiStrategy92Audit.latestDay(java.time.Instant.now())
+        AlertDialog.Builder(this).setTitle("BACKTEST").setItems(arrayOf(
+            "Strategy #92 — last six minutes (select date)",
+            "BTC 100-day second export")){_,which->
+            if(which==0){
+                android.app.DatePickerDialog(this,{_,year,month,day->
+                    val selected=java.time.LocalDate.of(year,month+1,day)
+                    if(selected>latest)Toast.makeText(this,"Select a completed Eastern trading day.",Toast.LENGTH_LONG).show()
+                    else launch(KalshiStrategy92Audit.SELECTOR,KalshiStrategy92Audit.closes(selected))
+                },latest.year,latest.monthValue-1,latest.dayOfMonth).show()
+            }else launch(KalshiTickHistory.BTC_100_DAY_SECOND_SELECTOR,BtcHundredDaySeconds.closes(java.time.Instant.now()))
+        }.setNegativeButton("Cancel",null).show()
     }
     private fun showTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
-        panel.addView(label("BTC only • 100 full UTC days • 24 hours/day • one actual trade per second • adaptive time windows • resumable daily CSVs. Sample prices are NOT full one-second OHLC or executable bid/ask.",16f))
+        panel.addView(label("BTC historical trade prices. Strategy #92: selected Eastern day, 8 AM–8 PM, final 360 seconds per market, 55–74¢ YES/NO checkpoint proxy. The 100-day export uses sampled trade prices. Neither mode provides executable historical bid/ask.",16f))
         val report=label(service.tickProgress(this),12f)
         report.setTextIsSelectable(true)
-        panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(140)))
+        panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(220)))
         val stop=button("STOP BACKTEST"){if(service.runningTicks())service.cancel()}
         panel.addView(stop)
         val download=button("DOWNLOAD CSV FILES"){downloadSecondFiles()}
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("BTC 100-DAY SECOND BACKTEST").setView(panel).create()
+        val dialog=AlertDialog.Builder(this).setTitle("BTC SECOND BACKTEST").setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
                 if(!dialog.isShowing||isFinishing||isDestroyed)return

@@ -127,6 +127,19 @@ class KalshiOvernightBacktestService:Service(){
             try{
                 if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
+                if(series==KalshiStrategy92Audit.SELECTOR){
+                    val name="kalshi-btc-6m-audit-"+first+"-"+last
+                    val directory=File(filesDir,name)
+                    check(directory.isDirectory||directory.mkdirs()){"Cannot create audit directory"}
+                    check(getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("second_directory",name).commit()){"Cannot save audit directory"}
+                    phase="Strategy #92 final-six-minute trade audit"
+                    finalStatus=KalshiTickHistory.exportStrategy92(first,last,directory,{cancelled.get()||KalshiPhoneTradingService.isWorkerRunning()||ledger.status().active}){text->
+                        setProgress(this,text)
+                        runCatching{manager.notify(NOTIFICATION,note(text.lineSequence().take(3).joinToString("\n"),true))}
+                    }
+                    published=true
+                    return@Thread
+                }
                 if(series==KalshiTickHistory.SECOND_SELECTOR || series==KalshiTickHistory.BTC_100_DAY_SECOND_SELECTOR){
                     val btcOnly=series==KalshiTickHistory.BTC_100_DAY_SECOND_SELECTOR
                     val name=(if(btcOnly)"kalshi-btc-100day-seconds-" else "kalshi-seconds-")+first+"-"+last
