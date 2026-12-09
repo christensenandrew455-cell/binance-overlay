@@ -308,8 +308,36 @@ internal object KalshiTickHistory {
     }
     fun secondFiles(directory:File):List<File> =
         directory.listFiles()?.filter{it.isFile&&it.name.endsWith(".csv")&&it.length()>SECOND_HEADER.length}?.sortedBy{it.name}?:emptyList()
+    /** Exports daily CSV rows in true chronological second order, even if downloaded newest-first. */
     fun copySecondSnapshot(source:File,dest:OutputStream){
-        synchronized(writeLock){source.inputStream().buffered().use{it.copyTo(dest)}}
+        synchronized(writeLock){
+            java.io.RandomAccessFile(source,"r").use{input->
+                require(input.readLine()==SECOND_HEADER.trimEnd()){"Invalid second history header"}
+                data class Block(val close:Long,val start:Long,val size:Long)
+                val blocks=ArrayList<Block>()
+                while(input.filePointer<input.length()){
+                    val start=input.filePointer
+                    val first=input.readLine()?:break
+                    val fields=first.split("\\",\\\"",limit=9)
+                    require(fields.size>=9){"Corrupted second history row"}
+                    val close=fields[3].toLongOrNull()?:error("Invalid market close")
+                    repeat(899){require(input.readLine()!=null){"Incomplete market block"}}
+                    blocks.add(Block(close,start,input.filePointer-start))
+                }
+                dest.write(SECOND_HEADER.toByteArray(Charsets.UTF_8))
+                val buffer=ByteArray(128*1024)
+                for(block in blocks.sortedBy{it.close}){
+                    input.seek(block.start)
+                    var remaining=block.size
+                    while(remaining>0L){
+                        val read=input.read(buffer,0,minOf(buffer.size.toLong(),remaining).toInt())
+                        if(read<=0)throw IOException("Second export truncated")
+                        dest.write(buffer,0,read)
+                        remaining-=read
+                    }
+                }
+            }
+        }
     }
     private fun secondDay(close:Long)=Instant.ofEpochSecond(close-1).atOffset(java.time.ZoneOffset.UTC).toLocalDate().toString()
     private fun secondFile(directory:File,coin:String,close:Long)=File(directory,"Kalshi-"+coin+"-1s-"+secondDay(close)+".csv")
