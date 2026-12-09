@@ -127,6 +127,19 @@ class KalshiOvernightBacktestService:Service(){
             try{
                 if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
+                if(series==KalshiIndexVolumeHistory.BTC_SECOND_SELECTOR){
+                    val name="kalshi-brti-20261126-20261205"
+                    val directory=File(filesDir,name)
+                    check(directory.isDirectory||directory.mkdirs()){"Cannot create index directory"}
+                    check(getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("second_directory",name).commit()){"Cannot save index directory"}
+                    phase="BRTI hourly index download"
+                    finalStatus=KalshiIndexVolumeHistory.exportBtcSeconds(first,last,directory,{cancelled.get()||KalshiPhoneTradingService.isWorkerRunning()||ledger.status().active}){text->
+                        setProgress(this,text)
+                        runCatching{manager.notify(NOTIFICATION,note(text,true))}
+                    }
+                    published=true
+                    return@Thread
+                }
                 if(series==KalshiStrategy92Audit.SELECTOR){
                     val name="kalshi-btc-6m-audit-"+first+"-"+last
                     val directory=File(filesDir,name)
@@ -218,7 +231,7 @@ class KalshiOvernightBacktestService:Service(){
                 finalStatus="Backtest failed: Android memory exhausted\nStage: "+phase
             }finally{
                 KalshiHistoryAuth.clear()
-                if(flow)KalshiIndexVolumeHistory.clear()
+                if(flow||series==KalshiIndexVolumeHistory.BTC_SECOND_SELECTOR)KalshiIndexVolumeHistory.clear()
                 synchronized(lock){
                     if(!published){
                         exportTmp.delete()
