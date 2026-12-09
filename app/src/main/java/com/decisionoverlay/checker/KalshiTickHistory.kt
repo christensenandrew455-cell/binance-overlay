@@ -153,7 +153,7 @@ internal object KalshiTickHistory {
                     (if(fast)sampled.get().toString()+" page-limited markets (partial coverage)\n" else "")+
                     trades.get().toString()+" trades saved • "+pagesSaved.get()+" pages\n"+
                     missing.get().toString()+" missing intervals • "+failed.get()+" failed markets/series\n"+
-                    String.format(java.util.Locale.US,"%.1f pages/sec • %d rate limits",pageRate,rateLimited.get())+"\nDownload partial CSV anytime.")
+                    String.format(java.util.Locale.US,"%.1f requests/sec • %d rate limits",pageRate,rateLimited.get())+"\nDownload partial CSV anytime.")
             }
         }
         // Resume only from complete CSV rows; an abrupt process stop may leave a torn last row.
@@ -345,6 +345,28 @@ internal object KalshiTickHistory {
         }
         done
     }
+    /** Recursively narrow crowded trade windows; one real trade per second is enough. */
+    private fun sampleWindow(path:String,ticker:String,from:Long,until:Long,
+                             cancel:()->Boolean,onRequest:()->Unit,onTrade:(JSONObject)->Unit){
+        check(cancel)
+        require(from<until)
+        val response=get(path,mapOf("ticker" to ticker,"min_ts" to from.toString(),
+            "max_ts" to (until-1L).toString(),"limit" to "1000"),cancel)
+        onRequest()
+        if(response.optString("cursor","").isNotEmpty()&&until-from>1L){
+            val mid=from+(until-from)/2L
+            sampleWindow(path,ticker,from,mid,cancel,onRequest,onTrade)
+            sampleWindow(path,ticker,mid,until,cancel,onRequest,onTrade)
+        }else{
+            val page=response.getJSONArray("trades")
+            for(i in 0 until page.length()){
+                val trade=page.getJSONObject(i)
+                val second=Instant.parse(trade.getString("created_time")).epochSecond
+                if(second>=from&&second<until)onTrade(trade)
+            }
+        }
+    }
+
     fun exportSeconds(first:Long,last:Long,directory:File,cancel:()->Boolean,btcOnly:Boolean=false,progress:(String)->Unit):String{
         require(first<=last&&(last-first)%900L==0L)
         val selectedCoins=if(btcOnly)listOf("BTC") else coins
@@ -363,9 +385,9 @@ internal object KalshiTickHistory {
             if(force||now-lastStatus>=1000L){
                 if(now-lastRateTime>=3000L){rate=(pagesRead.get()-lastPages)*1000.0/(now-lastRateTime);lastPages=pagesRead.get();lastRateTime=now}
                 lastStatus=now
-                progress("1-second export: "+(complete.get()+missing.get()+failed.get())+"/"+expected+" markets processed\n"+
-                    complete.get()+" fully retrieved • "+missing.get()+" missing • "+failed.get()+" failed\n"+
-                    trades.get()+" new trades processed • "+seconds.get()+" second rows saved\n"+
+                progress((if(btcOnly)"BTC 1-second sampling: " else "1-second export: ")+(complete.get()+missing.get()+failed.get())+"/"+expected+" markets processed\n"+
+                    complete.get()+" saved • "+missing.get()+" missing • "+failed.get()+" failed\n"+
+                    trades.get()+(if(btcOnly)" sampled seconds" else " new trades processed")+" • "+seconds.get()+" second rows saved\n"+
                     String.format(java.util.Locale.US,"%.1f pages/sec • %d rate limits",rate,rateLimited.get())+"\n"+
                     selectedCoins.joinToString("  "){it+": "+perCoin.getValue(it).get()}+"\n"+
                     "Download individual daily CSVs anytime.")
@@ -375,12 +397,13 @@ internal object KalshiTickHistory {
             val batch=StringBuilder(160*1024)
             for(i in 0 until 900){
                 val b=bars?.get(i)
-                val rowState=if(state!="OK")state else if(b==null)"NO_TRADE" else "TRADE"
+                val rowState=if(state!="OK")state else if(b==null)"NO_TRADE" else if(btcOnly)"TRADE_SAMPLE" else "TRADE"
                 batch.append(line(rowState,m.series,m.ticker,m.close,m.result,m.target,m.settlement,m.close-900+i,900-i,
                     b?.yo?.toPlainString(),b?.yh?.toPlainString(),b?.yl?.toPlainString(),b?.yc?.toPlainString(),
                     b?.no?.toPlainString(),b?.nh?.toPlainString(),b?.nl?.toPlainString(),b?.nc?.toPlainString(),
                     if(state=="OK")b?.volume?.toPlainString()?:"0" else "",if(state=="OK")b?.count?:0L else "",
-                    if(b==null)"" else b.firstTie||b.lastTie,detail))
+                    if(b==null)"" else b.firstTie||b.lastTie,
+                    if(btcOnly&&state=="OK")"SAMPLED_ONE_TRADE_PER_SECOND; OHLC repeats sample; volume and count are sample only" else detail))
             }
             synchronized(writeLock){
                 val start=file.length()
@@ -438,25 +461,40 @@ internal object KalshiTickHistory {
                             val paths=mutableListOf<String>()
                             if(start<tradeCutoff)paths.add("/historical/trades")
                             if(end>=tradeCutoff)paths.add("/markets/trades")
-                            for(path in paths)pages(path,mapOf("ticker" to m.ticker,"min_ts" to (close-901).toString(),"max_ts" to (close+1).toString()),"trades",cancel){a->
-                                check(cancel)
-                                for(i in 0 until a.length()){
-                                    val t=a.getJSONObject(i)
-                                    require(t.getString("ticker")==m.ticker){"Unexpected trade market"}
-                                    val time=Instant.parse(t.getString("created_time"))
-                                    if(time<start||time>=end)continue
-                                    val id=t.getString("trade_id")
-                                    if(!seen.add(id))continue
-                                    val y=dollars(t,"yes_price").toBigDecimal()
-                                    val n=dollars(t,"no_price").toBigDecimal()
-                                    val q=str(t,"count_fp").ifEmpty{str(t,"count")}.toBigDecimal()
-                                    require(y.signum()>=0&&y<=java.math.BigDecimal.ONE&&n.signum()>=0&&n<=java.math.BigDecimal.ONE&&q.signum()>=0){"Invalid trade fields"}
-                                    val index=(time.epochSecond-start.epochSecond).toInt()
+                            fun receiveTrade(t:JSONObject){
+                                require(t.getString("ticker")==m.ticker){"Unexpected trade market"}
+                                val time=Instant.parse(t.getString("created_time"))
+                                if(time<start||time>=end)return
+                                if(!btcOnly&&!seen.add(t.getString("trade_id")))return
+                                val y=dollars(t,"yes_price").toBigDecimal()
+                                val n=dollars(t,"no_price").toBigDecimal()
+                                val q=str(t,"count_fp").ifEmpty{str(t,"count")}.toBigDecimal()
+                                require(y.signum()>=0&&y<=java.math.BigDecimal.ONE&&n.signum()>=0&&n<=java.math.BigDecimal.ONE&&q.signum()>=0){"Invalid trade fields"}
+                                val index=(time.epochSecond-start.epochSecond).toInt()
+                                if(btcOnly){
+                                    val previous=bars[index]
+                                    if(previous==null||time>previous.last!!){
+                                        bars[index]=SecondBar().also{it.add(time,y,n,q)}
+                                        if(previous==null)trades.incrementAndGet()
+                                    }
+                                }else{
                                     val bar=bars[index]?:SecondBar().also{bars[index]=it}
                                     bar.add(time,y,n,q)
                                     trades.incrementAndGet()
                                 }
-                                pagesRead.incrementAndGet();status()
+                            }
+                            for(path in paths){
+                                if(btcOnly){
+                                    sampleWindow(path,m.ticker,start.epochSecond,end.epochSecond,cancel,
+                                        onRequest={pagesRead.incrementAndGet();status()},
+                                        onTrade={t->receiveTrade(t)})
+                                }else{
+                                    pages(path,mapOf("ticker" to m.ticker,"min_ts" to (close-901).toString(),"max_ts" to (close+1).toString()),"trades",cancel){a->
+                                        check(cancel)
+                                        for(i in 0 until a.length())receiveTrade(a.getJSONObject(i))
+                                        pagesRead.incrementAndGet();status()
+                                    }
+                                }
                             }
                         }catch(e:Exception){
                             check(cancel)
