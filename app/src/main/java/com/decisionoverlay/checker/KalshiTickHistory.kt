@@ -403,7 +403,7 @@ internal object KalshiTickHistory {
                     b?.no?.toPlainString(),b?.nh?.toPlainString(),b?.nl?.toPlainString(),b?.nc?.toPlainString(),
                     if(state=="OK")b?.volume?.toPlainString()?:"0" else "",if(state=="OK")b?.count?:0L else "",
                     if(b==null)"" else b.firstTie||b.lastTie,
-                    if(btcOnly&&state=="OK")"SAMPLED_ONE_TRADE_PER_SECOND; OHLC repeats sample; volume and count are sample only" else detail))
+                    if(btcOnly&&state=="OK"&&i==0)"SAMPLED_ONE_TRADE_PER_SECOND; OHLC is sample only; volume and count are samples" else detail))
             }
             synchronized(writeLock){
                 val start=file.length()
