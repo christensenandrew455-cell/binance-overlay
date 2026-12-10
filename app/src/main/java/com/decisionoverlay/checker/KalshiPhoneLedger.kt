@@ -77,7 +77,7 @@ internal class KalshiPhoneLedger(context: Context) :
     }
     /** Must execute in the same transaction as confirmed settlement, never on a quote or unconfirmed fill. */
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long){
-        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID)return
+        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID&&ruleId!=KalshiBtcMomentumStrategy.RULE_ID)return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
         val after=Kalshi60LiveStrategy.balanceAfterTrade(before,pnl)
         db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))

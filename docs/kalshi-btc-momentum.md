@@ -1,0 +1,9 @@
+# BTC momentum candidate — rule 93
+
+Experimental alternative to rule 92. Disabled unless the bridge environment variable KALSHI_BTC_MOMENTUM_ENABLED is explicitly true; the existing KALSHI_PATTERN_LIVE_ENABLED gate still applies. Do not enable until offline and sandbox checks pass. The app and bridge must both be updated. The previous market must have been observed by the same worker session, so the first market after restart may be skipped.
+
+At elapsed minutes 5, 6, 7, 8 (10–7 minutes left), the bridge reads the closing trade in the exact UTC second, the corresponding second one minute earlier, and the same elapsed second in the immediately previous BTC market. Both decreases must be at least 10 cents on the chosen YES or NO side, with a signal price from 20 inclusive to 40 exclusive cents. Missing trades, incomplete pages, ambiguous timestamp ties, late observations or missing order books skip. No use of future trades or underlying BTC spot. The exact-second requirement may skip more opportunities than forward-filled historical data.
+
+The signed quote contains the trade observations. The gateway independently verifies the rule and rechecks actual cash, account-wide position count, 50% drawdown lock and fresh book. IOC limit is no more than one cent above the signal and never above 40 cents. Count is capped at 10 and existing budget/fee/cash limits; no new automatic funding transfers for this rule. The existing fixed daily budget floor may prevent small accounts from trading. No take profit or per-position stop; holds to official settlement. No order activation or deployment is performed by this change.
+
+Historical simulation: 236 trades over nine days, 77 held-out trades. Simulated fills and inferred historical outcomes are not live performance. Real read latency, trade feed completeness, partial fills and settlement delays can materially reduce frequency or change returns.
