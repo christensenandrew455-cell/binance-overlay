@@ -21,7 +21,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         // Shared by dashboard and service instances within this app process.
         private val requestLock = Any()
         private const val REQUEST_GAP_MS = 1000L
-        private const val LIVE_QUOTE_INTERVAL_MS = 500L
+        private const val LIVE_QUOTE_INTERVAL_MS = 250L
         private const val RATE_LIMIT_BACKOFF_MS = 60_000L
         private var nextRequestAt = 0L
         @Volatile private var cooldownUntil = 0L
@@ -99,7 +99,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")
-            .post(JSONObject().put("action","pattern_live_stream").put("markets",JSONArray(markets.map{it.proof}))
+            .post(JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
                 .toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
         val client=http.newBuilder().readTimeout(16,TimeUnit.SECONDS)
             .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
@@ -196,7 +196,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternLiveEnabled():Boolean {
         val j=call(JSONObject().put("action","capabilities"))
-        if(j.optString("patternScheduleVersion")!=KalshiDailyBtcStrategy.VERSION ||
+        if(j.optString("patternScheduleVersion")!=KalshiAdaptiveBtcStrategy.VERSION ||
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
             j.optString("patternDiscoveryVersion")!="next-market-v1" ||
