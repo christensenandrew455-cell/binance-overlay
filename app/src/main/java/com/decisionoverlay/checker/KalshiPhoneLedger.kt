@@ -10,7 +10,7 @@ import java.util.UUID
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 5) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 6) {
     val traceDirectory=java.io.File(context.applicationContext.filesDir,"kalshi-live-traces")
     @Volatile var liveTrace:KalshiLivePriceTrace?=null
     private val zone = ZoneId.of("America/New_York")
@@ -22,8 +22,18 @@ internal class KalshiPhoneLedger(context: Context) :
         val db=writableDatabase
         db.beginTransaction()
         try{
-            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=? WHERE id=1",arrayOf(balance,KalshiDailyBtcStrategy.STOP_CENTS))
-            setDayStake(db,KalshiDailyBtcStrategy.day(),balance)
+            val previous=liveBalance()
+            val anchor=sessionAnchor()
+            val today=KalshiAdaptiveBtcStrategy.day()
+            val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
+                check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2)!=0)
+            }
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=?,session_anchor=? WHERE id=1",
+                arrayOf(balance,10,if(anchor<=0||previous!=balance)balance else anchor))
+            // Re-entering the same budget never resets the day or its profit latch.
+            // An explicit changed balance can establish a new baseline only before the daily target.
+            if(saved.first!=today||saved.second<=0L||(!saved.third&&previous!=balance))
+                setDayStake(db,today,balance)
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
     }
@@ -45,26 +55,26 @@ internal class KalshiPhoneLedger(context: Context) :
         createDailySettings(db)
     }
     private fun createLiveSettings(db:SQLiteDatabase){
-        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("INSERT OR IGNORE INTO live_settings(id,balance_cents,trail_cents) VALUES(1,?,?)",arrayOf(livePrefs.getLong("balanceCents",0L),livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)))
     }
     private fun createDailySettings(db:SQLiteDatabase){
-        db.execSQL("CREATE TABLE IF NOT EXISTS daily_settings(id INTEGER PRIMARY KEY CHECK(id=1),day TEXT NOT NULL,opening_cents INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS daily_settings(id INTEGER PRIMARY KEY CHECK(id=1),day TEXT NOT NULL,opening_cents INTEGER NOT NULL,paused INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("INSERT OR IGNORE INTO daily_settings(id,day,opening_cents) VALUES(1,'',0)")
     }
     private fun setDayStake(db:SQLiteDatabase,day:String,opening:Long){
-        db.execSQL("UPDATE daily_settings SET day=?,opening_cents=? WHERE id=1",arrayOf(day,opening))
-        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDailyBtcStrategy.stake(opening)))
+        db.execSQL("UPDATE daily_settings SET day=?,opening_cents=?,paused=0 WHERE id=1",arrayOf(day,opening))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiAdaptiveBtcStrategy.stake(opening)))
     }
     @Synchronized fun dailyStake(now:Instant=Instant.now()):Long {
-        val today=KalshiDailyBtcStrategy.day(now)
+        val today=KalshiAdaptiveBtcStrategy.day(now)
         val opening=readableDatabase.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());if(it.getString(0)==today)it.getLong(1) else liveBalance()
         }
-        return KalshiDailyBtcStrategy.stake(opening)
+        return KalshiAdaptiveBtcStrategy.stake(opening)
     }
     @Synchronized fun refreshDailyStake(now:Instant=Instant.now()):Boolean {
-        val today=KalshiDailyBtcStrategy.day(now)
+        val today=KalshiAdaptiveBtcStrategy.day(now)
         val db=writableDatabase
         db.beginTransaction()
         try {
@@ -75,12 +85,24 @@ internal class KalshiPhoneLedger(context: Context) :
             return true
         }finally{db.endTransaction()}
     }
+    @Synchronized fun sessionAnchor():Long=readableDatabase.rawQuery("SELECT session_anchor FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
+    @Synchronized fun dailyProfitReached(now:Instant=Instant.now()):Boolean =
+        readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
+            check(it.moveToFirst());it.getString(0)==KalshiAdaptiveBtcStrategy.day(now)&&it.getInt(1)!=0
+        }
     /** Must execute in the same transaction as confirmed settlement, never on a quote or unconfirmed fill. */
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long){
-        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID)return
+        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID&&ruleId!=KalshiAdaptiveBtcStrategy.RULE_ID)return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
         val after=Kalshi60LiveStrategy.balanceAfterTrade(before,pnl)
         db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))
+        if(ruleId==KalshiAdaptiveBtcStrategy.RULE_ID){
+            val opening=db.rawQuery("SELECT opening_cents FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
+            if(KalshiAdaptiveBtcStrategy.targetReached(opening,after)){
+                db.execSQL("UPDATE daily_settings SET paused=1 WHERE id=1")
+                log("DAILY_PROFIT_TARGET","openingCents=$opening balanceCents=$after; new entries paused until next UTC day")
+            }
+        }
         // Confirmed net P/L changes the running balance, never the fixed daily stake.
         log("LIVE_BALANCE","beforeCents=$before netPnlCents=$pnl balanceCents=$after")
     }
@@ -97,6 +119,12 @@ internal class KalshiPhoneLedger(context: Context) :
         if(old<3)createFundingJournal(db)
         if(old<4)createLiveSettings(db)
         if(old<5)createDailySettings(db)
+        if(old in 4..5){
+            // Existing schema 5 had no latch; earlier DBs use the new CREATE statements.
+            if(old==5)db.execSQL("ALTER TABLE daily_settings ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+        }
+        if(old in 4..5)db.execSQL("ALTER TABLE live_settings ADD COLUMN session_anchor INTEGER NOT NULL DEFAULT 0")
+        if(old<6)db.execSQL("UPDATE daily_settings SET day='',opening_cents=0,paused=0 WHERE id=1")
     }
     private fun createFundingJournal(db:SQLiteDatabase){
         db.execSQL("""CREATE TABLE IF NOT EXISTS funding_pending(
@@ -323,6 +351,8 @@ internal class KalshiPhoneLedger(context: Context) :
         }
         val manual=liveBalance()
         if(manual<=0L)return "Set trading balance first"
+        if(manual>funds.cashCents)return "Trading balance exceeds available cash"
+        if(sessionAnchor()>0L&&manual<=sessionAnchor()/2L){forceStop("50% session drawdown: automatic trading locked");return "LOCKED: 50% session drawdown"}
         val anchor=if(s.anchor == 0L) funds.equityCents else s.anchor
         refreshDailyStake()
         val wager=dailyStake()
@@ -330,7 +360,7 @@ internal class KalshiPhoneLedger(context: Context) :
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        if(wager<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the 55c minimum entry price and 2c fee reserve.")
+        if(wager<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the minimum entry cost.")
         return "ACTIVE"
     }
 
@@ -365,11 +395,16 @@ internal class KalshiPhoneLedger(context: Context) :
             forceStop("50% drawdown: automatic trading locked")
             return null
         }
+        if(sessionAnchor()>0L&&liveBalance()<=sessionAnchor()/2L){
+            forceStop("50% session drawdown: automatic trading locked");return null
+        }
         // The daily stake is rolled only while flat.
         refreshDailyStake()
         s=status()
-        if(s.wager<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS || funds.cashCents<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS)return null
-        return s.wager
+        if(dailyProfitReached()){pendingAccounting("DAILY_PROFIT_TARGET_REACHED");return null}
+        val available=minOf(s.wager,funds.cashCents,liveBalance())
+        if(available<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)return null
+        return available
     }
 
     @Synchronized fun hasMarket(ticker: String): Boolean {
@@ -431,13 +466,13 @@ internal class KalshiPhoneLedger(context: Context) :
         val net: Long get() = profit-loss
     }
     @Synchronized fun today(): Today {
-        val date=Instant.now().atZone(zone).toLocalDate()
+        val date=Instant.now().atZone(java.time.ZoneOffset.UTC).toLocalDate()
         var w=0;var l=0;var pos=0L;var neg=0L
         readableDatabase.rawQuery(
             "SELECT settled,pnl_cents FROM orders WHERE status='SETTLED' UNION ALL SELECT settled,pnl_cents FROM pattern_orders WHERE status='SETTLED'",null
         ).use {
             while(it.moveToNext()) {
-                if(Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalDate()!=date) continue
+                if(Instant.ofEpochMilli(it.getLong(0)).atZone(java.time.ZoneOffset.UTC).toLocalDate()!=date) continue
                 val cents=it.getLong(1)
                 if(cents>0) {w++;pos+=cents}
                 if(cents<0) {l++;neg-=cents}

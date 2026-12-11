@@ -163,9 +163,15 @@ class KalshiPhoneTradingService : Service() {
             }
             ACTION_STOP -> {
                 stopped.set(true)
-                stream?.close() // Worker owns tracker state; cancel its network reader.
-                api.clearSession()
                 ledger.stop()
+                // Stop means no new buys. Keep the foreground service, session and
+                // wake lock until an in-flight order / known position is reconciled.
+                if(workerAlive.get()){
+                    ledger.log("STOP_REQUESTED","New entries stopped; managing any in-flight order or open position until flat.")
+                    return START_NOT_STICKY
+                }
+                stream?.close()
+                api.clearSession()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 TradingNotifications.showStopped(this,"Stopped by you")
                 if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,

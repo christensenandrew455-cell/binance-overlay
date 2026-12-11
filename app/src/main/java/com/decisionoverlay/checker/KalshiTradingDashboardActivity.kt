@@ -173,7 +173,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             if(ledger.liveBalance()>0)setText(BigDecimal(ledger.liveBalance()).movePointLeft(2).toPlainString())
         }
         layout.addView(label("Session balance ($)",14f));layout.addView(balanceInput)
-        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 30% of the opening Eastern-day session balance. BTC YES/NO; 54¢ stop and 43¢ trailing stop activated at +4¢. Orders cannot exceed available cash.")
+        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses 30% of the opening UTC-day trading balance, capped by remaining funds. BTC opposite-side strategy; 90¢ take profit, 10¢ stop. Pause new entries at +5% realized daily profit, then resume next UTC day. Losses can exceed the stop if liquidity is unavailable.")
             .setView(layout).setNegativeButton("Cancel",null)
             .setPositiveButton("Save"){_,_->
                 val result=runCatching{
@@ -673,6 +673,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.locked -> "FORCE STOP · ${s.reason}"
             s.active && !KalshiPhoneTradingService.isWorkerRunning() -> "TRADING INACTIVE · WORKER NOT RUNNING"
             s.active && KalshiPhoneApi.inRateLimitCooldown() -> "API COOLDOWN · WAITING TO RESUME"
+            s.active && ledger.dailyProfitReached() -> "DAILY PROFIT TARGET REACHED · RESUMES NEXT UTC DAY"
+            !s.active && KalshiPhoneTradingService.isWorkerRunning() && ledger.hasUnresolvedPattern() -> "STOPPING NEW ENTRIES · MANAGING OPEN POSITION"
             s.active && !inTradingWindow() -> "WAITING FOR TRADING WINDOW"
             s.active && s.reason=="FUNDING_PENDING" -> "PREPARING TRADE BUDGET · NEW ENTRIES PAUSED"
             s.active && s.reason=="FUNDING_UNAVAILABLE" -> "TRADE BUDGET NOT AVAILABLE ON EXCHANGE"
@@ -692,6 +694,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 "KALSHI CONNECTED · PRESS START FOR PASSWORD"
             s.reason=="PASSWORD_NOT_CONFIGURED" ->
                 "TRADING PASSWORD NOT SET IN VERCEL"
+            s.reason=="TRADING_SESSION_REAUTH_REQUIRED" -> "AUTHORIZATION EXPIRING · PRESS START TO REAUTHORIZE"
             s.reason=="TRADING_PASSWORD_REQUIRED" ->
                 "PRESS START TO ENTER TRADING PASSWORD"
             s.reason=="KALSHI_API_KEY_REJECTED" ->
@@ -718,8 +721,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val manual=ledger.liveBalance()
         val target=ledger.dailyStake()
         wager.text="MAX TRADE AMOUNT  "+(if(manual>0)money(target) else "—")+
-            (if(manual>0 && target<KalshiDailyBtcStrategy.MIN_BUDGET_CENTS)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
-        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  30% DAILY COMPOUNDING · 54¢ STOP · 43¢ TRAIL (+4¢)"
+            (if(manual>0 && target<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
+        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  30% DAILY COMPOUNDING · +5% DAILY TARGET · 90¢ TP · 10¢ SL"
         liveSettingsButton.isEnabled=!s.active&&!KalshiPhoneTradingService.isWorkerRunning()&&!authorizingStart&&!ledger.hasUnresolvedPattern()
         startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true

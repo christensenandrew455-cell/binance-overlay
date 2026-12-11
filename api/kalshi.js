@@ -301,8 +301,8 @@ module.exports=async function handler(req,res){
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
       scheduleVersion:"original-hours-v1",
-      patternScheduleVersion:require("../lib/kalshi-daily-btc").enabled()?require("../lib/kalshi-daily-btc").VERSION:require("../lib/kalshi-60-live").VERSION,
-      patternLiveExecutionEnabled:patternExecutionEnabled(),
+      patternScheduleVersion:require("../lib/kalshi-adaptive-btc").enabled()?require("../lib/kalshi-adaptive-btc").VERSION:"adaptive-disabled",
+      patternLiveExecutionEnabled:patternExecutionEnabled()&&require("../lib/kalshi-adaptive-btc").enabled(),
       patternExitVersion:"off-minute-fok-entry-v1",
       patternRiskVersion:"fresh-balance-v1",
       patternDiscoveryVersion:"next-market-v1",
@@ -466,8 +466,8 @@ module.exports=async function handler(req,res){
       if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
       const gateway=require("../lib/kalshi-pattern-gateway");
       if(action==="pattern_buy"){
-        const daily=require("../lib/kalshi-daily-btc");
-        if(body.ruleId!==(daily.enabled()?daily.RULE_ID:require("../lib/kalshi-60-live").RULE_ID))return reject(res,409,"PATTERN_NOT_MATCHED");
+        const adaptive=require("../lib/kalshi-adaptive-btc");
+        if(!adaptive.enabled()||body.ruleId!==adaptive.RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED");
         const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         const started=Date.now();
         const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});
@@ -490,9 +490,11 @@ module.exports=async function handler(req,res){
         return reject(res,400,"INVALID_PATTERN_MARKETS");
       const claims=body.markets.map(t=>readPatternProof(req,t,"market"));
       const now=Date.now();
+      const adaptive=action==="pattern_live_stream"&&body.adaptive===true;
+      if(adaptive&&(!require("../lib/kalshi-adaptive-btc").enabled()||claims.some(m=>!m||patternSchedule.coinForTicker(m.ticker)!=="BTC")))return reject(res,409,"PATTERN_NOT_MATCHED");
       if(claims.some(m=>!m||!coins.includes(patternSchedule.coinForTicker(m.ticker))||
         !Number.isSafeInteger(m.exchangeIndex)||m.exchangeIndex<0||
-        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-145000||now>=Date.parse(m.closeTime))||
+        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-(adaptive?365000:145000)||now>=Date.parse(m.closeTime))||
         new Set(claims.map(m=>m.ticker)).size!==claims.length||
         new Set(claims.map(m=>m.closeTime)).size!==1||
         new Set(claims.map(m=>patternSchedule.coinForTicker(m.ticker))).size!==claims.length)
@@ -509,7 +511,7 @@ module.exports=async function handler(req,res){
           readRisk:()=>readFastRisk({kalshi:readOnly,readTotal:()=>funds()})});
       }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
-        sample=>patternProof(req,"quote",sample),preview);
+        sample=>patternProof(req,"quote",sample),preview,adaptive);
     }
     if(action==="pattern_stream") {
       authenticate(req);
