@@ -18,6 +18,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     companion object {
         private const val API_URL = "https://binance-overlay.vercel.app/api/kalshi"
         @Volatile private var activeSession: String? = null
+        @Volatile private var activeSessionExpiresAt:Long = 0L
         // Shared by dashboard and service instances within this app process.
         private val requestLock = Any()
         private const val REQUEST_GAP_MS = 1000L
@@ -110,13 +111,19 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     /** A new password is required for every press of START. Never save it. */
     fun authorizeStart(password: String) {
-        activeSession=null
+        clearSession()
         val j=call(JSONObject().put("action","start_session").put("password",password))
         val token=j.getString("sessionToken")
         require(token.length in 60..2048) {"TRADING_SESSION_INVALID"}
+        val expires=j.getLong("expiresAt")
+        require(expires>System.currentTimeMillis()){"TRADING_SESSION_EXPIRED"}
+        activeSessionExpiresAt=expires
         activeSession=token
     }
-    fun clearSession() { activeSession=null }
+    fun clearSession() { activeSession=null;activeSessionExpiresAt=0L }
+    // Never knowingly open a fresh position close to authorization expiry.
+    fun canOpenNewPosition(now:Long=System.currentTimeMillis()) =
+        hasSession()&&activeSessionExpiresAt-now>20*60_000L
     fun hasSession(): Boolean = !activeSession.isNullOrBlank()
 
     fun tradingEnabled():Boolean {

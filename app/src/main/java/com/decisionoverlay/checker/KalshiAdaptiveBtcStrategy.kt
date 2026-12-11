@@ -22,7 +22,7 @@ internal object KalshiAdaptiveBtcStrategy {
     private fun twoSided(q:KalshiPatternCatalog.Quote) =
         q.yesBid>BigDecimal.ZERO && q.yesAsk<BigDecimal(100) && q.yesBid<q.yesAsk
     private fun mid(q:KalshiPatternCatalog.Quote,side:String):BigDecimal {
-        val yes=(q.yesBid+q.yesAsk)/BigDecimal(2)
+        val yes=q.yesBid.add(q.yesAsk).divide(BigDecimal(2))
         return if(side=="YES")yes else BigDecimal(100)-yes
     }
     fun match(market:String,close:Instant,prior:KalshiPatternCatalog.Quote,q:KalshiPatternCatalog.Quote):KalshiPatternCatalog.Rule? {

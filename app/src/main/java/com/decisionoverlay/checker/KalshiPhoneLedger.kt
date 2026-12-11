@@ -466,13 +466,13 @@ internal class KalshiPhoneLedger(context: Context) :
         val net: Long get() = profit-loss
     }
     @Synchronized fun today(): Today {
-        val date=Instant.now().atZone(zone).toLocalDate()
+        val date=Instant.now().atZone(java.time.ZoneOffset.UTC).toLocalDate()
         var w=0;var l=0;var pos=0L;var neg=0L
         readableDatabase.rawQuery(
             "SELECT settled,pnl_cents FROM orders WHERE status='SETTLED' UNION ALL SELECT settled,pnl_cents FROM pattern_orders WHERE status='SETTLED'",null
         ).use {
             while(it.moveToNext()) {
-                if(Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalDate()!=date) continue
+                if(Instant.ofEpochMilli(it.getLong(0)).atZone(java.time.ZoneOffset.UTC).toLocalDate()!=date) continue
                 val cents=it.getLong(1)
                 if(cents>0) {w++;pos+=cents}
                 if(cents<0) {l++;neg-=cents}

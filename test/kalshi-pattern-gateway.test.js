@@ -202,3 +202,22 @@ test("market close during position lookup cannot send an exit",async()=>{
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>++n<3?close-50:close+1}),/PATTERN_MARKET_CLOSED/);
  assert.equal(f.writes.length,1);
 });
+
+test("adaptive IOC uses 2c cushion and sizes at the worst price plus fees",async()=>{
+ const {RULE_ID}=require("../lib/kalshi-adaptive-btc");
+ const e={...entry,observedAt:close-120000,yesBid:6900,yesAsk:7100};
+ const p={...prior,observedAt:e.observedAt-180000,yesBid:8100,yesAsk:8300};
+ const f=fake();f.setNextFill("2.00");
+ f.setBook({yes_dollars:[["0.67","200.00"]],no_dollars:[["0.31","200.00"]]});
+ const args={...base,id:RULE_ID,prior:p,entry:e,mirrored:true,wagerCents:2400,
+   anchorCents:8000,marketFunds:async()=>({equityCents:8000,cashCents:8000,exchangeCashCents:8000}),requireFunded:true,
+   now:()=>e.observedAt+2200};
+ const r=await enter({...args,kalshi:f.kalshi});
+ assert.equal(r.limitUnits,3300);
+ assert.equal(r.receipt.requested,"68.00");
+ assert.equal(f.writes[0].price,"0.6700");
+ assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
+ const g=fake();g.setBook({yes_dollars:[["0.66","200.00"]],no_dollars:[["0.31","200.00"]]});
+ await assert.rejects(enter({...args,kalshi:g.kalshi}),/PATTERN_ENTRY_PRICE_MOVED/);
+ assert.equal(g.writes.length,0);
+});

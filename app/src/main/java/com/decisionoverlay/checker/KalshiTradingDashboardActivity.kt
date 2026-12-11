@@ -694,6 +694,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 "KALSHI CONNECTED · PRESS START FOR PASSWORD"
             s.reason=="PASSWORD_NOT_CONFIGURED" ->
                 "TRADING PASSWORD NOT SET IN VERCEL"
+            s.reason=="TRADING_SESSION_REAUTH_REQUIRED" -> "AUTHORIZATION EXPIRING · PRESS START TO REAUTHORIZE"
             s.reason=="TRADING_PASSWORD_REQUIRED" ->
                 "PRESS START TO ENTER TRADING PASSWORD"
             s.reason=="KALSHI_API_KEY_REJECTED" ->

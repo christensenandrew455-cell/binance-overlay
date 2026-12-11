@@ -7,3 +7,6 @@
 - Exit on observed executable held-side bid >=90c or <=10c. Reduce-only IOC limits adverse movement to 2c per fresh quote; partial exits are reconciled and retried on a fresh bid. Stops are not guaranteed. Settlement is reconciled if no exit fills.
 - The +5% realized daily net profit latch persists in the local ledger and pauses entries until midnight UTC, even after a Stop/Start with the same balance. Day rollover waits until flat. An explicit different budget before the daily target establishes a new baseline. Existing 50% exchange drawdown lock remains; session balance has its own 50% lock. Stop blocks new buys but lets known exposure finish under the existing exit/settlement policy.
 - No live order or deployment is authorized by this commit. Review CI and run against a safe demo account before enabling real execution. Historical results are in-sample, subject to slippage, and not guaranteed.
+
+## Authorization
+The existing server password session lasts 24 hours. The app stops opening new positions at least 20 minutes before expiry and asks the user to reauthorize once flat. This is not unattended indefinite trading. Authentication is not weakened and the password is not stored. A process kill, session expiry, loss of network, illiquid book, or unresolved position can still prevent timely exits. 

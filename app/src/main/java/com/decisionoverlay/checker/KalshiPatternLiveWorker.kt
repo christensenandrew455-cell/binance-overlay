@@ -100,7 +100,7 @@ internal class KalshiPatternLiveWorker(
     private var balanceRefreshNeeded=false
     private var lastBalanceAttempt=0L
     private var wager:Long?=ledger.status().let{s->
-        s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=KalshiDailyBtcStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=KalshiDailyBtcStrategy.MIN_BUDGET_CENTS}
+        s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS}
     }
     private var lastSettlement=0L
     private val exitPollMs=KalshiAdaptiveBtcStrategy.MONITOR_MS // Best effort; actual network latency can exceed this.
@@ -129,7 +129,7 @@ internal class KalshiPatternLiveWorker(
     }
     private fun temporaryRead(e:Exception)=KalshiPositionSafety.mayRetryRead(errorCode(e),e is java.io.IOException)
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
-    private fun entryAllowed()=active()&&!ledger.dailyProfitReached()
+    private fun entryAllowed()=active()&&!ledger.dailyProfitReached()&&api.canOpenNewPosition()
     private var adaptiveTicker=""
     private val adaptiveHistory=java.util.TreeMap<Long,KalshiPhoneApi.PatternSample>()
     private fun captureAdaptive(){
@@ -646,6 +646,11 @@ internal class KalshiPatternLiveWorker(
         try {
         while(active()||exposure()){
             try{
+                if(!exposure()&&!api.canOpenNewPosition()){
+                    ledger.stop("TRADING_SESSION_REAUTH_REQUIRED")
+                    ledger.log("SESSION_REAUTH_REQUIRED","Authorization expires soon; press Start to authorize again. No new order sent.")
+                    break
+                }
                 auditHeartbeat(System.currentTimeMillis())
                 if(KalshiPhoneApi.inRateLimitCooldown()){
                     if(exposure())alert("API cooldown with open or unverified position; check Kalshi directly.")
