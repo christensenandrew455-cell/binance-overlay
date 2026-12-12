@@ -214,7 +214,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     data class PatternMarket(val ticker:String,val close:Instant,val proof:String,val exchangeIndex:Int)
     data class PatternSample(val quote:KalshiPatternCatalog.Quote,val proof:String,val close:Instant)
     data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String,
-        val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?)
+        val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?,val entryAttempts:Int=1)
     data class PatternFill(val quantity:BigDecimal,val notionalMicros:Long,val feeMicros:Long)
     fun patternCurrentMarket(coin:String,nextCloseMs:Long?=null):PatternMarket? {
         require(coin in KalshiPatternCatalog.monitoredCoins)
@@ -281,7 +281,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         fun optionalLong(key:String)=j.optLong(key,-1L).takeIf{it>=0}
         return PatternReceipt(id,qty,token,requested,optionalLong("budgetCents"),
             optionalLong("equityCents"),optionalLong("cashCents"),optionalLong("exchangeCashCents"),
-            j.optInt("limitUnits",-1).takeIf{it in 1..9999})
+            j.optInt("limitUnits",-1).takeIf{it in 1..9999},j.optInt("entryAttempts",1))
     }
     fun patternFundingPlan(market:PatternMarket,anchor:Long,wager:Long):JSONObject =
         call(JSONObject().put("action","pattern_funding_plan").put("market",market.proof)

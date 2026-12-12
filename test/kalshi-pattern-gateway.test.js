@@ -221,3 +221,40 @@ test("adaptive IOC uses 2c cushion and sizes at the worst price plus fees",async
  await assert.rejects(enter({...args,kalshi:g.kalshi}),/PATTERN_ENTRY_PRICE_MOVED/);
  assert.equal(g.writes.length,0);
 });
+
+test("adaptive retries a confirmed empty IOC once with a new id, unchanged price cap and fresh risk",async()=>{
+ const {RULE_ID}=require("../lib/kalshi-adaptive-btc");
+ const e={...entry,observedAt:close-120000,yesBid:6900,yesAsk:7100};
+ const p={...prior,observedAt:e.observedAt-180000,yesBid:8100,yesAsk:8300};
+ const f=fake();f.setNextFill("0.00");
+ f.setBook({yes_dollars:[["0.69","200.00"]],no_dollars:[["0.30","200.00"]]});
+ const transport=async(method,path,body)=>{
+   const r=await f.kalshi(method,path,body);
+   if(method==="POST"&&f.writes.length===1)f.setNextFill("2.00");
+   return r;
+ };
+ const args={...base,id:RULE_ID,prior:p,entry:e,mirrored:true,wagerCents:50,
+  anchorCents:500,marketFunds:async()=>({equityCents:500,cashCents:500,exchangeCashCents:500}),
+  requireFunded:true,now:()=>e.observedAt+1000};
+ // $0.50 affords one contract at the 33c upper bound plus fees.
+ const g=fake();g.setNextFill("0.00");
+ g.setBook({yes_dollars:[["0.69","200.00"]],no_dollars:[["0.30","200.00"]]});
+ const r=await enter({...args,kalshi:g.kalshi});
+ assert.equal(r.receipt.filled,"0.00");
+ assert.equal(r.timing.attempts,2);
+ assert.equal(g.writes.length,2);
+ assert.notEqual(g.writes[0].client_order_id,g.writes[1].client_order_id);
+ assert.equal(g.writes[0].price,g.writes[1].price);
+ assert.equal(g.writes[0].count,"1.00");
+ const h=fake();h.setNextFill("0.00");h.setBook({yes_dollars:[["0.69","200.00"]],no_dollars:[["0.30","200.00"]]});
+ const got=await enter({...args,wagerCents:100,kalshi:transport});
+ assert.equal(got.receipt.filled,"2.00");
+ assert.equal(got.timing.attempts,2);
+ const unknown=fake();unknown.setNextFill("0.00");
+ unknown.setBook({yes_dollars:[["0.69","200.00"]],no_dollars:[["0.30","200.00"]]});
+ await assert.rejects(enter({...args,kalshi:async(m,p,b)=>{
+   if(m==="POST"&&unknown.writes.length===1)throw Error("network write uncertain");
+   return unknown.kalshi(m,p,b);
+ }}),/network write uncertain/);
+ assert.equal(unknown.writes.length,1);
+});

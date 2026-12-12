@@ -7,7 +7,7 @@ import java.time.ZoneOffset
 /** BTC opposite-side continuation. Prices are cents; trade-print backtest
  * translated to executable two-sided book observations, not presumed fills. */
 internal object KalshiAdaptiveBtcStrategy {
-    const val VERSION = "btc-opposite70-daily30-target5-v1"
+    const val VERSION = "btc-opposite70-daily30-target5-tp60-v3"
     const val RULE_ID = 93
     const val LOOKBACK_MS = 180_000L
     const val HISTORY_WINDOW_MS = 360_000L
@@ -19,6 +19,16 @@ internal object KalshiAdaptiveBtcStrategy {
     fun stake(opening:Long):Long = KalshiDailyBtcStrategy.stake(opening)
     fun targetReached(opening:Long,balance:Long):Boolean =
         opening>0 && balance>=opening+(opening+19L)/20L
+    // Round the maximum daily loss down, not up. Budgeting the entire
+    // purchase cost protects against a completely worthless settlement.
+    fun lossFloor(opening:Long):Long = opening-opening/10L
+    fun lossReached(opening:Long,balance:Long):Boolean =
+        opening>0 && balance<=lossFloor(opening)
+    fun riskBudget(opening:Long,balance:Long,anchor:Long):Long {
+        if(opening<=0||balance<=0||anchor<=0)return 0L
+        val floor=maxOf(lossFloor(opening),(anchor+1L)/2L)
+        return minOf(stake(opening),(balance-floor).coerceAtLeast(0L))
+    }
     private fun twoSided(q:KalshiPatternCatalog.Quote) =
         q.yesBid>BigDecimal.ZERO && q.yesAsk<BigDecimal(100) && q.yesBid<q.yesAsk
     private fun mid(q:KalshiPatternCatalog.Quote,side:String):BigDecimal {
@@ -33,13 +43,13 @@ internal object KalshiAdaptiveBtcStrategy {
             !twoSided(prior)||!twoSided(q))return null
         val original=listOf("YES","NO").singleOrNull{side->
             val price=mid(q,side)
-            price>=BigDecimal(69)&&price<=BigDecimal(71)&&mid(prior,side)-price>=BigDecimal(10)
+            price.compareTo(BigDecimal(70))==0&&mid(prior,side)-price>=BigDecimal(10)
         }?:return null
         val side=if(original=="YES")"NO" else "YES"
         return KalshiPatternCatalog.Rule(RULE_ID,side=="NO",80,70,3,3,side,0,24,0,0,0,coins)
     }
     fun exit(bid:BigDecimal):String? = when {
-        bid>=BigDecimal(90)->"take_profit"
+        bid>=BigDecimal(60)->"take_profit"
         bid>BigDecimal.ZERO && bid<=BigDecimal(10)->"stop_loss"
         else->null
     }

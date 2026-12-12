@@ -22,9 +22,10 @@ class KalshiAdaptiveBtcStrategyTest {
         assertFalse(s.targetReached(8000L,8399L))
         assertTrue(s.targetReached(8000L,8400L))
         assertTrue(s.targetReached(8001L,8402L))
-        assertEquals("take_profit",s.exit(BigDecimal(90)))
+        assertEquals("take_profit",s.exit(BigDecimal(60)))
+        assertEquals("take_profit",s.exit(BigDecimal("60.1")))
         assertEquals("stop_loss",s.exit(BigDecimal(10)))
-        assertNull(s.exit(BigDecimal(89)))
+        assertNull(s.exit(BigDecimal("59.99")))
         assertNull(s.exit(BigDecimal.ZERO))
         assertEquals("2026-12-05",s.day(Instant.parse("2026-12-05T00:00:00Z")))
     }

@@ -26,14 +26,17 @@ internal class KalshiPhoneLedger(context: Context) :
             val anchor=sessionAnchor()
             val today=KalshiAdaptiveBtcStrategy.day()
             val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
-                check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2)!=0)
+                check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
             }
+            val priorLoss=saved.first==today&&KalshiAdaptiveBtcStrategy.lossReached(saved.second,previous)
+            if(priorLoss)db.execSQL("UPDATE daily_settings SET paused=2 WHERE id=1")
             db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=?,session_anchor=? WHERE id=1",
                 arrayOf(balance,10,if(anchor<=0||previous!=balance)balance else anchor))
             // Re-entering the same budget never resets the day or its profit latch.
             // An explicit changed balance can establish a new baseline only before the daily target.
-            if(saved.first!=today||saved.second<=0L||(!saved.third&&previous!=balance))
+            if(saved.first!=today||saved.second<=0L)
                 setDayStake(db,today,balance)
+            // Same-day budget edits cannot reset a loss/profit cutoff or its baseline.
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
     }
@@ -86,9 +89,21 @@ internal class KalshiPhoneLedger(context: Context) :
         }finally{db.endTransaction()}
     }
     @Synchronized fun sessionAnchor():Long=readableDatabase.rawQuery("SELECT session_anchor FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
+    @Synchronized fun dailyPauseReason(now:Instant=Instant.now()):String? =
+        readableDatabase.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
+            check(it.moveToFirst())
+            if(it.getString(0)!=KalshiAdaptiveBtcStrategy.day(now))null
+            else if(it.getInt(2)==2||KalshiAdaptiveBtcStrategy.lossReached(it.getLong(1),liveBalance()))"DAILY_LOSS_LIMIT_REACHED"
+            else if(it.getInt(2)==1||KalshiAdaptiveBtcStrategy.targetReached(it.getLong(1),liveBalance()))"DAILY_PROFIT_TARGET_REACHED"
+            else null
+        }
     @Synchronized fun dailyProfitReached(now:Instant=Instant.now()):Boolean =
-        readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
-            check(it.moveToFirst());it.getString(0)==KalshiAdaptiveBtcStrategy.day(now)&&it.getInt(1)!=0
+        dailyPauseReason(now)=="DAILY_PROFIT_TARGET_REACHED"
+    @Synchronized fun dailyRiskBudget(now:Instant=Instant.now()):Long =
+        readableDatabase.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
+            check(it.moveToFirst())
+            if(it.getString(0)!=KalshiAdaptiveBtcStrategy.day(now)||dailyPauseReason(now)!=null)0L
+            else KalshiAdaptiveBtcStrategy.riskBudget(it.getLong(1),liveBalance(),sessionAnchor())
         }
     /** Must execute in the same transaction as confirmed settlement, never on a quote or unconfirmed fill. */
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long){
@@ -98,7 +113,10 @@ internal class KalshiPhoneLedger(context: Context) :
         db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))
         if(ruleId==KalshiAdaptiveBtcStrategy.RULE_ID){
             val opening=db.rawQuery("SELECT opening_cents FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-            if(KalshiAdaptiveBtcStrategy.targetReached(opening,after)){
+            if(KalshiAdaptiveBtcStrategy.lossReached(opening,after)){
+                db.execSQL("UPDATE daily_settings SET paused=2 WHERE id=1")
+                log("DAILY_LOSS_LIMIT","openingCents=$opening balanceCents=$after; new entries paused until next UTC day")
+            }else if(KalshiAdaptiveBtcStrategy.targetReached(opening,after)){
                 db.execSQL("UPDATE daily_settings SET paused=1 WHERE id=1")
                 log("DAILY_PROFIT_TARGET","openingCents=$opening balanceCents=$after; new entries paused until next UTC day")
             }
@@ -401,8 +419,8 @@ internal class KalshiPhoneLedger(context: Context) :
         // The daily stake is rolled only while flat.
         refreshDailyStake()
         s=status()
-        if(dailyProfitReached()){pendingAccounting("DAILY_PROFIT_TARGET_REACHED");return null}
-        val available=minOf(s.wager,funds.cashCents,liveBalance())
+        dailyPauseReason()?.let{pendingAccounting(it);return null}
+        val available=minOf(s.wager,funds.cashCents,liveBalance(),dailyRiskBudget())
         if(available<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)return null
         return available
     }

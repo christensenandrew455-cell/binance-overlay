@@ -22,3 +22,12 @@ test("prefetch selects exactly the expected coin and close, never an expired or 
  a.equal(selectMarket({markets:[next]},"BTC",target,target),null);
  a.equal(selectMarket({markets:[next]},"BTC",undefined,now),null);
 });
+
+test("aligned prefetch crossing the quarter boundary is a harmless miss",()=>{
+ const {rolloverMiss}=require("../lib/kalshi-pattern-discovery");
+ const boundary=target-900000;
+ a.equal(rolloverMiss("BTC",target,boundary+1),true);
+ a.equal(rolloverMiss("BTC",target,boundary+10001),false);
+ a.equal(rolloverMiss("BTC",target+1,boundary+1),false);
+ a.equal(rolloverMiss("OTHER",target,boundary+1),false);
+});
