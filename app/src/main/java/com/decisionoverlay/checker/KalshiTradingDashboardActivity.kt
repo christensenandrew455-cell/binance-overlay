@@ -433,7 +433,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun showTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
-        panel.addView(label("Exact Kalshi CF Benchmarks Bitcoin index (BRTI), Nov 26–Dec 5, 2026 UTC, all 24 hours per day. 864,000 expected seconds. Missing observations are marked, not estimated.",16f))
+        panel.addView(label("Exact Kalshi CF Benchmarks Bitcoin index (BRTI), 100 complete UTC days, all 24 hours per day. 8,640,000 expected seconds. Missing observations are marked, not estimated.\n"+service.brtiRangeLabel(this),16f))
         val report=label(service.tickProgress(this),12f)
         report.setTextIsSelectable(true)
         panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(220)))
@@ -441,7 +441,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         panel.addView(stop)
         val download=button("DOWNLOAD CSV FILES"){downloadSecondFiles()}
         panel.addView(download)
-        val dialog=AlertDialog.Builder(this).setTitle("BTC SECOND BACKTEST").setView(panel).create()
+        val dialog=AlertDialog.Builder(this).setTitle("BTC 100-DAY SECOND BACKTEST").setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
                 if(!dialog.isShowing||isFinishing||isDestroyed)return
@@ -460,7 +460,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             hint="Vercel password";isSingleLine=true
         }
         AlertDialog.Builder(this).setTitle("Read-only index history")
-            .setMessage("Download BRTI for Nov 26–Dec 5, 2026 UTC. Your existing protected read-only session is required. No orders can be placed.")
+            .setMessage("Download BRTI for the most recent 100 complete UTC days (8,640,000 seconds, 2,400 hours). Saved days and complete hourly checkpoints are reused. Missing seconds are marked, not estimated. Your protected read-only session is required. No orders can be placed.")
             .setView(field).setNegativeButton("CANCEL",null).setPositiveButton("RUN"){_,_->
                 val password=field.text.toString();field.text.clear()
                 if(password.isBlank()||authorizingStart)return@setPositiveButton

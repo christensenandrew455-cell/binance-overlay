@@ -16,61 +16,130 @@ import kotlin.math.abs
 /** Read-only synchronized historical index / aggressive volume study. */
 internal object KalshiIndexVolumeHistory {
     const val SELECTOR="INDEX_VOLUME_FOUR_COIN"
-    const val BTC_SECOND_SELECTOR="BRTI_FIXED_SECONDS_20261126_20261205"
+    const val BTC_SECOND_SELECTOR="BRTI_LAST_100_COMPLETE_UTC_DAYS_V1"
     const val BTC_SECOND_HEADER="second_epoch,utc_timestamp,bitcoin_price_usd,status"
     const val BTC_SECOND_PREFIX="Kalshi-BRTI-1s-"
-    fun btcSecondRange():LongRange =
-        Instant.parse("2026-11-26T00:00:00Z").epochSecond..Instant.parse("2026-12-06T00:00:00Z").epochSecond
+    const val BTC_DAYS=100
+    const val DAY_SECONDS=86400L
+    const val EXPECTED_SECONDS=BTC_DAYS*86400
+    const val EXPECTED_HOURS=BTC_DAYS*24
+    // Last endpoint is exclusive. Never request the current incomplete UTC day.
+    fun btcSecondRange(now:Instant=Instant.now()):LongRange {
+        val end=Math.floorDiv(now.epochSecond,DAY_SECONDS)*DAY_SECONDS
+        return (end-BTC_DAYS*DAY_SECONDS)..end
+    }
+    fun btcDateRange(first:Long,last:Long):String =
+        "${Instant.ofEpochSecond(first).atOffset(ZoneOffset.UTC).toLocalDate()} to ${Instant.ofEpochSecond(last-1).atOffset(ZoneOffset.UTC).toLocalDate()} UTC"
+    fun btcFileName(day:Long):String =
+        BTC_SECOND_PREFIX+Instant.ofEpochSecond(day).atOffset(ZoneOffset.UTC).toLocalDate()+".csv"
+    fun btcFiles(directory:File,first:Long,last:Long):List<File> =
+        (first until last step DAY_SECONDS).map{File(directory,btcFileName(it))}.filter{it.isFile&&it.length()>BTC_SECOND_HEADER.length}
 
-    /** Fixed UTC range, upper endpoint excluded. Only the actual BRTI observations
-     * at exact second boundaries are accepted; gaps are explicit, never interpolated. */
+    /** Load only an exact, ordered UTC day; malformed snapshots are not trusted.
+     * An explicitly MISSING price is allowed and its hour can be requested again. */
+    internal fun loadBtcDay(file:File,day:Long,prices:DoubleArray,cancel:()->Boolean):Boolean {
+        require(prices.size==86400)
+        prices.fill(Double.NaN)
+        val valid=try{
+            file.isFile&&file.bufferedReader().use{reader->
+                if(reader.readLine()!=BTC_SECOND_HEADER)return@use false
+                for(i in prices.indices){
+                    if(i%1024==0)check(cancel)
+                    val fields=reader.readLine()?.split(',')?:return@use false
+                    if(fields.size!=4||fields[0].toLongOrNull()!=day+i||
+                        fields[1]!=Instant.ofEpochSecond(day+i).toString())return@use false
+                    when(fields[3]){
+                        "OK"->{
+                            val value=fields[2].toDoubleOrNull()?:return@use false
+                            if(!value.isFinite()||value<=0)return@use false
+                            prices[i]=value
+                        }
+                        "MISSING"->if(fields[2].isNotEmpty())return@use false
+                        else->return@use false
+                    }
+                }
+                reader.readLine()==null
+            }
+        }catch(e:IOException){false}
+        if(!valid)prices.fill(Double.NaN)
+        return valid
+    }
+    private fun completeHour(prices:DoubleArray,offset:Int):Boolean =
+        (offset until offset+3600).all{prices[it].isFinite()&&prices[it]>0}
+    private fun loadHourCheckpoint(file:File,hour:Long,prices:DoubleArray,offset:Int):Boolean {
+        if(!file.isFile)return false
+        return try{
+            val values=java.io.DataInputStream(file.inputStream().buffered()).use{input->
+                if(input.readLong()!=hour)return false
+                val a=DoubleArray(3600){input.readDouble()}
+                if(input.read()!=-1||a.any{!it.isFinite()||it<=0})return false
+                a
+            }
+            values.copyInto(prices,offset);true
+        }catch(e:IOException){false}
+    }
+    private fun saveHourCheckpoint(file:File,hour:Long,prices:DoubleArray,offset:Int) {
+        val tmp=File(file.parentFile,file.name+".tmp")
+        try{
+            java.io.DataOutputStream(tmp.outputStream().buffered()).use{out->
+                out.writeLong(hour)
+                for(i in offset until offset+3600)out.writeDouble(prices[i])
+            }
+            check(tmp.renameTo(file)){"Could not publish BRTI hour checkpoint"}
+        }finally{tmp.delete()}
+    }
+
+    /** 100 complete UTC days, one daily CSV at a time. Actual BRTI observations
+     * only. Persist complete hourly downloads; never invent or interpolate prices. */
     fun exportBtcSeconds(first:Long,last:Long,directory:File,cancel:()->Boolean,progress:(String)->Unit):String {
-        require(first==btcSecondRange().first && last==btcSecondRange().last)
+        require(first%DAY_SECONDS==0L&&last%DAY_SECONDS==0L&&last-first==BTC_DAYS*DAY_SECONDS&&last<=btcSecondRange().last)
         require(directory.isDirectory||directory.mkdirs())
+        val checkpoints=File(directory,"hour-checkpoints")
+        require(checkpoints.isDirectory||checkpoints.mkdirs())
         val workers=java.util.concurrent.Executors.newFixedThreadPool(PARALLEL_REQUESTS)
         val aborted=java.util.concurrent.atomic.AtomicBoolean(false)
         val stopped={cancel()||aborted.get()||Thread.currentThread().isInterrupted}
         var totalValid=0
         var hoursDone=0
         try {
-            for(day in first until last step 86400L) {
+            for(day in first until last step DAY_SECONDS) {
                 check(stopped)
                 val date=Instant.ofEpochSecond(day).atOffset(ZoneOffset.UTC).toLocalDate().toString()
-                val file=File(directory,BTC_SECOND_PREFIX+date+".csv")
+                val file=File(directory,btcFileName(day))
                 val price=DoubleArray(86400){Double.NaN}
-                // Resume a fully validated completed UTC day without requesting it again.
-                val cached=runCatching {
-                    if(!file.isFile)false else file.bufferedReader().use { reader ->
-                        if(reader.readLine()!=BTC_SECOND_HEADER)false else {
-                            var i=0
-                            var valid=true
-                            while(i<86400){
-                                if(i%1024==0)check(stopped)
-                                val fields=reader.readLine()?.split(',')?:break
-                                if(fields.size!=4||fields[0].toLongOrNull()!=day+i||
-                                    fields[1]!=Instant.ofEpochSecond(day+i).toString()||
-                                    fields[3]!="OK"||fields[2].toDoubleOrNull()?.let{it.isFinite()&&it>0}!=true){valid=false;break}
-                                i++
-                            }
-                            valid&&i==86400&&reader.readLine()==null
-                        }
-                    }
-                }.getOrDefault(false)
-                check(stopped)
-                if(cached){
-                    totalValid+=86400;hoursDone+=24
-                    progress("BRTI: $hoursDone/240 hours • $date cached; $totalValid/864000 valid seconds")
+                val dayAlreadyComplete=loadBtcDay(file,day,price,stopped)&&price.all{it.isFinite()}
+                val todo=ArrayList<Long>()
+                for(hour in day until day+DAY_SECONDS step 3600L){
+                    val offset=(hour-day).toInt()
+                    val cache=File(checkpoints,"$hour.bin")
+                    if(completeHour(price,offset)||loadHourCheckpoint(cache,hour,price,offset))hoursDone++
+                    else todo.add(hour)
+                }
+                if(dayAlreadyComplete){
+                    totalValid+=86400
+                    for(hour in day until day+DAY_SECONDS step 3600L)File(checkpoints,"$hour.bin").delete()
+                    progress("BRTI: $hoursDone/$EXPECTED_HOURS hours • $date cached; $totalValid/$EXPECTED_SECONDS valid seconds")
                     continue
                 }
                 val completed=java.util.concurrent.ExecutorCompletionService<Boolean>(workers)
-                for(hour in day until day+86400L step 3600L)
-                    completed.submit(java.util.concurrent.Callable{indexHour("BRTI",hour,day,price,stopped)})
-                repeat(24){
+                for(hour in todo)completed.submit(java.util.concurrent.Callable{
+                    val offset=(hour-day).toInt()
+                    // Replace the entire incomplete hour, never merge conflicting observations.
+                    val downloaded=DoubleArray(86400){Double.NaN}
+                    indexHour("BRTI",hour,day,downloaded,stopped)
+                    check(stopped)
+                    if(completeHour(downloaded,offset))saveHourCheckpoint(File(checkpoints,"$hour.bin"),hour,downloaded,offset)
+                    // Keep previously verified observations if the replacement is unavailable.
+                    if((offset until offset+3600).any{downloaded[it].isFinite()})
+                        downloaded.copyInto(price,offset,offset,offset+3600)
+                    true
+                })
+                repeat(todo.size){
                     var f:java.util.concurrent.Future<Boolean>?=null
                     while(f==null){check(stopped);f=completed.poll(250,TimeUnit.MILLISECONDS)}
                     try{f!!.get()}catch(e:java.util.concurrent.ExecutionException){throw (e.cause?:e)}
                     hoursDone++
-                    progress("BRTI: $hoursDone/240 hours • $date • exact one-second USD index")
+                    progress("BRTI: $hoursDone/$EXPECTED_HOURS hours processed • $date • exact one-second USD index")
                 }
                 val valid=price.count{it.isFinite()}
                 val tmp=File(directory,file.name+".tmp")
@@ -87,16 +156,18 @@ internal object KalshiIndexVolumeHistory {
                     check(stopped)
                     check(tmp.renameTo(file)){"Could not publish BRTI day"}
                 }finally{tmp.delete()}
+                // Complete hours now also live in the published CSV.
+                for(hour in day until day+DAY_SECONDS step 3600L)File(checkpoints,"$hour.bin").delete()
                 totalValid+=valid
-                progress("BRTI: $hoursDone/240 hours • $date saved; $totalValid/864000 valid seconds")
+                progress("BRTI: $hoursDone/$EXPECTED_HOURS hours processed • $date saved; $totalValid/$EXPECTED_SECONDS valid seconds")
             }
         }finally{
             aborted.set(true)
             workers.shutdownNow()
             workers.awaitTermination(120,TimeUnit.SECONDS)
         }
-        val missing=864000-totalValid
-        return "BRTI export ${if(missing==0)"complete" else "INCOMPLETE"}: $totalValid/864000 actual seconds; $missing missing. Nov 26–Dec 5 UTC (10 daily CSVs). Download CSV files. Missing values are not filled."
+        val missing=EXPECTED_SECONDS-totalValid
+        return "BRTI export ${if(missing==0)"complete" else "INCOMPLETE"}: $totalValid/$EXPECTED_SECONDS actual seconds; $missing missing. ${btcDateRange(first,last)} ($BTC_DAYS daily CSVs). Download CSV files. Missing values are not filled; run BACKTEST again to retry missing hours."
     }
     const val TITLE="BTC/ETH/SOL/XRP 10-day index and volume study"
     fun closes(now:Instant):LongRange=TenDayCoins.closes(now)
