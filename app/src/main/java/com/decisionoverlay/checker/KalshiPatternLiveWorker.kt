@@ -42,7 +42,7 @@ internal class KalshiPatternLiveWorker(
         val eligible=candidates.filter{it.close==earliest}
         val current=liveStream
         if(current!=null&&(current.closed||current.markets.map{it.ticker}.toSet()!=eligible.map{it.ticker}.toSet())){
-            val failed=current.closed&&eligible.isNotEmpty()
+            val failed=current.closed&&eligible.isNotEmpty()&&current.failure!="STREAM_ROTATE"
             ledger.log("PATTERN_STREAM_END","reason="+(current.failure?:"MARKET_ROLL_OR_EXPOSURE"))
             closeLiveStream()
             if(failed){
@@ -129,7 +129,7 @@ internal class KalshiPatternLiveWorker(
     }
     private fun temporaryRead(e:Exception)=KalshiPositionSafety.mayRetryRead(errorCode(e),e is java.io.IOException)
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
-    private fun entryAllowed()=active()&&!ledger.dailyProfitReached()&&api.canOpenNewPosition()
+    private fun entryAllowed()=active()&&ledger.dailyPauseReason()==null&&api.canOpenNewPosition()
     private var adaptiveTicker=""
     private val adaptiveHistory=java.util.TreeMap<Long,KalshiPhoneApi.PatternSample>()
     private fun captureAdaptive(){
@@ -192,13 +192,16 @@ internal class KalshiPatternLiveWorker(
         }
         // Prepare next-quarter identities throughout the current market, using
         // the same paced read path. Never use future market quotes early.
-        val nextClose=(now/900_000L+2L)*900_000L
+        val freshNow=System.currentTimeMillis()
+        if(900_000L-freshNow%900_000L<=5000L)return
+        val nextClose=(freshNow/900_000L+2L)*900_000L
         if(prefetchClose!=nextClose){prefetchClose=nextClose;prefetched.clear()}
         val nextCoin=KalshiDailyBtcStrategy.coins.firstOrNull{
             upcoming[it]?.close?.toEpochMilli()!=nextClose &&
                 now-(prefetched[it]?:0L)>=60_000L
         }?:return
         prefetched[nextCoin]=now
+        if(System.currentTimeMillis()/900_000L!=freshNow/900_000L)return
         val m=api.patternCurrentMarket(nextCoin,nextClose)
         if(m!=null && m.close.toEpochMilli()==nextClose && Instant.now().isBefore(m.close.minusSeconds(900))){
             upcoming[nextCoin]=m
@@ -327,7 +330,7 @@ internal class KalshiPatternLiveWorker(
         val equity=s.equity?:return 0L
         val cash=s.cash?:return 0L
         if(wager==null||s.anchor<=0L||equity<=s.anchor/2L||!entryAllowed())return 0L
-        return minOf(s.wager,cash,ledger.liveBalance()).takeIf{it>=KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS}?:0L
+        return minOf(s.wager,cash,ledger.liveBalance(),ledger.dailyRiskBudget()).takeIf{it>=KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS}?:0L
     }
     private fun needsFunding(m:KalshiPhoneApi.PatternMarket):Boolean {
         val budget=desiredBudget()
@@ -436,7 +439,7 @@ internal class KalshiPatternLiveWorker(
         try {
             if(!entryAllowed()){ledger.patternNoFill(m.ticker,"STOPPED_BEFORE_SEND");return}
             val receipt=api.patternBuy(rule,prior,entry,state.anchor,budget)
-            ledger.log("PATTERN_ENTRY_RECEIPT","market=${m.ticker} order=${receipt.orderId} requested=${receipt.requested} filled=${receipt.filled}")
+            ledger.log("PATTERN_ENTRY_RECEIPT","market=${m.ticker} order=${receipt.orderId} requested=${receipt.requested} filled=${receipt.filled} attempts=${receipt.entryAttempts}")
             ledger.log("PATTERN_ORDER_BUDGET","market=${m.ticker} budgetCents=${receipt.budgetCents} equityCents=${receipt.equityCents} cashCents=${receipt.cashCents} shardCashCents=${receipt.exchangeCashCents} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){ledger.patternNoFill(m.ticker,"IOC_NO_FILL");return}
             ledger.patternReceiptRecorded(m.ticker,receipt)
@@ -640,7 +643,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC opposite side; final 3m; original near 70c and down >=10c over 3m; TP 90c; SL 10c; 30% daily stake; +5% daily realized target; UTC reset; 24h; 250ms monitor")
+        ledger.log("PATTERN_LIVE","BTC opposite side; final 3m; original midpoint exactly 70c and down >=10c over 3m; TP 90c; SL 10c; 30% daily stake ceiling; +5% profit/-10% daily risk; UTC reset; 24h; 250ms monitor")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         try {
@@ -669,9 +672,10 @@ internal class KalshiPatternLiveWorker(
                     fundedShards.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
                     if(active())ledger.pendingAccounting("TRADING_ACTIVE")
                 }
-                if(!exposure()&&ledger.dailyProfitReached()){
+                val dailyPause=ledger.dailyPauseReason()
+                if(!exposure()&&dailyPause!=null){
                     closeLiveStream()
-                    if(active())ledger.pendingAccounting("DAILY_PROFIT_TARGET_REACHED")
+                    if(active())ledger.pendingAccounting(dailyPause)
                     sleep(1000L);continue
                 }
                 if(!exposure())maintainLiveStream(now)

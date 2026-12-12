@@ -10,3 +10,8 @@
 
 ## Authorization
 The existing server password session lasts 24 hours. The app stops opening new positions at least 20 minutes before expiry and asks the user to reauthorize once flat. This is not unattended indefinite trading. Authentication is not weakened and the password is not stored. A process kill, session expiry, loss of network, illiquid book, or unresolved position can still prevent timely exits. 
+
+## Live incident fixes (v2)
+The original live midpoint range 69–71c produced more and worse trades than the exact-price historical proxy. Rule 93 now requires exactly 70c midpoint (not a trade-print equivalent), and still uses a 2c execution cushion on the opposite ask. This is not a validated live edge.
+The 30% daily allocation is a ceiling; actual all-in order budget is limited to the remaining 10% of opening UTC-day balance at risk, and the remaining session 50% floor. This deliberately reduces initial allocation to at most 10%. A losing day or insufficient whole-contract risk budget blocks further entries; the daily baseline is not reset by editing the budget. A 5% daily profit target remains.
+One zero-fill IOC may be retried using the same original price cap and fresh book/risk checks, within 4 seconds of the original signal. Partial fills and ambiguous writes are never retried. Quarter-boundary prefetch races are handled as normal misses. Normal stream rotation reconnects without failure backoff. No alternative profit target or trailing exit is enabled: historical proxy tests did not support them.

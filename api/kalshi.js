@@ -341,7 +341,10 @@ module.exports=async function handler(req,res){
       const now=Date.now();
       const target=body.nextCloseMs;
       const path=discovery.marketPath(body.coin,target,now);
-      if(!path)return reject(res,400,"INVALID_PATTERN_DISCOVERY_WINDOW");
+      if(!path){
+        if(discovery.rolloverMiss(body.coin,target,now))return res.status(200).json({market:null,reason:"DISCOVERY_ROLLOVER"});
+        return reject(res,400,"INVALID_PATTERN_DISCOVERY_WINDOW");
+      }
       const r=await kalshi("GET",path);
       const m=discovery.selectMarket(r,body.coin,target,Date.now());
       if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return res.status(200).json({market:null});
@@ -474,7 +477,7 @@ module.exports=async function handler(req,res){
         const record=await gateway.enter({kalshi,marketFunds:readFastFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
         console.info("PATTERN_ENTRY_TIMING",JSON.stringify({ticker:entry.ticker,serverMs:Date.now()-started,preflight:record.preflight,timing:record.timing}));
-        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,token:patternProof(req,"receipt",record)});
+        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,entryAttempts:record.timing.attempts,token:patternProof(req,"receipt",record)});
       }
       const position=readPatternProof(req,body.position,"receipt");
       if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");
