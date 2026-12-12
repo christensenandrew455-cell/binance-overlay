@@ -7,7 +7,7 @@ import java.time.ZoneOffset
 /** BTC opposite-side continuation. Prices are cents; trade-print backtest
  * translated to executable two-sided book observations, not presumed fills. */
 internal object KalshiAdaptiveBtcStrategy {
-    const val VERSION = "btc-opposite70-daily30-target5-v2"
+    const val VERSION = "btc-opposite70-daily30-target5-tp60-v3"
     const val RULE_ID = 93
     const val LOOKBACK_MS = 180_000L
     const val HISTORY_WINDOW_MS = 360_000L
@@ -49,7 +49,7 @@ internal object KalshiAdaptiveBtcStrategy {
         return KalshiPatternCatalog.Rule(RULE_ID,side=="NO",80,70,3,3,side,0,24,0,0,0,coins)
     }
     fun exit(bid:BigDecimal):String? = when {
-        bid>=BigDecimal(90)->"take_profit"
+        bid>=BigDecimal(60)->"take_profit"
         bid>BigDecimal.ZERO && bid<=BigDecimal(10)->"stop_loss"
         else->null
     }

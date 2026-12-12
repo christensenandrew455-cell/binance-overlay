@@ -173,7 +173,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             if(ledger.liveBalance()>0)setText(BigDecimal(ledger.liveBalance()).movePointLeft(2).toPlainString())
         }
         layout.addView(label("Session balance ($)",14f));layout.addView(balanceInput)
-        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses up to 30% of the opening UTC-day trading balance, capped by the remaining 10% daily loss budget and cash. BTC opposite-side strategy; 90¢ take profit, 10¢ stop. Pause at +5% profit or -10% loss, until next UTC day. Small balances may not afford one contract.")
+        AlertDialog.Builder(this).setTitle("Session budget").setMessage("Each trade uses up to 30% of the opening UTC-day trading balance, capped by the remaining 10% daily loss budget and cash. BTC opposite-side strategy; 60¢ take profit, 10¢ stop. Pause at +5% profit or -10% loss, until next UTC day. Small balances may not afford one contract.")
             .setView(layout).setNegativeButton("Cancel",null)
             .setPositiveButton("Save"){_,_->
                 val result=runCatching{
@@ -724,7 +724,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val target=minOf(ledger.dailyStake(),ledger.dailyRiskBudget(),manual)
         wager.text="MAX TRADE AMOUNT  "+(if(manual>0)money(target) else "—")+
             (if(manual>0 && target<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)" · BELOW WHOLE-CONTRACT ORDER COST" else "")
-        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  UP TO 30% DAILY · +5% TARGET · -10% RISK LIMIT · 90¢ TP · 10¢ SL"
+        liveSettingsLabel.text="TRADING BALANCE  "+(if(manual>0)money(manual) else "SET REQUIRED")+"  ·  UP TO 30% DAILY · +5% TARGET · -10% RISK LIMIT · 60¢ TP · 10¢ SL"
         liveSettingsButton.isEnabled=!s.active&&!KalshiPhoneTradingService.isWorkerRunning()&&!authorizingStart&&!ledger.hasUnresolvedPattern()
         startButton.isEnabled=!KalshiPhoneTradingService.isWorkerRunning()&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!KalshiOvernightBacktestService.running()
         stopButton.isEnabled=true

@@ -643,7 +643,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC opposite side; final 3m; original midpoint exactly 70c and down >=10c over 3m; TP 90c; SL 10c; 30% daily stake ceiling; +5% profit/-10% daily risk; UTC reset; 24h; 250ms monitor")
+        ledger.log("PATTERN_LIVE","BTC opposite side; final 3m; original midpoint exactly 70c and down >=10c over 3m; TP 60c; SL 10c; 30% daily stake ceiling; +5% profit/-10% daily risk; UTC reset; 24h; 250ms monitor")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         try {
