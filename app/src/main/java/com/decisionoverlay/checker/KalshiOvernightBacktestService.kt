@@ -31,7 +31,23 @@ class KalshiOvernightBacktestService:Service(){
         @Volatile private var tickMode=false
         fun runningTicks()=running()&&tickMode
         fun tickFile(context:Context):File?=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("tick_file",null)?.let{File(context.filesDir,it)}?.takeIf{it.isFile}
-        fun secondFiles(context:Context):List<File> = context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("second_directory",null)?.let{KalshiTickHistory.secondFiles(File(context.filesDir,it))}?:emptyList()
+        fun secondFiles(context:Context):List<File> {
+            val prefs=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE)
+            val name=prefs.getString("second_directory",null)?:return emptyList()
+            val directory=File(context.filesDir,name)
+            val first=prefs.getLong("brti_first",0L)
+            val last=prefs.getLong("brti_last",0L)
+            return if(name=="kalshi-brti-20261126-20261205"&&last-first==KalshiIndexVolumeHistory.BTC_DAYS*KalshiIndexVolumeHistory.DAY_SECONDS)
+                KalshiIndexVolumeHistory.btcFiles(directory,first,last)
+            else KalshiTickHistory.secondFiles(directory)
+        }
+        fun brtiRangeLabel(context:Context):String {
+            val prefs=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE)
+            val first=prefs.getLong("brti_first",0L);val last=prefs.getLong("brti_last",0L)
+            return if(last-first==KalshiIndexVolumeHistory.BTC_DAYS*KalshiIndexVolumeHistory.DAY_SECONDS)
+                KalshiIndexVolumeHistory.btcDateRange(first,last)
+            else "Most recent 100 complete UTC days"
+        }
         fun tickProgress(context:Context)=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("tick_progress","Ready to collect raw executed trades").orEmpty()
         fun runningFlow()=running()&&flowMode
         fun running()=active!=null
@@ -128,10 +144,13 @@ class KalshiOvernightBacktestService:Service(){
                 if(ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())error("Live trader is active")
                 if(cancelled.get())error("BACKTEST_CANCELLED")
                 if(series==KalshiIndexVolumeHistory.BTC_SECOND_SELECTOR){
+                    // Reuse the existing BRTI cache directory (legacy internal name)
+                    // so the previous ten-day export is not downloaded again.
                     val name="kalshi-brti-20261126-20261205"
                     val directory=File(filesDir,name)
                     check(directory.isDirectory||directory.mkdirs()){"Cannot create index directory"}
-                    check(getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("second_directory",name).commit()){"Cannot save index directory"}
+                    check(getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString("second_directory",name)
+                        .putLong("brti_first",first).putLong("brti_last",last).commit()){"Cannot save index directory"}
                     phase="BRTI hourly index download"
                     finalStatus=KalshiIndexVolumeHistory.exportBtcSeconds(first,last,directory,{cancelled.get()||KalshiPhoneTradingService.isWorkerRunning()||ledger.status().active}){text->
                         setProgress(this,text)
