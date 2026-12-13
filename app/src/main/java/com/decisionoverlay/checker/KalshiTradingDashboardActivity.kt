@@ -497,11 +497,47 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun downloadSecondFiles(){
-        val files=KalshiOvernightBacktestService.secondFiles(this)
-        if(files.isEmpty()){Toast.makeText(this,"No Bitcoin data saved yet",Toast.LENGTH_SHORT).show();return}
-        saveCombinedBrti(files.map{file->BrtiCsvMerge.Source(file.name){file.inputStream()}})
+        if(KalshiOvernightBacktestService.runningTicks()){
+            Toast.makeText(this,"Finish or stop the backtest first",Toast.LENGTH_SHORT).show();return
+        }
+        val source=KalshiOvernightBacktestService.brtiFile(this)
+        if(source==null){Toast.makeText(this,"Run Backtest to prepare the single CSV",Toast.LENGTH_SHORT).show();return}
+        if(mergeBusy)return
+        mergeBusy=true
+        Thread({
+            val saved=runCatching{
+                val filename=source.name
+                if(Build.VERSION.SDK_INT>=29){
+                    val values=android.content.ContentValues().apply{
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
+                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
+                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS)
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                    }
+                    val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)
+                        ?:error("Cannot create download")
+                    try{
+                        (contentResolver.openOutputStream(uri)?:error("Cannot open download")).use{out->
+                            source.inputStream().use{it.copyTo(out,256*1024)}
+                        }
+                        check(contentResolver.update(uri,android.content.ContentValues().apply{
+                            put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)
+                        },null,null)>0){"Cannot publish download"}
+                    }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+                    "Downloads/"+filename
+                }else{
+                    val dir=getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir
+                    source.copyTo(java.io.File(dir,filename),overwrite=true).absolutePath
+                }
+            }
+            runOnUiThread{
+                mergeBusy=false
+                Toast.makeText(this,saved.fold({"Saved: "+it},{"Download failed: "+it.message}),Toast.LENGTH_LONG).show()
+            }
+        },"BrtiSingleCsvDownload").start()
     }
     private fun startTickBacktest(){
+        if(mergeBusy){Toast.makeText(this,"Wait for the current file operation to finish",Toast.LENGTH_SHORT).show();return}
         val service=KalshiOvernightBacktestService.Companion
         if(service.runningTicks()){showTickBacktest();return}
         if(!unlocked||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning()||service.running()||authorizingStart){
@@ -519,7 +555,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(220)))
         val stop=button("STOP BACKTEST"){if(service.runningTicks())service.cancel()}
         panel.addView(stop)
-        val download=button("DOWNLOAD COMBINED CSV"){downloadSecondFiles()}
+        val download=button("DOWNLOAD"){downloadSecondFiles()}
         panel.addView(download)
         panel.addView(button("MERGE EXISTING FILES"){showMergeFiles()})
         val dialog=AlertDialog.Builder(this).setTitle("BTC 100-DAY SECOND BACKTEST").setView(panel).create()
@@ -528,7 +564,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 if(!dialog.isShowing||isFinishing||isDestroyed)return
                 report.text=service.tickProgress(this@KalshiTradingDashboardActivity)
                 stop.isEnabled=service.runningTicks()
-                download.isEnabled=service.secondFiles(this@KalshiTradingDashboardActivity).isNotEmpty()
+                download.isEnabled=!service.runningTicks()&&!mergeBusy&&service.brtiFile(this@KalshiTradingDashboardActivity)!=null
                 handler.postDelayed(this,500)
             }
         }
@@ -541,7 +577,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             hint="Vercel password";isSingleLine=true
         }
         AlertDialog.Builder(this).setTitle("Read-only index history")
-            .setMessage("Download BRTI for the most recent 100 complete UTC days (8,640,000 seconds, 2,400 hours). Saved days and complete hourly checkpoints are reused. Missing seconds are marked, not estimated. Your protected read-only session is required. No orders can be placed.")
+            .setMessage("Download BRTI for the most recent 100 complete UTC days (8,640,000 seconds, 2,400 hours). Data is written directly to one CSV as each hour finishes. Previously saved data is reused. Missing seconds are marked, not estimated. Your protected read-only session is required. No orders can be placed.")
             .setView(field).setNegativeButton("CANCEL",null).setPositiveButton("RUN"){_,_->
                 val password=field.text.toString();field.text.clear()
                 if(password.isBlank()||authorizingStart)return@setPositiveButton

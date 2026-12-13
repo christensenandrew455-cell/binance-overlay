@@ -31,15 +31,20 @@ class KalshiOvernightBacktestService:Service(){
         @Volatile private var tickMode=false
         fun runningTicks()=running()&&tickMode
         fun tickFile(context:Context):File?=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getString("tick_file",null)?.let{File(context.filesDir,it)}?.takeIf{it.isFile}
+        fun brtiFile(context:Context):File? {
+            val prefs=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE)
+            val name=prefs.getString("second_directory",null)?:return null
+            val first=prefs.getLong("brti_first",0L)
+            val last=prefs.getLong("brti_last",0L)
+            if(name!="kalshi-brti-20261126-20261205"||last-first!=KalshiIndexVolumeHistory.BTC_DAYS*KalshiIndexVolumeHistory.DAY_SECONDS)return null
+            return KalshiIndexVolumeHistory.btcCombinedFile(File(context.filesDir,name),first,last)
+                .takeIf{it.isFile&&it.length()>KalshiIndexVolumeHistory.BTC_SECOND_HEADER.length+1L}
+        }
         fun secondFiles(context:Context):List<File> {
             val prefs=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE)
             val name=prefs.getString("second_directory",null)?:return emptyList()
-            val directory=File(context.filesDir,name)
-            val first=prefs.getLong("brti_first",0L)
-            val last=prefs.getLong("brti_last",0L)
-            return if(name=="kalshi-brti-20261126-20261205"&&last-first==KalshiIndexVolumeHistory.BTC_DAYS*KalshiIndexVolumeHistory.DAY_SECONDS)
-                KalshiIndexVolumeHistory.btcFiles(directory,first,last)
-            else KalshiTickHistory.secondFiles(directory)
+            return if(name=="kalshi-brti-20261126-20261205")listOfNotNull(brtiFile(context))
+                else KalshiTickHistory.secondFiles(File(context.filesDir,name))
         }
         fun brtiRangeLabel(context:Context):String {
             val prefs=context.getSharedPreferences(PREFS,Context.MODE_PRIVATE)
