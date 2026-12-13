@@ -66,6 +66,35 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private val ledger by lazy {KalshiPhoneLedger(this)}
     private val permission=registerForActivityResult(
         ActivityResultContracts.RequestPermission()) {}
+    private var mergeBusy=false
+    private val selectedMergeFiles=linkedSetOf<android.net.Uri>()
+    private var mergeSelectionLabel:TextView?=null
+    private val mergeFilesPicker=registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()){uris->
+        selectedMergeFiles.addAll(uris)
+        refreshMergeSelection()
+    }
+    private val mergeFolderPicker=registerForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
+        if(uri!=null){
+            val found=runCatching{
+                val parent=android.provider.DocumentsContract.getTreeDocumentId(uri)
+                val children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(uri,parent)
+                val projection=arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val result=ArrayList<android.net.Uri>()
+                contentResolver.query(children,projection,null,null,null)?.use{cursor->
+                    while(cursor.moveToNext()){
+                        val name=cursor.getString(1).orEmpty()
+                        if(name.startsWith("Kalshi-BRTI-1s-",ignoreCase=true)&&name.endsWith(".csv",ignoreCase=true))
+                            result.add(android.provider.DocumentsContract.buildDocumentUriUsingTree(uri,cursor.getString(0)))
+                    }
+                } ?: error("Cannot read folder")
+                result
+            }
+            found.onSuccess{selectedMergeFiles.addAll(it);refreshMergeSelection()
+                if(it.isEmpty())Toast.makeText(this,"No BRTI daily CSVs found in this folder",Toast.LENGTH_LONG).show()
+            }.onFailure{Toast.makeText(this,"Cannot read folder: "+it.message,Toast.LENGTH_LONG).show()}
+        }
+    }
     private val refreshTimer=object:Runnable {
         override fun run() {
             if(unlocked){
@@ -385,41 +414,92 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         },"KalshiBacktestDownload").start()
     }
 
+    private fun refreshMergeSelection(){
+        mergeSelectionLabel?.text="${selectedMergeFiles.size} CSV files selected"
+    }
+
+    private fun showMergeFiles(){
+        if(mergeBusy){Toast.makeText(this,"A CSV merge is already running",Toast.LENGTH_SHORT).show();return}
+        val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(12))}
+        panel.addView(label("Add your existing BRTI CSV files or their folder. Files are sorted by UTC timestamps, with no app-imposed count or size limit. No network download is needed.",16f))
+        mergeSelectionLabel=label("",14f).also{panel.addView(it)}
+        refreshMergeSelection()
+        panel.addView(button("ADD FILES"){mergeFilesPicker.launch(arrayOf("*/*"))})
+        panel.addView(button("ADD FOLDER"){mergeFolderPicker.launch(null)})
+        panel.addView(button("CLEAR SELECTION"){selectedMergeFiles.clear();refreshMergeSelection()})
+        val dialog=AlertDialog.Builder(this).setTitle("MERGE BTC CSV FILES").setView(panel).setNegativeButton("CLOSE",null).create()
+        panel.addView(button("MERGE"){
+            if(selectedMergeFiles.isEmpty()){
+                Toast.makeText(this,"Add CSV files first",Toast.LENGTH_SHORT).show()
+            }else{
+                val sources=selectedMergeFiles.map{uri->
+                    BrtiCsvMerge.Source(uri.lastPathSegment?:"CSV"){
+                        contentResolver.openInputStream(uri)?:error("Cannot open selected CSV")
+                    }
+                }
+                dialog.dismiss()
+                saveCombinedBrti(sources)
+            }
+        })
+        dialog.setOnDismissListener{mergeSelectionLabel=null}
+        dialog.show()
+    }
+
+    private fun saveCombinedBrti(sources:List<BrtiCsvMerge.Source>){
+        if(mergeBusy)return
+        mergeBusy=true
+        val progress=label("Preparing CSV merge…",14f)
+        val dialog=AlertDialog.Builder(this).setTitle("MERGING BTC CSV FILES").setView(progress).setCancelable(false).create()
+        dialog.show()
+        val filename="Kalshi-BRTI-Combined-"+System.currentTimeMillis()+".csv"
+        Thread({
+            val result=runCatching{
+                val update:(String)->Unit={message->runOnUiThread{if(!isDestroyed)progress.text=message}}
+                val scratch=java.io.File(cacheDir,"brti-csv-merge")
+                if(Build.VERSION.SDK_INT>=29){
+                    val values=android.content.ContentValues().apply{
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
+                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
+                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS)
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                    }
+                    val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)
+                        ?:error("Cannot create combined CSV")
+                    try{
+                        val summary=(contentResolver.openOutputStream(uri)?:error("Cannot open output")).use{
+                            BrtiCsvMerge.merge(sources,scratch,it,update)
+                        }
+                        check(contentResolver.update(uri,android.content.ContentValues().apply{
+                            put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)
+                        },null,null)>0){"Cannot publish combined CSV"}
+                        "Downloads/"+filename to summary
+                    }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+                }else{
+                    val dir=getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir
+                    val file=java.io.File(dir,filename)
+                    try{
+                        val summary=file.outputStream().use{BrtiCsvMerge.merge(sources,scratch,it,update)}
+                        file.absolutePath to summary
+                    }catch(e:Exception){file.delete();throw e}
+                }
+            }
+            runOnUiThread{
+                mergeBusy=false
+                if(!isFinishing&&!isDestroyed){
+                    dialog.dismiss()
+                    val message=result.fold({(path,stats)->
+                        "Saved: $path\n${java.time.Instant.ofEpochSecond(stats.first)} to ${java.time.Instant.ofEpochSecond(stats.last)}\n${stats.rows} unique seconds, ${stats.missing} marked missing, ${stats.gaps} absent seconds. Original files unchanged."
+                    },{"Merge failed: "+(it.message?:it.javaClass.simpleName)+". Original files unchanged."})
+                    AlertDialog.Builder(this).setTitle("CSV MERGE").setMessage(message).setPositiveButton("OK",null).show()
+                }
+            }
+        },"BrtiCombinedCsvExport").start()
+    }
+
     private fun downloadSecondFiles(){
         val files=KalshiOvernightBacktestService.secondFiles(this)
-        if(files.isEmpty()){Toast.makeText(this,"No complete market data saved yet",Toast.LENGTH_SHORT).show();return}
-        val selected=files
-        run {
-            Thread({
-                var saved=0
-                var failed=0
-                for(source in selected){
-                    val result=runCatching{
-                        val filename=source.name
-                        if(Build.VERSION.SDK_INT>=29){
-                            val values=android.content.ContentValues().apply{
-                                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
-                                put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
-                                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS+"/KalshiSeconds")
-                                put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
-                            }
-                            val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)?:error("Cannot create download")
-                            try{
-                                (contentResolver.openOutputStream(uri)?:error("Cannot open download")).use{KalshiTickHistory.copySecondSnapshot(source,it)}
-                                contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)},null,null)
-                            }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
-                        }else{
-                            val dir=java.io.File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir,"KalshiSeconds")
-                            check(dir.isDirectory||dir.mkdirs()){"Cannot create download folder"}
-                            val file=java.io.File(dir,filename)
-                            file.outputStream().use{KalshiTickHistory.copySecondSnapshot(source,it)}
-                        }
-                    }
-                    if(result.isSuccess)saved++ else failed++
-                }
-                runOnUiThread{Toast.makeText(this,"Saved "+saved+" CSV files; "+failed+" failed. Downloads/KalshiSeconds",Toast.LENGTH_LONG).show()}
-            },"KalshiSecondDownloads").start()
-        }
+        if(files.isEmpty()){Toast.makeText(this,"No Bitcoin data saved yet",Toast.LENGTH_SHORT).show();return}
+        saveCombinedBrti(files.map{file->BrtiCsvMerge.Source(file.name){file.inputStream()}})
     }
     private fun startTickBacktest(){
         val service=KalshiOvernightBacktestService.Companion
@@ -439,8 +519,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         panel.addView(ScrollView(this).apply{addView(report)},LinearLayout.LayoutParams(-1,dp(220)))
         val stop=button("STOP BACKTEST"){if(service.runningTicks())service.cancel()}
         panel.addView(stop)
-        val download=button("DOWNLOAD CSV FILES"){downloadSecondFiles()}
+        val download=button("DOWNLOAD COMBINED CSV"){downloadSecondFiles()}
         panel.addView(download)
+        panel.addView(button("MERGE EXISTING FILES"){showMergeFiles()})
         val dialog=AlertDialog.Builder(this).setTitle("BTC 100-DAY SECOND BACKTEST").setView(panel).create()
         val poll=object:Runnable{
             override fun run(){
@@ -592,6 +673,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             it.visibility=android.view.View.GONE;content.addView(it)
         }
         content.addView(button("BACKTEST") { startTickBacktest() })
+        content.addView(button("MERGE FILES") { showMergeFiles() })
         counts=label("WINS —    LOSSES —",18f).also{content.addView(it)}
         gainLabel=label("MONEY MADE —",13f,green).also{content.addView(it)}
         gainBar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {

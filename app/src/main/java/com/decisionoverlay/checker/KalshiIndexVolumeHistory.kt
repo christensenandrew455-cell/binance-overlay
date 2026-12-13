@@ -167,7 +167,7 @@ internal object KalshiIndexVolumeHistory {
             workers.awaitTermination(120,TimeUnit.SECONDS)
         }
         val missing=EXPECTED_SECONDS-totalValid
-        return "BRTI export ${if(missing==0)"complete" else "INCOMPLETE"}: $totalValid/$EXPECTED_SECONDS actual seconds; $missing missing. ${btcDateRange(first,last)} ($BTC_DAYS daily CSVs). Download CSV files. Missing values are not filled; run BACKTEST again to retry missing hours."
+        return "BRTI export ${if(missing==0)"complete" else "INCOMPLETE"}: $totalValid/$EXPECTED_SECONDS actual seconds; $missing missing. ${btcDateRange(first,last)} ($BTC_DAYS cached days). Download Combined CSV. Missing values are not filled; run BACKTEST again to retry missing hours."
     }
     const val TITLE="BTC/ETH/SOL/XRP 10-day index and volume study"
     fun closes(now:Instant):LongRange=TenDayCoins.closes(now)
