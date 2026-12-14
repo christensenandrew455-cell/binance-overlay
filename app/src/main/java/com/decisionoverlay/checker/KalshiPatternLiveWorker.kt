@@ -34,11 +34,25 @@ internal class KalshiPatternLiveWorker(
     private var streamRetryAt=0L
     private var streamBackoff=1000L
     private fun closeLiveStream(){
+        val failure=liveStream?.failure
         liveStream?.close()
         liveStream=null
         drainFastEvents()
-        if(fastMarket!=null){
-            force("FAST_ENTRY_REVIEW: STREAM_ENDED_WITHOUT_RESULT")
+        fastMarket?.let{m->
+            when(failure){
+                "STREAM_HTTP_409_FAST_ARM_TOO_EARLY"->{
+                    ledger.releaseUnsubmittedFastClaim(m.ticker,failure)
+                }
+                "STREAM_HTTP_409_FAST_ARM_INVALID","STREAM_HTTP_409_FAST_ENTRY_DISABLED",
+                "STREAM_HTTP_409_PATTERN_NOT_MATCHED","STREAM_HTTP_400_INVALID_PATTERN_MARKETS"->{
+                    ledger.patternNoFill(m.ticker,failure)
+                    fastArms.remove(m.exchangeIndex);fundedShards.remove(m.exchangeIndex)
+                    if(failure=="STREAM_HTTP_409_FAST_ENTRY_DISABLED"||failure=="STREAM_HTTP_409_PATTERN_NOT_MATCHED"){
+                        ledger.stop("FAST_ENTRY_DISABLED_BY_SERVER")
+                    }
+                }
+                else->force("FAST_ENTRY_REVIEW: STREAM_ENDED_WITHOUT_RESULT")
+            }
             fastMarket=null
         }
         liveStreamArmed=false
@@ -47,8 +61,8 @@ internal class KalshiPatternLiveWorker(
     }
     private fun maintainLiveStream(now:Long){
         drainFastEvents()
-        // Warm the socket five seconds early; the server only emits/evaluates prices in the final 240s.
-        val candidates=markets.values.filter{ now in (it.close.toEpochMilli()-245_000L) until it.close.toEpochMilli() }
+        // Warm up 15s early; server allows 30s margin for clock skew, but evaluates only the last 240s.
+        val candidates=markets.values.filter{ now in (it.close.toEpochMilli()-255_000L) until it.close.toEpochMilli() }
         val earliest=candidates.minOfOrNull{it.close}
         val eligible=candidates.filter{it.close==earliest}
         val current=liveStream
@@ -65,6 +79,7 @@ internal class KalshiPatternLiveWorker(
             }else {streamRetryAt=0L;streamBackoff=1000L}
         }
         if(eligible.isEmpty()){streamRetryAt=0L;streamBackoff=1000L;return}
+        if(!active()&&!exposure())return
         val evaluate=active()&&!exposure()
         // Previously the entry stream was closed throughout exposure. After an
         // exit, preserve the fresh-snapshot requirement before trading again.

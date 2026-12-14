@@ -31,7 +31,11 @@ internal class KalshiPatternStream(
     private val reader=Thread({
         try{
             call.execute().use{response->
-                if(!response.isSuccessful)error("STREAM_HTTP_"+response.code)
+                if(!response.isSuccessful){
+                    val remote=runCatching{JSONObject(response.peekBody(4096).string()).optString("error")}.getOrNull()
+                    val code=remote?.takeIf{Regex("^[A-Z0-9_]{1,80}$").matches(it)}?:"NON_JSON_RESPONSE"
+                    error("STREAM_HTTP_${response.code}_$code")
+                }
                 val source=response.body?.source()?:error("STREAM_EMPTY")
                 var lastSeq=0L
                 var streamId:String?=null

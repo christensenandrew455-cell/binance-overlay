@@ -465,6 +465,12 @@ module.exports=async function handler(req,res){
       if((await gateway.accountPositions(kalshi)).length)return reject(res,409,"FUNDING_OPEN_POSITION");
       return res.status(200).json(await funding.submitFunding({kalshi,readTotal:()=>funds(),plan}));
     }
+    if(action==="pattern_review_fast_claim"){
+      authenticate(req);
+      // Read-only recovery of a prior lost arm. Never place a trade or infer a fill.
+      const {reviewFastClaim}=require("../lib/kalshi-fast-claim-review");
+      return res.status(200).json(await reviewFastClaim(kalshi,body.ticker));
+    }
     if(action==="pattern_recover_settled"){
       authenticate(req);
       const gateway=require("../lib/kalshi-pattern-gateway");
@@ -528,12 +534,19 @@ module.exports=async function handler(req,res){
       if(body.fastArm!=null){
         if(!adaptive||claims.length!==1||!patternExecutionEnabled()||!require("../lib/kalshi-adaptive-btc").enabled())
           return reject(res,409,"FAST_ENTRY_DISABLED");
-        if(now<Date.parse(claims[0].closeTime)-245000)return reject(res,409,"FAST_ARM_TOO_EARLY");
+        const {FastBtcEntry,armWindow}=require("../lib/kalshi-btc85-fast-entry");
+        const close=Date.parse(claims[0].closeTime);
+        if(!armWindow(close,now)){
+          console.warn("FAST_ARM_TOO_EARLY",JSON.stringify({ticker:claims[0].ticker,remainingMs:close-now}));
+          return reject(res,409,"FAST_ARM_TOO_EARLY");
+        }
         const permit=readPatternProof(req,body.fastArm,"fast_btc_arm");
-        if(!permit)return reject(res,409,"FAST_ARM_INVALID");
-        const {FastBtcEntry}=require("../lib/kalshi-btc85-fast-entry");
+        if(!permit){console.warn("FAST_ARM_INVALID_PROOF");return reject(res,409,"FAST_ARM_INVALID");}
         try{fast=new FastBtcEntry({claim:claims[0],permit,kalshi});}
-        catch{return reject(res,409,"FAST_ARM_INVALID");}
+        catch(e){
+          console.warn("FAST_ARM_INVALID_POLICY",JSON.stringify({ticker:claims[0].ticker,reason:e.message==="FAST_ARM_INVALID"?"POLICY_MISMATCH":"ORDER_PREPARATION_FAILED",exchangeIndex:claims[0].exchangeIndex,permitExchangeIndex:permit.exchangeIndex}));
+          return reject(res,409,"FAST_ARM_INVALID");
+        }
       }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,

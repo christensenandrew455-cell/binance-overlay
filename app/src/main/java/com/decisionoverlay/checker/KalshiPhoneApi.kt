@@ -321,6 +321,12 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(q.compareTo(receipt.filled)==0 && n>=0 && f>=0)
         return PatternFill(q,n,f)
     }
+    fun reviewFastClaim(ticker:String):JSONObject {
+        require(Regex("^KXBTC15M-[A-Za-z0-9-]+$").matches(ticker))
+        val j=call(JSONObject().put("action","pattern_review_fast_claim").put("ticker",ticker))
+        require(j.getString("ticker")==ticker)
+        return j
+    }
     data class RecoveredEntry(val ticker:String,val orderId:String,val fill:PatternFill,val revenueMicros:Long,val settledAt:Long)
     fun recoverSettledEntry(ticker:String,orderId:String,side:String):RecoveredEntry {
         require(KalshiPatternCatalog.coinFor(ticker)!=null && side in setOf("YES","NO"))

@@ -193,6 +193,28 @@ internal class KalshiPhoneLedger(context: Context) :
         log("PATTERN_CLAIM","market=$ticker rule=94 server-armed")
         return true
     }
+    @Synchronized fun releaseUnsubmittedFastClaim(ticker:String,reason:String){
+        require(reason=="STREAM_HTTP_409_FAST_ARM_TOO_EARLY")
+        val statement=writableDatabase.compileStatement("DELETE FROM pattern_orders WHERE ticker=? AND status='CLAIMED' AND outcome='PENDING' AND buy_order IS NULL AND rule_id=94")
+        statement.use{it.bindString(1,ticker);check(it.executeUpdateDelete()==1)}
+        log("FAST_ARM_RETRY","market=$ticker confirmed pre-stream rejection: $reason")
+    }
+    @Synchronized fun pendingFastReviews():List<String>{
+        val out=mutableListOf<String>()
+        readableDatabase.rawQuery("SELECT ticker FROM pattern_orders WHERE rule_id=94 AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL AND outcome IN ('PENDING','YES','NO')",null).use{while(it.moveToNext())out.add(it.getString(0))}
+        return out
+    }
+    @Synchronized fun confirmFastNoOrder(ticker:String){
+        check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&ticker in pendingFastReviews())
+        patternNoFill(ticker,"EXCHANGE_REVIEW_CONFIRMED_NO_FILL")
+    }
+    @Synchronized fun unlockVerifiedFastReview(){
+        val s=status()
+        if(s.locked&&s.reason.startsWith("FAST_ENTRY_REVIEW")&&!s.active&&!hasUncertainOrders()&&fundingPending()==null){
+            writableDatabase.execSQL("UPDATE state SET locked=0,active=0,reason='FAST_REVIEW_CLEARED' WHERE id=1")
+            log("FAST_REVIEW_CLEARED","Exchange verified no unresolved bot orders. Press Start to authorize again; daily and session limits retained.")
+        }
+    }
     @Synchronized fun bindFastSide(ticker:String,side:String){
         require(side in setOf("YES","NO"))
         val statement=writableDatabase.compileStatement("UPDATE pattern_orders SET outcome=?,mirrored=? WHERE ticker=? AND status=\'CLAIMED\' AND outcome=\'PENDING\'")

@@ -39,3 +39,11 @@ test("arm cannot bypass open position or balance cap",()=>{
  assert.throws(()=>prepareFastBtc({funds:{exchangeIndex:2,equityCents:2000,cashCents:2000,exchangeCashCents:2000},anchorCents:2000,wagerCents:100,open:true}),/OPEN_POSITION_EXISTS/);
  assert.throws(()=>prepareFastBtc({funds:{exchangeIndex:2,equityCents:1600,cashCents:1600,exchangeCashCents:1600},anchorCents:2000,wagerCents:100,open:false}),/PATTERN_BUDGET_UNAVAILABLE/);
 });
+
+test("warmup permits clock skew but the four-minute trigger remains exact",()=>{
+ const {armWindow}=require("../lib/kalshi-btc85-fast-entry");
+ assert.equal(armWindow(close,close-255000),true);
+ assert.equal(armWindow(close,close-270001),false);
+ const f=setup();f.setAt(close-240001);assert.equal(f.fast.observe(f.q(8400,8500)),null);
+ f.setAt(close-240000);assert.equal(f.fast.observe(f.q(8400,8500)).rule.side,"YES");
+});

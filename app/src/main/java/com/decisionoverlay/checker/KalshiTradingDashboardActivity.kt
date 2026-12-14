@@ -264,7 +264,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun recoverSettledTrades(){
         if(!unlocked||isFinishing||checkingBalance||authorizingStart||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())return
         val targets=ledger.recoveryTargets()
-        if(targets.isEmpty()){
+        val fastTargets=ledger.pendingFastReviews()
+        if(targets.isEmpty()&&fastTargets.isEmpty()){
             Toast.makeText(this,"No confirmed entry awaiting settlement recovery",Toast.LENGTH_LONG).show()
             return
         }
@@ -273,7 +274,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             hint="Trading password";isSingleLine=true
         }
         AlertDialog.Builder(this).setTitle("Recover settled trades")
-            .setMessage("Read actual fills and settlement from Kalshi. No orders will be placed. The safety lock stays in place.")
+            .setMessage("Verify actual orders, fills and settlement from Kalshi. No orders will be placed. A failed-stream lock clears only after all unresolved orders are verified.")
             .setView(field).setNegativeButton("Cancel",null).setPositiveButton("Recover"){_,_->
                 val password=field.text.toString();field.text.clear()
                 if(password.isBlank()||ledger.status().active||KalshiPhoneTradingService.isWorkerRunning())return@setPositiveButton
@@ -283,12 +284,20 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                     val result=runCatching{
                         api.authorizeStart(password)
                         var n=0
+                        for(ticker in fastTargets){
+                            val review=api.reviewFastClaim(ticker)
+                            when(review.getString("state")){
+                                "NO_FILL"->{ledger.confirmFastNoOrder(ticker);n++}
+                                else->error("HTTP_409_FAST_REVIEW_ORDER_EXISTS")
+                            }
+                        }
                         for(t in targets){
                             val recovered=api.recoverSettledEntry(t.ticker,t.orderId,t.side)
                             ledger.recordRecovered(t,recovered)
                             n++
                         }
                         ledger.updateFunds(api.balance())
+                        ledger.unlockVerifiedFastReview()
                         n
                     }
                     api.clearSession()
@@ -300,7 +309,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                         authorizingStart=false
                         if(unlocked&&!isFinishing){
                             refresh()
-                            Toast.makeText(this,if(result.isSuccess)"Recovered ${result.getOrThrow()} trade(s); lock retained"
+                            Toast.makeText(this,if(result.isSuccess)"Reviewed ${result.getOrThrow()} market(s); "+if(ledger.status().locked)"lock retained" else "press Start"
                                 else "Recovery pending: $detail",Toast.LENGTH_LONG).show()
                         }
                     }
@@ -469,7 +478,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         balance.text=if(selected>0L)money(selected) else s.equity?.let{money(it)}?:"—"
         startButton.isEnabled=!worker&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!ledger.hasUnresolvedPattern()
         stopButton.isEnabled=true
-        recoveryButton.visibility=if(!s.active&&!worker&&ledger.recoveryTargets().isNotEmpty())android.view.View.VISIBLE else android.view.View.GONE
+        recoveryButton.visibility=if(!s.active&&!worker&&(ledger.recoveryTargets().isNotEmpty()||ledger.pendingFastReviews().isNotEmpty()))android.view.View.VISIBLE else android.view.View.GONE
         recoveryButton.isEnabled=!checkingBalance&&!authorizingStart
         val t=ledger.today()
         counts.text="WINS ${t.wins}       LOSSES ${t.losses}"
