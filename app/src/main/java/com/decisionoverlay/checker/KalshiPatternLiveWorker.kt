@@ -130,26 +130,34 @@ internal class KalshiPatternLiveWorker(
     private fun temporaryRead(e:Exception)=KalshiPositionSafety.mayRetryRead(errorCode(e),e is java.io.IOException)
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
     private fun entryAllowed()=active()&&!ledger.dailyProfitReached()&&api.canOpenNewPosition()
-    private var adaptiveTicker=""
-    private val adaptiveHistory=java.util.TreeMap<Long,KalshiPhoneApi.PatternSample>()
+    private var lastEntryDiagnostic=0L
     private fun captureAdaptive(){
         val stream=liveStream?:return
         val frame=stream.next(KalshiAdaptiveBtcStrategy.MONITOR_MS)?:return
         val sample=frame.sample?:return
         val m=markets.values.singleOrNull{it.ticker==frame.ticker}?:return
-        if(adaptiveTicker!=m.ticker){adaptiveTicker=m.ticker;adaptiveHistory.clear()}
         val at=sample.quote.observedAt.toEpochMilli()
-        adaptiveHistory[at]=sample
-        adaptiveHistory.headMap(at-KalshiAdaptiveBtcStrategy.LOOKBACK_MS-KalshiAdaptiveBtcStrategy.PRIOR_MAX_AGE_MS,false).clear()
-        if(!entryAllowed()||exposure()||balanceRefreshNeeded||desiredBudget()<=0L||stream.closed||
-            ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker)||ledger.fundingPending()!=null||
-            System.currentTimeMillis()-at !in 0L..6000L)return
-        val prior=adaptiveHistory.floorEntry(at-KalshiAdaptiveBtcStrategy.LOOKBACK_MS)?.value?:return
-        val rule=KalshiAdaptiveBtcStrategy.match(m.ticker,m.close,prior.quote,sample.quote)?:return
-        val required=sample.quote.ask(rule.side).add(BigDecimal(4)).setScale(0,RoundingMode.CEILING).longValueExact()
-        if(desiredBudget()<required)return
-        ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=${sample.quote.ask(rule.side)} priorAgeMs=${at-prior.quote.observedAt.toEpochMilli()} stakeCents=${desiredBudget()}")
-        enter(m,rule,prior,sample)
+        val now=System.currentTimeMillis()
+        val rule=KalshiAdaptiveBtcStrategy.match(m.ticker,m.close,sample.quote,sample.quote)
+        val reason=when {
+            !entryAllowed()->"ENTRY_PAUSED"
+            exposure()->"EXPOSURE_PENDING"
+            balanceRefreshNeeded||desiredBudget()<=0L->"BUDGET_OR_BALANCE_NOT_READY"
+            stream.closed->"STREAM_CLOSED"
+            ledger.hasPatternMarket(m.ticker)||ledger.hasMarket(m.ticker)->"MARKET_ALREADY_ATTEMPTED"
+            ledger.fundingPending()!=null->"FUNDING_PENDING"
+            now-at !in 0L..6000L->"STALE_QUOTE"
+            rule==null->"NO_85C_ENTRY"
+            desiredBudget()<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS->"INSUFFICIENT_STAKE"
+            else->"MATCH"
+        }
+        if(reason=="MATCH"||now-lastEntryDiagnostic>=5000L){
+            lastEntryDiagnostic=now
+            ledger.log("BTC85_SCAN","market=${m.ticker} yesAsk=${sample.quote.ask("YES")} noAsk=${sample.quote.ask("NO")} remainingMs=${m.close.toEpochMilli()-at} quoteAgeMs=${now-at} stakeCents=${desiredBudget()} reason=$reason")
+        }
+        if(reason!="MATCH"||rule==null)return
+        ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} ask=${sample.quote.ask(rule.side)} stakeCents=${desiredBudget()} exit=SETTLEMENT")
+        enter(m,rule,sample,sample)
     }
     private fun errorCode(ex:Exception)=ex.message.orEmpty().take(120)
     // Entry lock is not permission to abandon known exposure.
@@ -247,8 +255,8 @@ internal class KalshiPatternLiveWorker(
             }else force("PATTERN_ACCOUNTING_REVIEW: "+errorCode(ex))
         }
     }
-    private fun finish(p:Position,settlementMicros:Long){
-        val pnl=ledger.patternFinish(p.market.ticker,settlementMicros)
+    private fun finish(p:Position,settlementMicros:Long,settledAt:Long=System.currentTimeMillis()){
+        val pnl=ledger.patternFinish(p.market.ticker,settlementMicros,settledAt)
         position=null
         wager=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L
         fundedShards.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
@@ -261,7 +269,10 @@ internal class KalshiPatternLiveWorker(
         val market=api.patternStatus(p.market.ticker)
         val status=market.optString("status").lowercase()
         val result=market.optString("result").lowercase()
-        if(status !in setOf("settled","finalized"))return
+        if(status !in setOf("settled","finalized")){
+            ledger.log("SETTLEMENT_WAIT","market=${p.market.ticker} status=$status")
+            return
+        }
         if(uncertainExit){
             alert("Market settled after uncertain exit; verify actual fills and P&L manually.")
             position=null
@@ -269,7 +280,20 @@ internal class KalshiPatternLiveWorker(
         }
         if(result !in setOf("yes","no")){force("PATTERN_SETTLEMENT_REVIEW");return}
         val paid=if(result==p.rule.side.lowercase())p.remaining.movePointRight(6).longValueExact() else 0L
-        finish(p,paid)
+        ledger.log("SETTLEMENT_RESULT","market=${p.market.ticker} result=$result side=${p.rule.side} quantity=${p.remaining} payoutMicros=$paid")
+        if(p.rule.id==KalshiAdaptiveBtcStrategy.RULE_ID){
+            // Verify the actual exchange settlement and original fills before recording net P/L.
+            val verified=try{api.recoverSettledEntry(p.market.ticker,p.receipt.orderId,p.rule.side)}
+                catch(ex:Exception){
+                    ledger.log("SETTLEMENT_CONFIRMATION_PENDING","market=${p.market.ticker} reason=${errorCode(ex)}")
+                    return
+                }
+            if(verified.fill.quantity.compareTo(p.remaining)!=0||verified.revenueMicros!=paid){
+                force("SETTLEMENT_CONFIRMATION_MISMATCH");return
+            }
+            ledger.log("SETTLEMENT_VERIFIED","market=${p.market.ticker} payoutMicros=${verified.revenueMicros} feesMicros=${verified.fill.feeMicros} settledAt=${verified.settledAt}")
+            finish(p,verified.revenueMicros,verified.settledAt)
+        }else finish(p,paid)
     }
     private fun managePosition(q:KalshiPhoneApi.PatternSample){
         val p=position?:return
@@ -640,7 +664,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC opposite side; final 3m; original near 70c and down >=10c over 3m; TP 90c; SL 10c; 30% daily stake; +5% daily realized target; UTC reset; 24h; 250ms monitor")
+        ledger.log("PATTERN_LIVE","BTC 85c executable ask; final 4m; settlement only; 5% per-trade compounding; 100 contracts maximum; -10%/+25% realized daily cutoffs; midnight Eastern; 24h")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         try {
@@ -668,10 +692,12 @@ internal class KalshiPatternLiveWorker(
                     wager=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L
                     fundedShards.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
                     if(active())ledger.pendingAccounting("TRADING_ACTIVE")
+                    ledger.log("DAILY_RESET","Eastern day=${KalshiAdaptiveBtcStrategy.day()} openingBalanceCents=${ledger.liveBalance()}")
                 }
                 if(!exposure()&&ledger.dailyProfitReached()){
                     closeLiveStream()
-                    if(active())ledger.pendingAccounting("DAILY_PROFIT_TARGET_REACHED")
+                    if(now-lastBalanceAttempt>=60_000L){lastBalanceAttempt=now;ledger.updateFunds(api.balance())}
+                    if(active())ledger.pendingAccounting(ledger.dailyCutoffReason()?:"DAILY_CUTOFF")
                     sleep(1000L);continue
                 }
                 if(!exposure())maintainLiveStream(now)
@@ -680,8 +706,8 @@ internal class KalshiPatternLiveWorker(
                     position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
                     // An open position must not wait at the minute boundary for an exit.
                     // Preserve minute entry history when possible, but do not pre-wait six seconds.
-                    position!=null && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
-                    !exposure() && balanceRefreshNeeded && now-lastBalanceAttempt>=5000L -> {
+                    position?.rule?.id!=KalshiAdaptiveBtcStrategy.RULE_ID && position!=null && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
+                    !exposure() && now-lastBalanceAttempt>=5000L && (balanceRefreshNeeded||wager==null||now-lastBalanceAttempt>=30_000L) -> {
                         lastBalanceAttempt=now
                         wager=ledger.checkRisk(api.balance())
                         balanceRefreshNeeded=false

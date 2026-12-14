@@ -10,7 +10,7 @@ import java.util.UUID
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 6) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 7) {
     val traceDirectory=java.io.File(context.applicationContext.filesDir,"kalshi-live-traces")
     @Volatile var liveTrace:KalshiLivePriceTrace?=null
     private val zone = ZoneId.of("America/New_York")
@@ -25,17 +25,17 @@ internal class KalshiPhoneLedger(context: Context) :
             val previous=liveBalance()
             val anchor=sessionAnchor()
             val today=KalshiAdaptiveBtcStrategy.day()
-            val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
-                check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2)!=0)
+            val saved=db.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
+                check(it.moveToFirst());Pair(it.getString(0),it.getLong(1))
             }
-            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=?,session_anchor=? WHERE id=1",
-                arrayOf(balance,10,if(anchor<=0||previous!=balance)balance else anchor))
-            // Re-entering the same budget never resets the day or its profit latch.
-            // An explicit changed balance can establish a new baseline only before the daily target.
-            if(saved.first!=today||saved.second<=0L||(!saved.third&&previous!=balance))
-                setDayStake(db,today,balance)
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=? WHERE id=1",
+                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor))
+            // Changing the session allocation must not clear the same-day cutoff.
+            if(saved.first!=today||saved.second<=0L)setDayStake(db,today,balance)
+            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiAdaptiveBtcStrategy.stake(balance)))
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
+        log("SESSION_BUDGET","selectedCents=$balance nextStakeCents=${KalshiAdaptiveBtcStrategy.stake(balance)}")
     }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
@@ -66,13 +66,8 @@ internal class KalshiPhoneLedger(context: Context) :
         db.execSQL("UPDATE daily_settings SET day=?,opening_cents=?,paused=0 WHERE id=1",arrayOf(day,opening))
         db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiAdaptiveBtcStrategy.stake(opening)))
     }
-    @Synchronized fun dailyStake(now:Instant=Instant.now()):Long {
-        val today=KalshiAdaptiveBtcStrategy.day(now)
-        val opening=readableDatabase.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
-            check(it.moveToFirst());if(it.getString(0)==today)it.getLong(1) else liveBalance()
-        }
-        return KalshiAdaptiveBtcStrategy.stake(opening)
-    }
+    @Synchronized fun dailyStake(now:Instant=Instant.now()):Long =
+        KalshiAdaptiveBtcStrategy.stake(liveBalance())
     @Synchronized fun refreshDailyStake(now:Instant=Instant.now()):Boolean {
         val today=KalshiAdaptiveBtcStrategy.day(now)
         val db=writableDatabase
@@ -90,20 +85,45 @@ internal class KalshiPhoneLedger(context: Context) :
         readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());it.getString(0)==KalshiAdaptiveBtcStrategy.day(now)&&it.getInt(1)!=0
         }
-    /** Must execute in the same transaction as confirmed settlement, never on a quote or unconfirmed fill. */
-    private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long){
-        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID&&ruleId!=KalshiAdaptiveBtcStrategy.RULE_ID)return
+    @Synchronized fun dailyCutoffReason(now:Instant=Instant.now()):String? {
+        val today=KalshiAdaptiveBtcStrategy.day(now)
+        val row=readableDatabase.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
+            check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
+        }
+        if(row.first!=today||row.third==0)return null
+        return if(row.third==2)"DAILY_LOSS_CUTOFF" else "DAILY_PROFIT_CUTOFF"
+    }
+    private fun strategyNet(db:SQLiteDatabase,now:Instant):Long {
+        val date=now.atZone(zone).toLocalDate()
+        val from=date.atStartOfDay(zone).toInstant().toEpochMilli()
+        val to=date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        return db.rawQuery("SELECT COALESCE(SUM(pnl_cents),0) FROM pattern_orders WHERE status='SETTLED' AND rule_id=? AND settled>=? AND settled<?",
+            arrayOf(KalshiAdaptiveBtcStrategy.RULE_ID.toString(),from.toString(),to.toString())).use{check(it.moveToFirst());it.getLong(0)}
+    }
+    /** Confirmed fills and settlement only. Net P/L includes actual fees. */
+    private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long,settledAt:Long=System.currentTimeMillis()){
+        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID&&ruleId!=93&&ruleId!=KalshiAdaptiveBtcStrategy.RULE_ID)return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
+        val now=Instant.now()
+        val day=KalshiAdaptiveBtcStrategy.day(now)
+        val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
+            check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
+        }
+        // A settlement after midnight belongs to the new Eastern day.
         val after=Kalshi60LiveStrategy.balanceAfterTrade(before,pnl)
+        if(saved.first!=day||saved.second<=0L)setDayStake(db,day,if(KalshiAdaptiveBtcStrategy.day(Instant.ofEpochMilli(settledAt))==day)before else after)
         db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiAdaptiveBtcStrategy.stake(after)))
         if(ruleId==KalshiAdaptiveBtcStrategy.RULE_ID){
-            val opening=db.rawQuery("SELECT opening_cents FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-            if(KalshiAdaptiveBtcStrategy.targetReached(opening,after)){
-                db.execSQL("UPDATE daily_settings SET paused=1 WHERE id=1")
-                log("DAILY_PROFIT_TARGET","openingCents=$opening balanceCents=$after; new entries paused until next UTC day")
+            val row=db.rawQuery("SELECT opening_cents,paused FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());Pair(it.getLong(0),it.getInt(1))}
+            val net=strategyNet(db,now)
+            val reason=KalshiAdaptiveBtcStrategy.cutoff(row.first,net)
+            log("DAILY_NET","day=$day openingCents=${row.first} netCents=$net balanceCents=$after nextStakeCents=${KalshiAdaptiveBtcStrategy.stake(after)}")
+            if(reason!=null&&row.second==0){
+                db.execSQL("UPDATE daily_settings SET paused=? WHERE id=1",arrayOf(if(reason=="DAILY_LOSS_CUTOFF")2 else 1))
+                log(reason,"day=$day openingCents=${row.first} realizedNetCents=$net; no new entries until midnight Eastern")
             }
         }
-        // Confirmed net P/L changes the running balance, never the fixed daily stake.
         log("LIVE_BALANCE","beforeCents=$before netPnlCents=$pnl balanceCents=$after")
     }
     private fun createPatternJournal(db:SQLiteDatabase){
@@ -124,7 +144,7 @@ internal class KalshiPhoneLedger(context: Context) :
             if(old==5)db.execSQL("ALTER TABLE daily_settings ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
         }
         if(old in 4..5)db.execSQL("ALTER TABLE live_settings ADD COLUMN session_anchor INTEGER NOT NULL DEFAULT 0")
-        if(old<6)db.execSQL("UPDATE daily_settings SET day='',opening_cents=0,paused=0 WHERE id=1")
+        if(old<7)db.execSQL("UPDATE daily_settings SET day='',opening_cents=0,paused=0 WHERE id=1")
     }
     private fun createFundingJournal(db:SQLiteDatabase){
         db.execSQL("""CREATE TABLE IF NOT EXISTS funding_pending(
@@ -182,7 +202,7 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun recoveryTargets():List<RecoveryTarget> {
         val result=mutableListOf<RecoveryTarget>()
         val db=readableDatabase
-        db.rawQuery("SELECT ticker,outcome,buy_order FROM pattern_orders WHERE status='CLAIMED' AND exit_order IS NULL",null).use { rows ->
+        db.rawQuery("SELECT ticker,outcome,buy_order FROM pattern_orders WHERE status IN ('CLAIMED','OPEN') AND exit_order IS NULL",null).use { rows ->
             while(rows.moveToNext()){
                 val ticker=rows.getString(0)
                 val side=rows.getString(1)
@@ -212,11 +232,11 @@ internal class KalshiPhoneLedger(context: Context) :
         val db=writableDatabase
         db.beginTransaction()
         try{
-            val rule=db.rawQuery("SELECT rule_id FROM pattern_orders WHERE ticker=? AND status='CLAIMED'",arrayOf(t.ticker)).use{check(it.moveToFirst());it.getInt(0)}
+            val rule=db.rawQuery("SELECT rule_id FROM pattern_orders WHERE ticker=? AND status IN ('CLAIMED','OPEN')",arrayOf(t.ticker)).use{check(it.moveToFirst());it.getInt(0)}
             db.execSQL("""UPDATE pattern_orders SET status='SETTLED',buy_order=?,quantity=?,remaining='0',
-                paid_micros=?,fees_micros=?,returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND status='CLAIMED'""",
+                paid_micros=?,fees_micros=?,returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND status IN ('CLAIMED','OPEN')""",
                 arrayOf(r.orderId,r.fill.quantity.toPlainString(),r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,t.ticker))
-            applyLivePnl(db,rule,pnl)
+            applyLivePnl(db,rule,pnl,r.settledAt)
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
         log("PATTERN_RECOVERED","market=${t.ticker} order=${t.orderId} pnlCents=$pnl")
@@ -260,7 +280,7 @@ internal class KalshiPhoneLedger(context: Context) :
             WHERE ticker=? AND status='EXIT_PENDING'""",arrayOf(receipt.orderId,remaining.toPlainString(),fill.notionalMicros,fill.feeMicros,ticker))
         log("PATTERN_EXIT_FILL","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} remaining=$remaining proceedsMicros=${fill.notionalMicros} feesMicros=${fill.feeMicros}")
     }
-    @Synchronized fun patternFinish(ticker:String,settlementMicros:Long):Long {
+    @Synchronized fun patternFinish(ticker:String,settlementMicros:Long,settledAt:Long=System.currentTimeMillis()):Long {
         require(settlementMicros>=0)
         val db=writableDatabase
         db.beginTransaction()
@@ -274,8 +294,8 @@ internal class KalshiPhoneLedger(context: Context) :
                 pnl=java.math.BigDecimal(net).movePointLeft(4).setScale(0,java.math.RoundingMode.HALF_UP).longValueExact()
             }
             db.execSQL("""UPDATE pattern_orders SET status='SETTLED',remaining='0',returned_micros=returned_micros+?,settled=?,pnl_cents=?
-                WHERE ticker=? AND status='OPEN'""",arrayOf(settlementMicros,System.currentTimeMillis(),pnl,ticker))
-            applyLivePnl(db,ruleId,pnl)
+                WHERE ticker=? AND status='OPEN'""",arrayOf(settlementMicros,settledAt,pnl,ticker))
+            applyLivePnl(db,ruleId,pnl,settledAt)
             db.setTransactionSuccessful()
         } finally {db.endTransaction()}
         log("PATTERN_SETTLED","market=$ticker pnlCents=$pnl settlementMicros=$settlementMicros")
@@ -401,7 +421,7 @@ internal class KalshiPhoneLedger(context: Context) :
         // The daily stake is rolled only while flat.
         refreshDailyStake()
         s=status()
-        if(dailyProfitReached()){pendingAccounting("DAILY_PROFIT_TARGET_REACHED");return null}
+        dailyCutoffReason()?.let{pendingAccounting(it);return null}
         val available=minOf(s.wager,funds.cashCents,liveBalance())
         if(available<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)return null
         return available
@@ -466,13 +486,13 @@ internal class KalshiPhoneLedger(context: Context) :
         val net: Long get() = profit-loss
     }
     @Synchronized fun today(): Today {
-        val date=Instant.now().atZone(java.time.ZoneOffset.UTC).toLocalDate()
+        val date=Instant.now().atZone(zone).toLocalDate()
         var w=0;var l=0;var pos=0L;var neg=0L
         readableDatabase.rawQuery(
             "SELECT settled,pnl_cents FROM orders WHERE status='SETTLED' UNION ALL SELECT settled,pnl_cents FROM pattern_orders WHERE status='SETTLED'",null
         ).use {
             while(it.moveToNext()) {
-                if(Instant.ofEpochMilli(it.getLong(0)).atZone(java.time.ZoneOffset.UTC).toLocalDate()!=date) continue
+                if(Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalDate()!=date) continue
                 val cents=it.getLong(1)
                 if(cents>0) {w++;pos+=cents}
                 if(cents<0) {l++;neg-=cents}
@@ -515,14 +535,14 @@ internal class KalshiPhoneLedger(context: Context) :
         return out.toString()
     }
 
-    @Synchronized fun recentEvents(): String {
+    @Synchronized fun recentEvents(all:Boolean=false): String {
         val result=mutableListOf<String>()
         readableDatabase.rawQuery(
-            "SELECT at,name,message FROM audit WHERE name NOT IN ('BTC_MICRO_QUOTES','FUNDING_CHECK','PATTERN_PREFETCH','PATTERN_WATCH','PATTERN_LIVE_SCAN','PATTERN_MINUTE_RANGE','PATTERN_STREAM_QUOTE','PATTERN_STREAM_START','CONNECTED','WAKE_LOCK','WORKER','PATTERN_LIVE','PATTERN_ORDER_BUDGET') AND NOT (name='PATTERN_STREAM_END' AND (message='reason=MARKET_CLOSED' OR message='reason=MARKET_ROLL_OR_EXPOSURE' OR message='reason=ENTRY_RESUME_SNAPSHOT')) ORDER BY id DESC LIMIT 30",null
+            "SELECT at,name,message FROM audit ORDER BY id DESC"+if(all)" LIMIT 5000" else " LIMIT 120",null
         ).use {
             while (it.moveToNext()) {
-                val local=Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalTime()
-                result.add("${local.toString().take(8)}  ${it.getString(1)}  ${it.getString(2)}")
+                val local=Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalDateTime().withNano(0)
+                result.add("$local  ${it.getString(1)}  ${it.getString(2)}")
             }
         }
         return result.joinToString("\n").ifEmpty { "No trades or events yet." }

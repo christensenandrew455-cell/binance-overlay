@@ -27,12 +27,5 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-initiated continuously running Kalshi market monitoring and order execution" />
         </service>
-        <service android:name=".KalshiOvernightBacktestService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse"
-            android:stopWithTask="false">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-initiated historical market backtest with progress notification" />
-        </service>
     </application>
 </manifest>

@@ -2,45 +2,43 @@ package com.decisionoverlay.checker
 
 import java.math.BigDecimal
 import java.time.Instant
-import java.time.ZoneOffset
+import java.time.ZoneId
 
-/** BTC opposite-side continuation. Prices are cents; trade-print backtest
- * translated to executable two-sided book observations, not presumed fills. */
+/** Executable-quote translation of the simulated BTC 85c settlement strategy.
+ * Only an actual fresh 85c ask qualifies. No synthetic fills or momentum filter. */
 internal object KalshiAdaptiveBtcStrategy {
-    const val VERSION = "btc-opposite70-daily30-target5-v1"
-    const val RULE_ID = 93
-    const val LOOKBACK_MS = 180_000L
+    const val VERSION = "btc-85-settlement-5pct-et-cutoffs-v1"
+    const val RULE_ID = 94
+    const val LOOKBACK_MS = 240_000L
     const val HISTORY_WINDOW_MS = 360_000L
     const val PRIOR_MAX_AGE_MS = 10_000L
     const val MONITOR_MS = 250L
-    const val MIN_BUDGET_CENTS = 29L
+    const val MIN_BUDGET_CENTS = 87L
+    const val MAX_CONTRACTS = 100
+    const val LOSS_PERCENT = 10
+    const val PROFIT_PERCENT = 25
     val coins = setOf("BTC")
-    fun day(now:Instant = Instant.now()) = now.atZone(ZoneOffset.UTC).toLocalDate().toString()
-    fun stake(opening:Long):Long = KalshiDailyBtcStrategy.stake(opening)
-    fun targetReached(opening:Long,balance:Long):Boolean =
-        opening>0 && balance>=opening+(opening+19L)/20L
-    private fun twoSided(q:KalshiPatternCatalog.Quote) =
-        q.yesBid>BigDecimal.ZERO && q.yesAsk<BigDecimal(100) && q.yesBid<q.yesAsk
-    private fun mid(q:KalshiPatternCatalog.Quote,side:String):BigDecimal {
-        val yes=q.yesBid.add(q.yesAsk).divide(BigDecimal(2))
-        return if(side=="YES")yes else BigDecimal(100)-yes
+    private val zone = ZoneId.of("America/New_York")
+    fun day(now:Instant = Instant.now()) = now.atZone(zone).toLocalDate().toString()
+    fun stake(balance:Long):Long = (balance.coerceAtLeast(0L)/20L).coerceAtMost(MIN_BUDGET_CENTS*MAX_CONTRACTS)
+    fun cutoff(opening:Long,net:Long):String? {
+        if(opening<=0)return null
+        val loss=opening/10L + if(opening%10L==0L)0L else 1L
+        val profit=opening/4L + if(opening%4L==0L)0L else 1L
+        return when {
+            net<=-loss -> "DAILY_LOSS_CUTOFF"
+            net>=profit -> "DAILY_PROFIT_CUTOFF"
+            else -> null
+        }
     }
+    fun targetReached(opening:Long,balance:Long):Boolean = cutoff(opening,balance-opening)=="DAILY_PROFIT_CUTOFF"
     fun match(market:String,close:Instant,prior:KalshiPatternCatalog.Quote,q:KalshiPatternCatalog.Quote):KalshiPatternCatalog.Rule? {
-        val age=q.observedAt.toEpochMilli()-prior.observedAt.toEpochMilli()
         val left=close.toEpochMilli()-q.observedAt.toEpochMilli()
-        if(KalshiPatternCatalog.coinFor(market)!="BTC"||prior.market!=market||q.market!=market||
-            left !in 1L..LOOKBACK_MS||age !in LOOKBACK_MS..(LOOKBACK_MS+PRIOR_MAX_AGE_MS)||
-            !twoSided(prior)||!twoSided(q))return null
-        val original=listOf("YES","NO").singleOrNull{side->
-            val price=mid(q,side)
-            price>=BigDecimal(69)&&price<=BigDecimal(71)&&mid(prior,side)-price>=BigDecimal(10)
-        }?:return null
-        val side=if(original=="YES")"NO" else "YES"
-        return KalshiPatternCatalog.Rule(RULE_ID,side=="NO",80,70,3,3,side,0,24,0,0,0,coins)
+        if(KalshiPatternCatalog.coinFor(market)!="BTC"||q.market!=market||prior.market!=market||
+            left !in 1L..LOOKBACK_MS)return null
+        val side=listOf("YES","NO").singleOrNull{q.ask(it).compareTo(BigDecimal(85))==0}?:return null
+        return KalshiPatternCatalog.Rule(RULE_ID,side=="NO",85,85,0,4,side,0,24,0,0,0,coins)
     }
-    fun exit(bid:BigDecimal):String? = when {
-        bid>=BigDecimal(90)->"take_profit"
-        bid>BigDecimal.ZERO && bid<=BigDecimal(10)->"stop_loss"
-        else->null
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun exit(bid:BigDecimal):String? = null
 }
