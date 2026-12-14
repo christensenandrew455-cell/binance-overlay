@@ -185,6 +185,19 @@ internal class KalshiPhoneLedger(context: Context) :
         log("PATTERN_CLAIM","market=$ticker rule=${rule.id} mirrored=${rule.mirrored} side=${rule.side}")
         return true
     }
+    /** Arm once before subscribing, so a lost server response can never be treated as no trade. */
+    @Synchronized fun claimFastMarket(ticker:String):Boolean {
+        if(!status().active||status().locked||fundingPending()!=null||hasMarket(ticker)||hasPatternMarket(ticker)||hasUnresolvedPattern()||pending().isNotEmpty())return false
+        writableDatabase.execSQL("INSERT INTO pattern_orders(ticker,outcome,rule_id,mirrored,status,created) VALUES(?,?,?,0,\'CLAIMED\',?)",
+            arrayOf(ticker,"PENDING",KalshiAdaptiveBtcStrategy.RULE_ID,System.currentTimeMillis()))
+        log("PATTERN_CLAIM","market=$ticker rule=94 server-armed")
+        return true
+    }
+    @Synchronized fun bindFastSide(ticker:String,side:String){
+        require(side in setOf("YES","NO"))
+        val statement=writableDatabase.compileStatement("UPDATE pattern_orders SET outcome=?,mirrored=? WHERE ticker=? AND status=\'CLAIMED\' AND outcome=\'PENDING\'")
+        statement.use{it.bindString(1,side);it.bindLong(2,if(side=="NO")1L else 0L);it.bindString(3,ticker);check(it.executeUpdateDelete()==1)}
+    }
     data class ActiveTrade(val ticker:String,val side:String,val rule:Int,val status:String,
         val remaining:String?,val paidMicros:Long,val feeMicros:Long,val returnedMicros:Long)
     /** Read-only dashboard snapshot, including unresolved entries and exits. */

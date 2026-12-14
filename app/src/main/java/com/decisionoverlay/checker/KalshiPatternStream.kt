@@ -10,7 +10,8 @@ import java.util.concurrent.TimeUnit
 /** Ordered live entry observations; the only producer is the authenticated bridge. */
 internal class KalshiPatternStream(
     val markets:List<KalshiPhoneApi.PatternMarket>, private val call:Call,
-    private val onFrame:(Frame,Long)->Unit={_,_->}
+    private val onFrame:(Frame,Long)->Unit={_,_->},
+    private val onFastEvent:(JSONObject)->Unit={}
 ):AutoCloseable {
     data class Frame(val ticker:String,val sample:KalshiPhoneApi.PatternSample?,val at:Long,
                      val connection:String,val seq:Long,val exchangeAt:Long?,val receivedAt:Long,val entryEnabled:Boolean)
@@ -40,6 +41,9 @@ internal class KalshiPatternStream(
                     require(System.currentTimeMillis()-at in -2000L..5000L){"STREAM_STALE"}
                     when(frame.getString("type")){
                         "heartbeat"->ready=frame.optInt("ready",0)
+                        "fast_result","fast_idle","fast_unknown"->synchronized(evaluationLock){
+                            if(!closed)onFastEvent(frame)
+                        }
                         "end"->error(frame.optString("reason","STREAM_END"))
                         "quote","unavailable"->{
                             val seq=frame.getLong("seq")

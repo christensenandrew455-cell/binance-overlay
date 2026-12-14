@@ -103,17 +103,18 @@ internal class KalshiPhoneApi(private val context: Context) {
         return http.newBuilder().readTimeout(20,TimeUnit.SECONDS).callTimeout(0,TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false).build().newCall(request)
     }
-    fun patternLiveStream(markets:List<PatternMarket>,onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
+    fun patternLiveStream(markets:List<PatternMarket>,fastArm:String?=null,onFastEvent:(JSONObject)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker) in Kalshi60LiveStrategy.coins})
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
+        val body=JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
+        if(fastArm!=null)body.put("fastArm",fastArm)
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")
-            .post(JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
-                .toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
+            .post(body.toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
         val client=http.newBuilder().readTimeout(16,TimeUnit.SECONDS)
             .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
-        return KalshiPatternStream(markets,client.newCall(request),onFrame)
+        return KalshiPatternStream(markets,client.newCall(request),onFrame,onFastEvent)
     }
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()
@@ -277,7 +278,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(proof.length in 40..8192 && q.bid(side)>BigDecimal.ZERO && q.bid(side)<BigDecimal(100))
         return PatternSample(q,proof,close)
     }
-    private fun patternReceipt(j:JSONObject):PatternReceipt {
+    internal fun patternReceipt(j:JSONObject):PatternReceipt {
         val r=j.getJSONObject("receipt")
         val id=r.getString("orderId")
         val qty=r.getString("filled").toBigDecimal()
@@ -292,9 +293,9 @@ internal class KalshiPhoneApi(private val context: Context) {
             optionalLong("equityCents"),optionalLong("cashCents"),optionalLong("exchangeCashCents"),
             j.optInt("limitUnits",-1).takeIf{it in 1..9999})
     }
-    fun patternFundingPlan(market:PatternMarket,anchor:Long,wager:Long):JSONObject =
+    fun patternFundingPlan(market:PatternMarket,anchor:Long,wager:Long,fast:Boolean=false):JSONObject =
         call(JSONObject().put("action","pattern_funding_plan").put("market",market.proof)
-            .put("anchorCents",anchor).put("wagerCents",wager).put("manual",true))
+            .put("anchorCents",anchor).put("wagerCents",wager).put("manual",true).put("fast",fast))
 
     fun patternFundingSubmit(proof:String):JSONObject =
         callSerial(JSONObject().put("action","pattern_funding_submit").put("proof",proof),urgent=true)
