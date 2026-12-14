@@ -44,6 +44,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var root:LinearLayout
     private lateinit var state:TextView
     private lateinit var balance:TextView
+    private lateinit var runtime:TextView
+    private lateinit var balanceTitle:TextView
+    private var exportBusy=false
     private lateinit var counts:TextView
     private lateinit var gainLabel:TextView
     private lateinit var lossLabel:TextView
@@ -56,6 +59,16 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private var startRequestId=0
     private val ledger by lazy {KalshiPhoneLedger(this)}
     private val permission=registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val runtimeTimer=object:Runnable{
+        override fun run(){
+            if(unlocked&&::runtime.isInitialized){
+                val ms=KalshiPhoneTradingService.runtimeMillis()?:0L
+                val seconds=ms/1000
+                runtime.text="RUNTIME "+String.format(java.util.Locale.US,"%02d:%02d:%02d",seconds/3600,seconds/60%60,seconds%60)
+                handler.postDelayed(this,1000)
+            }
+        }
+    }
     private val refreshTimer=object:Runnable {
         override fun run(){
             if(unlocked){
@@ -296,10 +309,42 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
 
     private fun copyLogs(){
-        val summary="Kalshi Trader\nStatus: "+ledger.status().reason+"\n\n"+ledger.recentEvents(true)
+        val summary="Kalshi Trader\nStatus: "+ledger.status().reason+"\n"+runtime.text+"\nTrading balance: "+money(ledger.liveBalance())+"\n\n"+ledger.recentEvents(true).take(180_000)
         val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Kalshi Trader logs",summary))
-        Toast.makeText(this,"Logs copied (latest 5000 events)",Toast.LENGTH_SHORT).show()
+        Toast.makeText(this,"Logs copied; saving live CSV",Toast.LENGTH_SHORT).show()
+        exportLiveTrace()
+    }
+    private fun exportLiveTrace(){
+        if(exportBusy)return
+        val source=KalshiLivePriceTrace.latest(ledger.traceDirectory)
+        if(source==null){Toast.makeText(this,"Logs copied; no live CSV exists yet",Toast.LENGTH_LONG).show();return}
+        exportBusy=true
+        Thread({
+            val saved=runCatching{
+                val filename="Kalshi-live-"+System.currentTimeMillis()+".csv"
+                if(Build.VERSION.SDK_INT>=29){
+                    val values=android.content.ContentValues().apply{
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
+                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
+                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS)
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                    }
+                    val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)?:error("TRACE_DOWNLOAD_FAILED")
+                    try{
+                        (contentResolver.openOutputStream(uri)?:error("TRACE_DOWNLOAD_FAILED")).use{KalshiLivePriceTrace.copySnapshot(source,it)}
+                        contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)},null,null)
+                    }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
+                    "Downloads/"+filename
+                }else{
+                    val file=java.io.File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir,filename)
+                    file.outputStream().use{KalshiLivePriceTrace.copySnapshot(source,it)}
+                    file.absolutePath
+                }
+            }
+            saved.fold({ledger.log("TRACE_EXPORT","saved=$it")},{ledger.log("TRACE_EXPORT_FAILED",it.javaClass.simpleName)})
+            runOnUiThread{exportBusy=false;if(!isFinishing)Toast.makeText(this,saved.fold({"Logs copied. CSV saved: "+it},{"Logs copied. CSV failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()}
+        },"KalshiTraceExport").start()
     }
     private fun dashboard(){
         if(!unlocked)return
@@ -308,7 +353,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val content=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(5),dp(8),dp(5),dp(20))}
         scroll.addView(content);root.addView(scroll)
         state=label("TRADING OFF",20f,muted).also{content.addView(it)}
-        content.addView(label("BALANCE",12f,muted))
+        runtime=label("RUNTIME 00:00:00",14f,muted).also{content.addView(it)}
+        balanceTitle=label("BALANCE",12f,muted).also{content.addView(it)}
         balance=label("—",39f).also{content.addView(it)}
         val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
         startButton=button("START"){startDirect()}
@@ -333,6 +379,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             permission.launch(Manifest.permission.POST_NOTIFICATIONS)
         refresh()
         handler.removeCallbacks(refreshTimer);handler.postDelayed(refreshTimer,3000)
+        handler.removeCallbacks(runtimeTimer);handler.post(runtimeTimer)
         if(!ledger.status().active)refreshKalshi(false)
     }
     private fun money(cents:Long):String="$"+BigDecimal(cents).movePointLeft(2).setScale(2,RoundingMode.UNNECESSARY).toPlainString()
@@ -346,6 +393,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.locked->"SAFETY LOCK · ${s.reason}"
             !s.active&&worker->"STOPPING · RECONCILING"
             s.active&&cutoff!=null->"PAUSED · $cutoff · RESETS MIDNIGHT ET"
+            s.active&&ledger.dailyStake()<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS->"MONITORING ONLY · STAKE "+money(ledger.dailyStake())+" < "+money(KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)
             s.active&&KalshiPhoneApi.inRateLimitCooldown()->"API COOLDOWN"
             s.active&&!worker->"WORKER NOT RUNNING"
             s.active&&s.reason!="TRADING_ACTIVE"->s.reason
@@ -354,10 +402,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             checkingBalance->"VERIFYING BALANCE"
             else->s.reason
         }
-        val on=s.active&&worker&&!s.locked&&cutoff==null&&!KalshiPhoneApi.inRateLimitCooldown()
+        val on=s.active&&worker&&!s.locked&&cutoff==null&&!KalshiPhoneApi.inRateLimitCooldown()&&ledger.dailyStake()>=KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS
         state.text=(if(on)"TRADING ON" else "TRADING OFF")+(if(reason.isBlank())"" else "\n$reason")
         state.setTextColor(if(on)green else if(s.locked)red else muted)
-        balance.text=s.equity?.let{money(it)}?:"—"
+        val selected=ledger.liveBalance()
+        balanceTitle.text=if(selected>0L)"TRADING BALANCE" else "ACCOUNT BALANCE"
+        balance.text=if(selected>0L)money(selected) else s.equity?.let{money(it)}?:"—"
         startButton.isEnabled=!worker&&!s.active&&!s.locked&&!authorizingStart&&!checkingBalance&&!ledger.hasUnresolvedPattern()
         stopButton.isEnabled=true
         recoveryButton.visibility=if(!s.active&&!worker&&ledger.recoveryTargets().isNotEmpty())android.view.View.VISIBLE else android.view.View.GONE
@@ -370,6 +420,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     override fun onDestroy(){
         handler.removeCallbacks(refreshTimer)
+        handler.removeCallbacks(runtimeTimer)
         if(authorizingStart){startRequestId++;if(!KalshiPhoneTradingService.isWorkerRunning())KalshiPhoneApi(this).clearSession()}
         super.onDestroy()
     }

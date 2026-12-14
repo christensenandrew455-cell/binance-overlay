@@ -1,0 +1,5 @@
+# Live diagnostics
+
+The selected trading balance is distinct from total account equity. At $5, 5% is $0.25, below the conservative $0.87 one-contract minimum. The worker monitors but cannot buy; position sizing has not been increased. A selected $17.40 is the arithmetic minimum under the existing rule, not a recommendation to fund it.
+
+COPY LOGS copies recent audit text and saves one complete-prefix CSV of the current recording in Downloads on Android 10+. CSV records actual order-book frames and source-timestamped CF Benchmarks BRTI ticks, one best-effort combined snapshot per second, and actual entry decisions. Missing/stale sources are marked, not interpolated. BRTI is collected from an independent authenticated read-only websocket relay; access and real-network behavior require verification. Capture covers the entire active BTC market and is independent of stake and daily cutoff. Quotes are not trade prints. APK R8/resource shrinking removes unreachable code without deleting historical source files from git.

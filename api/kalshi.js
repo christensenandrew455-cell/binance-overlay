@@ -306,7 +306,7 @@ module.exports=async function handler(req,res){
       patternExitVersion:"off-minute-fok-entry-v1",
       patternRiskVersion:"fresh-balance-v1",
       patternDiscoveryVersion:"next-market-v1",
-      patternStreamVersion:"four-coin-orderbook-delta-v1",
+      patternStreamVersion:"btc-full-window-recording-v2",
       patternFastPreviewVersion:"server-prepared-read-only-v1",
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
@@ -483,6 +483,11 @@ module.exports=async function handler(req,res){
       const record=await gateway.exit({kalshi,position,quote:q,attempt:body.attempt});
       return res.status(200).json({receipt:record.receipt,token:patternProof(req,"receipt",record)});
     }
+    if(action==="pattern_brti_stream"){
+      authenticate(req);
+      const {streamBrti}=require("../lib/kalshi-brti-stream");
+      return await streamBrti(req,res,wsAuthHeaders(),()=>authenticate(req));
+    }
     if(action==="pattern_live_stream"||action==="pattern_fast_preview"){
       authenticate(req);
       const coins=require("../lib/kalshi-60-live").COINS;
@@ -494,7 +499,7 @@ module.exports=async function handler(req,res){
       if(adaptive&&(!require("../lib/kalshi-adaptive-btc").enabled()||claims.some(m=>!m||patternSchedule.coinForTicker(m.ticker)!=="BTC")))return reject(res,409,"PATTERN_NOT_MATCHED");
       if(claims.some(m=>!m||!coins.includes(patternSchedule.coinForTicker(m.ticker))||
         !Number.isSafeInteger(m.exchangeIndex)||m.exchangeIndex<0||
-        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-(adaptive?365000:145000)||now>=Date.parse(m.closeTime))||
+        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-(adaptive?900000:145000)||now>=Date.parse(m.closeTime))||
         new Set(claims.map(m=>m.ticker)).size!==claims.length||
         new Set(claims.map(m=>m.closeTime)).size!==1||
         new Set(claims.map(m=>patternSchedule.coinForTicker(m.ticker))).size!==claims.length)

@@ -29,7 +29,7 @@ jobs:
           node-version: "22"
 
       - name: Verify password authorization and Kalshi bridge tests
-        run: node --test tools/test_vercel_bridge.js test/kalshi-daily-btc.test.js test/kalshi-adaptive-btc.test.js test/kalshi-pattern-gateway.test.js
+        run: node --test tools/test_vercel_bridge.js test/kalshi-daily-btc.test.js test/kalshi-adaptive-btc.test.js test/kalshi-pattern-gateway.test.js test/kalshi-brti-stream.test.js test/kalshi-pattern-live-stream.test.js
 
       - name: Install Android SDK packages
         run: |
@@ -75,6 +75,8 @@ jobs:
           APK="app/build/outputs/apk/release/app-release.apk"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
           cp "$APK" Kalshi-Trader.apk
+          ls -lh Kalshi-Trader.apk
+          echo "APK size: $(stat -c%s Kalshi-Trader.apk) bytes" >> "$GITHUB_STEP_SUMMARY"
           rm -f "$ANDROID_SIGNING_STORE_PATH"
 
       - name: Save APK as workflow artifact

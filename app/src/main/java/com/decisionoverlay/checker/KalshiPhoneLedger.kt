@@ -380,7 +380,7 @@ internal class KalshiPhoneLedger(context: Context) :
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        if(wager<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","User budget ${wager}c is saved; no whole-contract order fits the minimum entry cost.")
+        if(wager<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","selectedCents=$manual stakeCents=$wager minimumOrderCents=${KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS}; monitoring only; no order fits.")
         return "ACTIVE"
     }
 
