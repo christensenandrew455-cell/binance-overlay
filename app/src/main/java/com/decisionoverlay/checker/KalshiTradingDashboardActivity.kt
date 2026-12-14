@@ -47,6 +47,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var runtime:TextView
     private lateinit var balanceTitle:TextView
     private var exportBusy=false
+    private var exportStatus=""
+    private var pendingExportName:String?=null
+    private lateinit var exportStatusLabel:TextView
     private lateinit var counts:TextView
     private lateinit var gainLabel:TextView
     private lateinit var lossLabel:TextView
@@ -59,6 +62,26 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private var startRequestId=0
     private val ledger by lazy {KalshiPhoneLedger(this)}
     private val permission=registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val csvSavePicker=registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        val sourceName=pendingExportName
+        pendingExportName=null
+        if(uri==null){reportExport("CSV not saved: save dialog cancelled");return@registerForActivityResult}
+        val source=sourceName?.let{java.io.File(ledger.traceDirectory,it)}
+        if(source==null||!source.isFile){reportExport("CSV not saved: recording no longer available");return@registerForActivityResult}
+        exportBusy=true
+        Thread({
+            val result=runCatching{
+                (contentResolver.openOutputStream(uri,"wt")?:error("TRACE_DOWNLOAD_FAILED")).use{
+                    KalshiLivePriceTrace.copySnapshot(source,it)
+                }
+            }
+            runOnUiThread{
+                exportBusy=false
+                result.fold({reportExport("CSV saved to selected location",true)},
+                    {reportExport("CSV save failed: "+(it.message?:it.javaClass.simpleName))})
+            }
+        },"KalshiTracePickerExport").start()
+    }
     private val runtimeTimer=object:Runnable{
         override fun run(){
             if(unlocked&&::runtime.isInitialized){
@@ -81,6 +104,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingExportName=savedInstanceState?.getString("pendingTraceExport")
+        exportStatus=savedInstanceState?.getString("traceExportStatus").orEmpty()
         window.statusBarColor=bg
         window.navigationBarColor=bg
         supportActionBar?.hide()
@@ -315,36 +340,69 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         Toast.makeText(this,"Logs copied; saving live CSV",Toast.LENGTH_SHORT).show()
         exportLiveTrace()
     }
+    private fun reportExport(message:String,success:Boolean=false){
+        exportStatus=message
+        if(::exportStatusLabel.isInitialized)exportStatusLabel.text=message
+        ledger.log(if(success)"TRACE_EXPORT" else "TRACE_EXPORT_STATUS",message)
+        if(!isFinishing)Toast.makeText(this,message,Toast.LENGTH_LONG).show()
+    }
+    private fun pickExportLocation(source:java.io.File,filename:String,reason:String){
+        reportExport("Automatic CSV save failed: "+reason+". Choose a location to save.")
+        pendingExportName=source.name
+        runCatching{csvSavePicker.launch(filename)}.onFailure{
+            pendingExportName=null
+            reportExport("CSV save picker failed: "+(it.message?:it.javaClass.simpleName))
+        }
+    }
     private fun exportLiveTrace(){
-        if(exportBusy)return
+        if(exportBusy||pendingExportName!=null){reportExport("CSV export already in progress");return}
         val source=KalshiLivePriceTrace.latest(ledger.traceDirectory)
-        if(source==null){Toast.makeText(this,"Logs copied; no live CSV exists yet",Toast.LENGTH_LONG).show();return}
+        if(source==null){reportExport("CSV not saved: no live recording exists. Start trading to record prices.");return}
+        val filename="Kalshi-live-"+System.currentTimeMillis()+".csv"
         exportBusy=true
+        reportExport("Saving live CSV…")
+        if(Build.VERSION.SDK_INT<29){
+            exportBusy=false
+            pickExportLocation(source,filename,"Android requires a save location")
+            return
+        }
         Thread({
             val saved=runCatching{
-                val filename="Kalshi-live-"+System.currentTimeMillis()+".csv"
-                if(Build.VERSION.SDK_INT>=29){
-                    val values=android.content.ContentValues().apply{
-                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
-                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
-                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS)
-                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
-                    }
-                    val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)?:error("TRACE_DOWNLOAD_FAILED")
-                    try{
-                        (contentResolver.openOutputStream(uri)?:error("TRACE_DOWNLOAD_FAILED")).use{KalshiLivePriceTrace.copySnapshot(source,it)}
-                        contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)},null,null)
-                    }catch(e:Exception){contentResolver.delete(uri,null,null);throw e}
-                    "Downloads/"+filename
-                }else{
-                    val file=java.io.File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?:filesDir,filename)
-                    file.outputStream().use{KalshiLivePriceTrace.copySnapshot(source,it)}
-                    file.absolutePath
+                val values=android.content.ContentValues().apply{
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/csv")
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS+"/")
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
                 }
+                val uri=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)?:error("TRACE_DOWNLOAD_FAILED")
+                try{
+                    (contentResolver.openOutputStream(uri,"wt")?:error("TRACE_DOWNLOAD_FAILED")).use{
+                        KalshiLivePriceTrace.copySnapshot(source,it)
+                    }
+                    val size=contentResolver.openFileDescriptor(uri,"r")?.use{it.statSize}?:error("TRACE_DOWNLOAD_UNREADABLE")
+                    check(size>0){"TRACE_DOWNLOAD_EMPTY"}
+                    check(contentResolver.update(uri,android.content.ContentValues().apply{
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)
+                    },null,null)==1){"TRACE_DOWNLOAD_NOT_PUBLISHED"}
+                    val actual=contentResolver.query(uri,arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME),null,null,null)?.use{
+                        if(it.moveToFirst())it.getString(0) else null
+                    }?:filename
+                    "Downloads/"+actual
+                }catch(e:Exception){runCatching{contentResolver.delete(uri,null,null)};throw e}
             }
-            saved.fold({ledger.log("TRACE_EXPORT","saved=$it")},{ledger.log("TRACE_EXPORT_FAILED",it.javaClass.simpleName)})
-            runOnUiThread{exportBusy=false;if(!isFinishing)Toast.makeText(this,saved.fold({"Logs copied. CSV saved: "+it},{"Logs copied. CSV failed: "+it.javaClass.simpleName}),Toast.LENGTH_LONG).show()}
+            runOnUiThread{
+                exportBusy=false
+                if(!isFinishing&&!isDestroyed)saved.fold(
+                    {reportExport("CSV saved: "+it,true)},
+                    {pickExportLocation(source,filename,it.message?:it.javaClass.simpleName)}
+                )
+            }
         },"KalshiTraceExport").start()
+    }
+    override fun onSaveInstanceState(outState:Bundle){
+        outState.putString("pendingTraceExport",pendingExportName)
+        outState.putString("traceExportStatus",exportStatus)
+        super.onSaveInstanceState(outState)
     }
     private fun dashboard(){
         if(!unlocked)return
@@ -373,6 +431,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         lossLabel=label("MONEY LOST TODAY —",16f,red).also{content.addView(it)}
         content.addView(label("LOGS",17f))
         content.addView(button("COPY LOGS"){copyLogs()})
+        exportStatusLabel=label(exportStatus,12f,muted).also{content.addView(it)}
         recoveryButton=button("REVIEW UNRESOLVED TRADE"){recoverSettledTrades()}.also{content.addView(it)}
         logs=label("—",11f,muted).apply{gravity=Gravity.START;setTextIsSelectable(true)}.also{content.addView(it)}
         if(Build.VERSION.SDK_INT>=33&&ContextCompat.checkSelfPermission(this,Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
