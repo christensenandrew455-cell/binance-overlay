@@ -220,3 +220,19 @@ test("BTC85 IOC caps price, count and fresh account budget",async()=>{
  await assert.rejects(enter({...args,kalshi:g.kalshi}),/PATTERN_ENTRY_PRICE_MOVED/);
  assert.equal(g.writes.length,0);
 });
+
+test("BTC85 book fetch begins while funds are pending and the exact cap remains",async()=>{
+ const {RULE_ID}=require("../lib/kalshi-adaptive-btc");
+ const e={...entry,observedAt:close-120000,yesBid:1500,yesAsk:1600};
+ const f=fake();f.setNextFill("1.00");
+ f.setBook({yes_dollars:[["0.15","200.00"]],no_dollars:[["0.84","200.00"]]});
+ let release;const pending=new Promise(resolve=>{release=resolve;});
+ let books=0;
+ const promise=enter({...base,id:RULE_ID,prior:e,entry:e,mirrored:true,
+  anchorCents:2000,wagerCents:100,marketFunds:()=>pending,now:()=>e.observedAt+100,
+  kalshi:(method,path,body)=>{if(path.startsWith("/markets/orderbooks?"))books++;return f.kalshi(method,path,body);}});
+ assert.equal(books,1);assert.equal(f.writes.length,0);
+ release({equityCents:2000,cashCents:2000,exchangeCashCents:2000});
+ const result=await promise;
+ assert.equal(books,1);assert.equal(result.limitUnits,8500);assert.equal(f.writes.length,1);
+});
