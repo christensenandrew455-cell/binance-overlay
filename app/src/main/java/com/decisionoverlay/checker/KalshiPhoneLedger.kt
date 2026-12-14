@@ -208,11 +208,18 @@ internal class KalshiPhoneLedger(context: Context) :
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&ticker in pendingFastReviews())
         patternNoFill(ticker,"EXCHANGE_REVIEW_CONFIRMED_NO_FILL")
     }
+    @Synchronized fun attachReviewedFastOrder(ticker:String,orderId:String,side:String){
+        check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&ticker in pendingFastReviews())
+        require(side in setOf("YES","NO")&&Regex("^[-A-Za-z0-9]{8,128}$").matches(orderId))
+        val st=writableDatabase.compileStatement("UPDATE pattern_orders SET outcome=?,mirrored=?,buy_order=? WHERE ticker=? AND rule_id=94 AND status='CLAIMED' AND buy_order IS NULL AND outcome IN ('PENDING',?)")
+        st.use{it.bindString(1,side);it.bindLong(2,if(side=="NO")1L else 0L);it.bindString(3,orderId);it.bindString(4,ticker);it.bindString(5,side);check(it.executeUpdateDelete()==1)}
+        log("FAST_REVIEW_ORDER_FOUND","market=$ticker order=$orderId side=$side; settlement verification required")
+    }
     @Synchronized fun unlockVerifiedFastReview(){
         val s=status()
         if(s.locked&&s.reason.startsWith("FAST_ENTRY_REVIEW")&&!s.active&&!hasUncertainOrders()&&fundingPending()==null){
             writableDatabase.execSQL("UPDATE state SET locked=0,active=0,reason='FAST_REVIEW_CLEARED' WHERE id=1")
-            log("FAST_REVIEW_CLEARED","Exchange verified no unresolved bot orders. Press Start to authorize again; daily and session limits retained.")
+            log("FAST_REVIEW_CLEARED","Exchange verified no unresolved bot orders. Daily and session limits retained; normal Start authorization required.")
         }
     }
     @Synchronized fun bindFastSide(ticker:String,side:String){

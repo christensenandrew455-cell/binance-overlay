@@ -514,7 +514,7 @@ module.exports=async function handler(req,res){
       if(adaptive&&(!require("../lib/kalshi-adaptive-btc").enabled()||claims.some(m=>!m||patternSchedule.coinForTicker(m.ticker)!=="BTC")))return reject(res,409,"PATTERN_NOT_MATCHED");
       if(claims.some(m=>!m||!coins.includes(patternSchedule.coinForTicker(m.ticker))||
         !Number.isSafeInteger(m.exchangeIndex)||m.exchangeIndex<0||
-        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-(adaptive?900000:145000)||now>=Date.parse(m.closeTime))||
+        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-(adaptive?270000:145000)||now>=Date.parse(m.closeTime))||
         new Set(claims.map(m=>m.ticker)).size!==claims.length||
         new Set(claims.map(m=>m.closeTime)).size!==1||
         new Set(claims.map(m=>patternSchedule.coinForTicker(m.ticker))).size!==claims.length)

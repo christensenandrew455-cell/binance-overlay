@@ -29,7 +29,7 @@ jobs:
           node-version: "22"
 
       - name: Verify password authorization and Kalshi bridge tests
-        run: node --test tools/test_vercel_bridge.js test/kalshi-daily-btc.test.js test/kalshi-adaptive-btc.test.js test/kalshi-pattern-gateway.test.js test/kalshi-brti-stream.test.js test/kalshi-pattern-live-stream.test.js
+        run: node --test tools/test_vercel_bridge.js test/kalshi-daily-btc.test.js test/kalshi-adaptive-btc.test.js test/kalshi-pattern-gateway.test.js test/kalshi-brti-stream.test.js test/kalshi-pattern-live-stream.test.js test/kalshi-btc85-fast-entry.test.js test/kalshi-fast-claim-review.test.js
 
       - name: Install Android SDK packages
         run: |
