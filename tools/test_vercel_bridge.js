@@ -99,6 +99,8 @@ test("Password verified on Start creates a token; bad passwords cannot trade",()
   const caps=await call({action:"capabilities"});
   assert.equal(caps.body.tradingEnabled,true);
   assert.equal(caps.body.reason,"PASSWORD_START_AVAILABLE");
+  assert.equal(caps.body.patternClockVersion,"monotonic-server-clock-v1");
+  assert.ok(Number.isSafeInteger(caps.body.serverTimeMs)&&Math.abs(Date.now()-caps.body.serverTimeMs)<5000);
   const incorrect=await call({action:"start_session",password:"wrong"});
   assert.equal(incorrect.statusCode,401);
   assert.equal(incorrect.body.error,"PASSWORD_INCORRECT");
@@ -110,6 +112,7 @@ test("Password verified on Start creates a token; bad passwords cannot trade",()
   assert.equal(login.statusCode,200);
   assert.ok(login.body.sessionToken.length>50);
   assert.ok(login.body.expiresAt>Date.now());
+  assert.ok(Number.isSafeInteger(login.body.serverTimeMs)&&Math.abs(Date.now()-login.body.serverTimeMs)<5000);
   const bad=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",count:3},
     "POST",{authorization:"Bearer "+login.body.sessionToken+"a"});
   assert.equal(bad.statusCode,403);
