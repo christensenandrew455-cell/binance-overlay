@@ -11,7 +11,8 @@ import java.util.concurrent.TimeUnit
 internal class KalshiPatternStream(
     val markets:List<KalshiPhoneApi.PatternMarket>, private val call:Call,
     private val onFrame:(Frame,Long)->Unit={_,_->},
-    private val onFastEvent:(JSONObject)->Unit={}
+    private val onFastEvent:(JSONObject)->Unit={},
+    private val onDiagnostic:(String)->Unit={}
 ):AutoCloseable {
     data class Frame(val ticker:String,val sample:KalshiPhoneApi.PatternSample?,val at:Long,
                      val connection:String,val seq:Long,val exchangeAt:Long?,val receivedAt:Long,val entryEnabled:Boolean)
@@ -39,10 +40,22 @@ internal class KalshiPatternStream(
                 val source=response.body?.source()?:error("STREAM_EMPTY")
                 var lastSeq=0L
                 var streamId:String?=null
+                var lastDiagnostic:Long?=null
+                fun report(kind:String,at:Long,exchangeAt:Long?=null){
+                    val elapsed=android.os.SystemClock.elapsedRealtime()
+                    val last=lastDiagnostic
+                    if(last==null||elapsed-last>=30_000L){
+                        lastDiagnostic=elapsed
+                        onDiagnostic("kind=$kind serverAt=$at exchangeAt=$exchangeAt phoneAt=${System.currentTimeMillis()} relayAgeMs=${KalshiServerClock.nowMs()-at} ${KalshiServerClock.diagnostic()}")
+                    }
+                }
                 while(!closed&&!source.exhausted()){
                     val frame=JSONObject(source.readUtf8LineStrict(16384))
                     val at=frame.getLong("at")
-                    require(System.currentTimeMillis()-at in -2000L..5000L){"STREAM_STALE"}
+                    // Control frames carry actual order outcomes. Do not
+                    // discard a receipt because the handset clock differs.
+                    val relayFresh=KalshiServerClock.relayFresh(at,5000L)
+                    if(!relayFresh)report(frame.getString("type"),at)
                     when(frame.getString("type")){
                         "heartbeat"->ready=frame.optInt("ready",0)
                         "fast_result","fast_idle","fast_unknown","fast_cycle"->synchronized(evaluationLock){
@@ -63,13 +76,15 @@ internal class KalshiPatternStream(
                                 require(j.getLong("streamSeq")==seq&&j.getLong("observedAt")==at&&
                                     Instant.parse(j.getString("closeTime"))==market.close&&
                                     j.getInt("exchangeIndex")==market.exchangeIndex){"STREAM_INVALID_SAMPLE"}
-                                require(System.currentTimeMillis()-j.getLong("exchangeAt") in -2000L..5000L){"STREAM_EXCHANGE_STALE"}
+                                val exchangeAt=j.getLong("exchangeAt")
+                                val quoteFresh=relayFresh&&at-exchangeAt in -2000L..2000L
+                                if(!quoteFresh)report("QUOTE_WITHHELD",at,exchangeAt)
                                 val bid=BigDecimal(j.getInt("yesBid")).movePointLeft(2)
                                 val ask=BigDecimal(j.getInt("yesAsk")).movePointLeft(2)
                                 val proof=j.getString("proof")
                                 require(bid>=BigDecimal.ZERO&&bid<ask&&ask<=BigDecimal(100)&&
                                     (bid>BigDecimal.ZERO||ask<BigDecimal(100))&&proof.length in 40..8192){"STREAM_BAD_QUOTE"}
-                                KalshiPhoneApi.PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(at),bid,ask,id,seq),proof,market.close)
+                                if(quoteFresh)KalshiPhoneApi.PatternSample(KalshiPatternCatalog.Quote(ticker,Instant.ofEpochMilli(at),bid,ask,id,seq),proof,market.close) else null
                             }
                             synchronized(evaluationLock){
                                 if(closed)return@use

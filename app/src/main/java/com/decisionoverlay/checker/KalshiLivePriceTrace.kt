@@ -109,7 +109,7 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         if(name !in setOf("PATTERN_SIGNAL","PATTERN_CLAIM","PATTERN_ENTRY_RECEIPT","PATTERN_ORDER_BUDGET",
                 "PATTERN_NO_FILL","PATTERN_OPEN","PATTERN_EXIT_SENT","PATTERN_EXIT_RECEIPT","PATTERN_EXIT_FILL",
                 "PATTERN_EXIT_RETRY","PATTERN_EXIT_TRIGGER","PATTERN_SETTLED","PATTERN_STREAM_START","PATTERN_STREAM_END",
-                "BTC85_SCAN","BTC85_HIT","BTC85_MANAGED","BRTI_CONNECTED","BRTI_GAP","RECORDER_START","DAILY_LOSS_CUTOFF","DAILY_PROFIT_CUTOFF","DAILY_RESET","SETTLEMENT_RESULT","SETTLEMENT_VERIFIED","PATTERN_HEARTBEAT","PATTERN_AUDIT","PATTERN_WORKER_ERROR","PATTERN_WATCH","PATTERN_PREFETCH","PATTERN_LIVE_SCAN","POSITION_WARNING","PATTERN_SKIP","PATTERN_BUDGET_BLOCK","PATTERN_FILL_READ","FORCE_STOP","STOP","LIVE_BALANCE"))return
+                "BTC85_SCAN","BTC85_HIT","BTC85_MANAGED","SERVER_CLOCK_SYNC","STREAM_TIMESTAMP_DIAGNOSTIC","FAST_STREAM_VERIFY","FAST_STREAM_VERIFY_WAIT","FAST_STREAM_RESUMED","FAST_ARM_RETRY","BRTI_TIMESTAMP_REJECTED","BRTI_CONNECTED","BRTI_GAP","RECORDER_START","DAILY_LOSS_CUTOFF","DAILY_PROFIT_CUTOFF","DAILY_RESET","SETTLEMENT_RESULT","SETTLEMENT_VERIFIED","PATTERN_HEARTBEAT","PATTERN_AUDIT","PATTERN_WORKER_ERROR","PATTERN_WATCH","PATTERN_PREFETCH","PATTERN_LIVE_SCAN","POSITION_WARNING","PATTERN_SKIP","PATTERN_BUDGET_BLOCK","PATTERN_FILL_READ","FORCE_STOP","STOP","LIVE_BALANCE"))return
         val ticker=Regex("market=([A-Za-z0-9-]+)").find(detail)?.groupValues?.get(1)
         offer(Row(csv("EVENT",at,ticker,null,null,null,null,null,null,null,null,null,null,null,null,null,name,detail)))
     }
@@ -157,8 +157,8 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
                     val lost=dropped.getAndSet(0)
                     synchronized(fileLock){
                         if(lost>0)writer.appendLine(csv("GAP",System.currentTimeMillis(),null,null,null,null,null,null,null,null,null,null,null,null,null,null,"TRACE_QUEUE_OVERFLOW","dropped=$lost")+",,,,")
-                        for(row in batch)writer.appendLine(row.line+","+btcColumns(row.btc,row.frame?.receivedAt?:System.currentTimeMillis()))
-                        val now=System.currentTimeMillis()
+                        for(row in batch)writer.appendLine(row.line+","+btcColumns(row.btc,row.frame?.at?:KalshiServerClock.nowMs()))
+                        val now=KalshiServerClock.nowMs()
                         if(running&&now/1000L!=lastSecond){lastSecond=now/1000L;writer.appendLine(second(now))}
                         writer.flush()
                     }
@@ -177,7 +177,7 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
                         val start=row.close-60_000L
                         minutes.getOrPut(f.ticker to start){Minute(f.ticker,row.close,start)}.add(f)
                     }
-                    if(queue.isEmpty())finishMinutes(System.currentTimeMillis())
+                    if(queue.isEmpty())finishMinutes(KalshiServerClock.nowMs())
                 }
                 finishMinutes(System.currentTimeMillis(),true)
             }

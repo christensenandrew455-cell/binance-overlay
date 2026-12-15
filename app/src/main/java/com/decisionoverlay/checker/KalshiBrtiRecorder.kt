@@ -16,6 +16,7 @@ internal class KalshiBrtiRecorder(private val api:KalshiPhoneApi,private val tra
                 val request=api.brtiCall()
                 call=request
                 if(!running){request.cancel();break}
+                var lastRejected:Long?=null
                 request.execute().use{response->
                     if(!response.isSuccessful)error("BRTI_HTTP_"+response.code)
                     val source=response.body?.source()?:error("BRTI_EMPTY")
@@ -25,10 +26,19 @@ internal class KalshiBrtiRecorder(private val api:KalshiPhoneApi,private val tra
                             "brti"->{
                                 val ts=frame.getLong("sourceMs")
                                 val price=frame.getString("price").toBigDecimal()
-                                if(price.signum()>0&&System.currentTimeMillis()-ts in -2000L..10000L){
+                                val at=frame.getLong("at")
+                                val fresh=KalshiServerClock.relayFresh(at,5000L)&&at-ts in -2000L..10000L&&KalshiServerClock.relayFresh(ts,10000L)
+                                if(price.signum()>0&&fresh){
                                     trace.brti(price,ts,System.currentTimeMillis())
                                     if(!received)ledger.log("BRTI_CONNECTED","actual CF Benchmarks BTC index ticks received")
                                     received=true;delay=1000L
+                                }else{
+                                    val elapsed=android.os.SystemClock.elapsedRealtime()
+                                    val last=lastRejected
+                                    if(last==null||elapsed-last>=30_000L){
+                                        lastRejected=elapsed
+                                        ledger.log("BRTI_TIMESTAMP_REJECTED","sourceMs=$ts serverAt=$at phoneAt=${System.currentTimeMillis()} sourceAgeMs=${KalshiServerClock.nowMs()-ts} ${KalshiServerClock.diagnostic()}")
+                                    }
                                 }
                             }
                             "heartbeat"->Unit

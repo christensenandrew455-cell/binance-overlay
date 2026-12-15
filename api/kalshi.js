@@ -300,6 +300,8 @@ module.exports=async function handler(req,res){
     const action=body.action;
     if(action==="capabilities") return res.status(200).json({
       kalshiReadEnabled:true,
+      serverTimeMs:Date.now(),
+      patternClockVersion:"monotonic-server-clock-v1",
       scheduleVersion:"original-hours-v1",
       patternScheduleVersion:require("../lib/kalshi-adaptive-btc").enabled()?require("../lib/kalshi-adaptive-btc").VERSION:"adaptive-disabled",
       patternLiveExecutionEnabled:patternExecutionEnabled()&&require("../lib/kalshi-adaptive-btc").enabled(),
@@ -312,7 +314,7 @@ module.exports=async function handler(req,res){
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
-    if(action==="start_session") return res.status(200).json(startSession(body));
+    if(action==="start_session") return res.status(200).json({...startSession(body),serverTimeMs:Date.now()});
     if(action==="history_session") return res.status(200).json(startHistorySession());
     // Licensed index history is NOT exposed through the passwordless public history token.
     if(action==="index_history_session") return res.status(200).json(startSession(body,"kalshi-index-history-v1"));

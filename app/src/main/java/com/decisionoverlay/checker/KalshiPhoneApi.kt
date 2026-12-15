@@ -63,6 +63,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             builder.header("Authorization","Bearer $session")
         }
         val request=builder.build()
+        val clockStarted=SystemClock.elapsedRealtime()
         return (if(urgent) orderHttp else http).newCall(request).execute().use { res ->
             val text=res.body?.string().orEmpty()
             if (!res.isSuccessful) {
@@ -76,8 +77,12 @@ internal class KalshiPhoneApi(private val context: Context) {
                     ?: "NON_JSON_RESPONSE"
                 error("HTTP_${res.code}_$code")
             }
-            runCatching {JSONObject(text)}
+            val result=runCatching {JSONObject(text)}
                 .getOrElse {error("SERVER_JSON_INVALID_${res.code}")}
+            if(payload.optString("action") in setOf("start_session","capabilities")&&result.has("serverTimeMs")){
+                KalshiServerClock.update(result.getLong("serverTimeMs"),clockStarted,SystemClock.elapsedRealtime())
+            }
+            result
         }
     }
     fun quoteStream(ticker:String):KalshiQuoteStream {
@@ -103,7 +108,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         return http.newBuilder().readTimeout(20,TimeUnit.SECONDS).callTimeout(0,TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false).build().newCall(request)
     }
-    fun patternLiveStream(markets:List<PatternMarket>,fastArm:String?=null,onFastEvent:(JSONObject)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
+    fun patternLiveStream(markets:List<PatternMarket>,fastArm:String?=null,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker) in Kalshi60LiveStrategy.coins})
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
         val body=JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
@@ -114,7 +119,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             .post(body.toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
         val client=http.newBuilder().readTimeout(16,TimeUnit.SECONDS)
             .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
-        return KalshiPatternStream(markets,client.newCall(request),onFrame,onFastEvent)
+        return KalshiPatternStream(markets,client.newCall(request),onFrame,onFastEvent,onDiagnostic)
     }
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()
@@ -126,13 +131,13 @@ internal class KalshiPhoneApi(private val context: Context) {
         val token=j.getString("sessionToken")
         require(token.length in 60..2048) {"TRADING_SESSION_INVALID"}
         val expires=j.getLong("expiresAt")
-        require(expires>System.currentTimeMillis()){"TRADING_SESSION_EXPIRED"}
+        require(expires>KalshiServerClock.nowMs()){"TRADING_SESSION_EXPIRED"}
         activeSessionExpiresAt=expires
         activeSession=token
     }
     fun clearSession() { activeSession=null;activeSessionExpiresAt=0L }
     // Never knowingly open a fresh position close to authorization expiry.
-    fun canOpenNewPosition(now:Long=System.currentTimeMillis()) =
+    fun canOpenNewPosition(now:Long=KalshiServerClock.nowMs()) =
         hasSession()&&activeSessionExpiresAt-now>20*60_000L
     fun hasSession(): Boolean = !activeSession.isNullOrBlank()
 
@@ -218,8 +223,11 @@ internal class KalshiPhoneApi(private val context: Context) {
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
             j.optString("patternDiscoveryVersion")!="next-market-v1" ||
             j.optString("patternStreamVersion")!="btc-full-window-recording-v2" ||
-            j.optString("patternManagedCycleVersion")!="btc85-50-at-45s-opposite80-v1")
+            j.optString("patternManagedCycleVersion")!="btc85-50-at-45s-opposite80-v1" ||
+            j.optString("patternClockVersion")!="monotonic-server-clock-v1")
             error("VERCEL_SERVER_UPDATE_PENDING")
+        repeat(2){if(!KalshiServerClock.ready())call(JSONObject().put("action","capabilities"))}
+        require(KalshiServerClock.ready()){"SERVER_CLOCK_SYNC_UNAVAILABLE"}
         return j.optBoolean("patternLiveExecutionEnabled",false)
     }
     data class PatternMarket(val ticker:String,val close:Instant,val proof:String,val exchangeIndex:Int)
@@ -341,7 +349,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         val n=j.getLong("notionalMicros");val f=j.getLong("feeMicros")
         val revenue=j.getLong("revenueMicros");val at=j.getLong("settledAt")
         require(q.signum()>0 && q<=BigDecimal(1000) && n>0 && f>=0 && revenue>=0 &&
-            at>0 && at<=System.currentTimeMillis())
+            at>0 && at<=KalshiServerClock.nowMs()+KalshiServerClock.uncertaintyMs())
         if(!ticker.startsWith("KXBTC15M-"))return RecoveredEntry(ticker,orderId,PatternFill(q,n,f),revenue,at)
         val sale=j.getLong("saleMicros");val payout=j.getLong("settlementMicros")
         val exited=j.getString("exitQuantity").toBigDecimal();val reentered=j.getString("reentryQuantity").toBigDecimal()
