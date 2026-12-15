@@ -27,7 +27,7 @@ internal class KalshiPatternLiveWorker(
     private var prefetchClose=0L
     private var lastMinute=Long.MIN_VALUE
     @Volatile private var liveStream:KalshiPatternStream?=null
-    fun cancelManagedConnection(){liveStream?.close()}
+    @Synchronized fun cancelManagedConnection(){liveStream?.close()}
     private var fastMarket:KalshiPhoneApi.PatternMarket?=null
     private var liveStreamArmed=false
     private val fastEvents=java.util.concurrent.ConcurrentLinkedQueue<org.json.JSONObject>()
@@ -60,7 +60,7 @@ internal class KalshiPatternLiveWorker(
         trace?.contractDisconnected()
         reversalAnchors.clear()
     }
-    private fun maintainLiveStream(now:Long){
+    @Synchronized private fun maintainLiveStream(now:Long){
         drainFastEvents()
         // Stop revokes this stream's new-order authority. Keep the durable
         // position until its actual orders and settlement reconcile.
@@ -76,6 +76,7 @@ internal class KalshiPatternLiveWorker(
         if(current!=null&&(current.closed||current.markets.map{it.ticker}.toSet()!=eligible.map{it.ticker}.toSet()||(!liveStreamArmed&&armCandidate!=null))){
             val failed=current.closed&&eligible.isNotEmpty()&&current.failure !in setOf("STREAM_ROTATE","MARKET_CLOSED")
             ledger.log("PATTERN_STREAM_END","reason="+(current.failure?:"MARKET_ROLL_OR_EXPOSURE"))
+            if(failed&&liveStreamArmed&&exposure()&&now<((position?.market?.close?:pendingEntry?.market?.close)?.toEpochMilli()?:0L))alert("Managed order stream interrupted; stop/reentry no longer guaranteed. Existing exposure will be reconciled at settlement.")
             closeLiveStream()
             if(failed){
                 streamRetryAt=now+streamBackoff
@@ -98,6 +99,7 @@ internal class KalshiPatternLiveWorker(
             }
             liveStreamArmed=arm!=null
             liveStream=api.patternLiveStream(eligible,arm,{event->fastEvents.offer(event)}){frame,close->trace?.quote(frame,close)}
+            if(arm!=null&&!active()){closeLiveStream();return}
             traceEvaluation=true
             ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0 serverArmed=$liveStreamArmed")
         }
@@ -350,7 +352,8 @@ internal class KalshiPatternLiveWorker(
     }
     private fun checkSettlement(now:Long){
         val p=position?:return
-        if(now<p.market.close.toEpochMilli()||now-lastSettlement<20_000L)return
+        val wait=if(p.rule.id==KalshiAdaptiveBtcStrategy.RULE_ID)60_000L else 0L
+        if(now<p.market.close.toEpochMilli()+wait||now-lastSettlement<20_000L)return
         lastSettlement=now
         val market=api.patternStatus(p.market.ticker)
         val status=market.optString("status").lowercase()

@@ -90,3 +90,15 @@ test("managed funding reserves shard cash before entry, no extra initial stake",
  assert.equal(planFunding(args).state,"ready");
  const p=planFunding({...args,managed:true});assert.equal(p.state,"transfer");assert.equal(p.plan.amountCents,100);assert.equal(p.plan.managed,true);
 });
+
+test("no reentry after a missing bid; a stale submission cannot send an order",async()=>{
+ const f=setup();f.enter();f.setAt(close-45000);
+ assert.equal(f.cycle.observe(f.quote(0,100)).notice.stage,"STOP_NO_EXECUTABLE_BID");
+ const g=setup();g.enter();g.setAt(close-45000);
+ const a=g.cycle.observe(g.quote(5000,5100));g.setAt(close-44749);
+ assert.equal((await g.cycle.submit(a)).stage,"STALE_BEFORE_SUBMIT");
+ assert.equal(g.writes.length,0);
+});
+test("settlement history cannot finalize a cycle immediately after market close",async()=>{
+ await assert.rejects(recoverManagedCycle(historical(),{ticker,orderId:"entry-order",side:"YES"},close+59999),/MANAGED_SETTLEMENT_HISTORY_WAIT/);
+});
