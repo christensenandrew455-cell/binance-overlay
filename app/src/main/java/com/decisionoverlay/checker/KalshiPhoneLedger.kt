@@ -66,9 +66,9 @@ internal class KalshiPhoneLedger(context: Context) :
         db.execSQL("UPDATE daily_settings SET day=?,opening_cents=?,paused=0 WHERE id=1",arrayOf(day,opening))
         db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiAdaptiveBtcStrategy.stake(opening)))
     }
-    @Synchronized fun dailyStake(now:Instant=Instant.now()):Long =
+    @Synchronized fun dailyStake(now:Instant=KalshiServerClock.instant()):Long =
         KalshiAdaptiveBtcStrategy.stake(liveBalance())
-    @Synchronized fun refreshDailyStake(now:Instant=Instant.now()):Boolean {
+    @Synchronized fun refreshDailyStake(now:Instant=KalshiServerClock.instant()):Boolean {
         val today=KalshiAdaptiveBtcStrategy.day(now)
         val db=writableDatabase
         db.beginTransaction()
@@ -81,11 +81,11 @@ internal class KalshiPhoneLedger(context: Context) :
         }finally{db.endTransaction()}
     }
     @Synchronized fun sessionAnchor():Long=readableDatabase.rawQuery("SELECT session_anchor FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-    @Synchronized fun dailyProfitReached(now:Instant=Instant.now()):Boolean =
+    @Synchronized fun dailyProfitReached(now:Instant=KalshiServerClock.instant()):Boolean =
         readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());it.getString(0)==KalshiAdaptiveBtcStrategy.day(now)&&it.getInt(1)!=0
         }
-    @Synchronized fun dailyCutoffReason(now:Instant=Instant.now()):String? {
+    @Synchronized fun dailyCutoffReason(now:Instant=KalshiServerClock.instant()):String? {
         val today=KalshiAdaptiveBtcStrategy.day(now)
         val row=readableDatabase.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
@@ -104,7 +104,7 @@ internal class KalshiPhoneLedger(context: Context) :
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long,settledAt:Long=System.currentTimeMillis()){
         if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID&&ruleId!=93&&ruleId!=KalshiAdaptiveBtcStrategy.RULE_ID)return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-        val now=Instant.now()
+        val now=KalshiServerClock.instant()
         val day=KalshiAdaptiveBtcStrategy.day(now)
         val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
@@ -194,7 +194,7 @@ internal class KalshiPhoneLedger(context: Context) :
         return true
     }
     @Synchronized fun releaseUnsubmittedFastClaim(ticker:String,reason:String){
-        require(reason=="STREAM_HTTP_409_FAST_ARM_TOO_EARLY")
+        require(reason in setOf("STREAM_HTTP_409_FAST_ARM_TOO_EARLY","SERVER_CONFIRMED_IDLE"))
         val statement=writableDatabase.compileStatement("DELETE FROM pattern_orders WHERE ticker=? AND status='CLAIMED' AND outcome='PENDING' AND buy_order IS NULL AND rule_id=94")
         statement.use{it.bindString(1,ticker);check(it.executeUpdateDelete()==1)}
         log("FAST_ARM_RETRY","market=$ticker confirmed pre-stream rejection: $reason")
@@ -203,6 +203,12 @@ internal class KalshiPhoneLedger(context: Context) :
         val out=mutableListOf<String>()
         readableDatabase.rawQuery("SELECT ticker FROM pattern_orders WHERE rule_id=94 AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL AND outcome IN ('PENDING','YES','NO')",null).use{while(it.moveToNext())out.add(it.getString(0))}
         return out
+    }
+    @Synchronized fun confirmLiveFastNoOrder(ticker:String){
+        check(KalshiPhoneTradingService.isWorkerRunning()&&ticker in pendingFastReviews())
+        val st=writableDatabase.compileStatement("UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND rule_id=94 AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL")
+        st.use{it.bindString(1,ticker);check(it.executeUpdateDelete()==1)}
+        log("PATTERN_NO_FILL","market=$ticker reason=EXCHANGE_REVIEW_CONFIRMED_NO_FILL")
     }
     @Synchronized fun confirmFastNoOrder(ticker:String){
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&ticker in pendingFastReviews())
@@ -548,7 +554,7 @@ internal class KalshiPhoneLedger(context: Context) :
         val net: Long get() = profit-loss
     }
     @Synchronized fun today(): Today {
-        val date=Instant.now().atZone(zone).toLocalDate()
+        val date=KalshiServerClock.instant().atZone(zone).toLocalDate()
         var w=0;var l=0;var pos=0L;var neg=0L
         readableDatabase.rawQuery(
             "SELECT settled,pnl_cents FROM orders WHERE status='SETTLED' UNION ALL SELECT settled,pnl_cents FROM pattern_orders WHERE status='SETTLED'",null

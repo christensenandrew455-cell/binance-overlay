@@ -29,6 +29,8 @@ internal class KalshiPatternLiveWorker(
     @Volatile private var liveStream:KalshiPatternStream?=null
     @Synchronized fun cancelManagedConnection(){liveStream?.close()}
     private var fastMarket:KalshiPhoneApi.PatternMarket?=null
+    private var reviewMarket:KalshiPhoneApi.PatternMarket?=null
+    private var nextReviewAt=0L
     private var liveStreamArmed=false
     private val fastEvents=java.util.concurrent.ConcurrentLinkedQueue<org.json.JSONObject>()
     private val fastArms=HashMap<Int,String>()
@@ -52,7 +54,15 @@ internal class KalshiPatternLiveWorker(
                         ledger.stop("FAST_ENTRY_DISABLED_BY_SERVER")
                     }
                 }
-                else->force("FAST_ENTRY_REVIEW: STREAM_ENDED_WITHOUT_RESULT")
+                else->{
+                    if(active()){
+                        // Silence is not proof of no order. Preserve the claim
+                        // and block all entries until a closed-market review.
+                        reviewMarket=m;nextReviewAt=0L
+                        ledger.pendingAccounting("FAST_ENTRY_VERIFYING")
+                        ledger.log("FAST_STREAM_VERIFY","market=${m.ticker} reason=${failure?:"NO_TERMINAL_FRAME"}; no new orders until exchange review")
+                    }else force("FAST_ENTRY_REVIEW: STREAM_ENDED_WITHOUT_RESULT")
+                }
             }
             fastMarket=null
         }
@@ -98,7 +108,8 @@ internal class KalshiPatternLiveWorker(
                 arm=fastArms[armCandidate.exchangeIndex]
             }
             liveStreamArmed=arm!=null
-            liveStream=api.patternLiveStream(eligible,arm,{event->fastEvents.offer(event)}){frame,close->trace?.quote(frame,close)}
+            liveStream=api.patternLiveStream(eligible,arm,{event->fastEvents.offer(event)},
+                {detail->ledger.log("STREAM_TIMESTAMP_DIAGNOSTIC",detail)}){frame,close->trace?.quote(frame,close)}
             if(arm!=null&&!active()){closeLiveStream();return}
             traceEvaluation=true
             ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0 serverArmed=$liveStreamArmed")
@@ -155,9 +166,9 @@ internal class KalshiPatternLiveWorker(
     private var uncertainExit=false
     private var lastWarning=""
     private var lastWarningAt=0L
-    private fun exposure()=position!=null || pendingEntry!=null || pendingExit!=null
+    private fun exposure()=position!=null || pendingEntry!=null || pendingExit!=null || reviewMarket!=null
     private fun alert(reason:String){
-        val now=System.currentTimeMillis()
+        val now=KalshiServerClock.nowMs()
         if(reason!=lastWarning || now-lastWarningAt>=60_000L){
             lastWarning=reason;lastWarningAt=now
             ledger.log("POSITION_WARNING",reason)
@@ -166,7 +177,33 @@ internal class KalshiPatternLiveWorker(
     }
     private fun temporaryRead(e:Exception)=KalshiPositionSafety.mayRetryRead(errorCode(e),e is java.io.IOException)
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
-    private fun entryAllowed()=active()&&!ledger.dailyProfitReached()&&api.canOpenNewPosition()
+    private fun entryAllowed()=active()&&reviewMarket==null&&!ledger.dailyProfitReached()&&api.canOpenNewPosition()
+    private fun reviewLostStream(now:Long){
+        val m=reviewMarket?:return
+        val close=m.close.toEpochMilli()
+        if(!api.hasSession()||now>close+900_000L){
+            force("FAST_ENTRY_REVIEW: EXCHANGE_VERIFICATION_TIMEOUT");reviewMarket=null;return
+        }
+        if(now<close+60_000L||now<nextReviewAt)return
+        nextReviewAt=now+20_000L
+        val result=try{api.reviewFastClaim(m.ticker)}catch(e:Exception){
+            ledger.log("FAST_STREAM_VERIFY_WAIT","market=${m.ticker} reason=${errorCode(e)}");return
+        }
+        when(result.getString("state")){
+            "NO_FILL"->{
+                ledger.confirmLiveFastNoOrder(m.ticker)
+                reviewMarket=null
+                fundedShards.clear();fastArms.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
+                balanceRefreshNeeded=true;lastBalanceAttempt=0L
+                ledger.pendingAccounting("TRADING_ACTIVE")
+                ledger.log("FAST_STREAM_RESUMED","market=${m.ticker} exchange confirmed no fill; automatic monitoring resumed if active")
+            }
+            "ORDER_EXISTS"->{
+                force("FAST_ENTRY_REVIEW: EXCHANGE_ORDER_FOUND");reviewMarket=null
+            }
+            else->{force("FAST_ENTRY_REVIEW: EXCHANGE_VERIFICATION_INVALID");reviewMarket=null}
+        }
+    }
     private fun drainFastEvents(){
         while(true){
             val event=fastEvents.poll()?:return
@@ -183,7 +220,16 @@ internal class KalshiPatternLiveWorker(
             try{
                 require(event.getString("ticker")==m.ticker)
                 when(event.getString("type")){
-                    "fast_idle"->{ledger.patternNoFill(m.ticker,"SERVER_NO_SIGNAL");fastMarket=null}
+                    "fast_idle"->{
+                        // This terminal message follows server disarming with no
+                        // submitted entry. Only that explicit result can rearm.
+                        val reason=event.optString("reason")
+                        val retryable=reason in setOf("UPSTREAM_CLOSED","UPSTREAM_ERROR","UPSTREAM_TIMEOUT","UPSTREAM_CONNECT_FAILED","SEQUENCE_GAP","SUBSCRIPTION_ERROR","STREAM_ROTATE")
+                        if(active()&&retryable&&event.getLong("at")<m.close.toEpochMilli()&&KalshiServerClock.nowMs()<m.close.toEpochMilli()){
+                            ledger.releaseUnsubmittedFastClaim(m.ticker,"SERVER_CONFIRMED_IDLE")
+                        }else ledger.patternNoFill(m.ticker,"SERVER_NO_SIGNAL")
+                        fastMarket=null
+                    }
                     "fast_unknown"->{ledger.bindFastSide(m.ticker,event.getString("side"));force("FAST_ENTRY_REVIEW: ORDER_UNCERTAIN");fastMarket=null}
                     "fast_result"->{
                         val side=event.getString("side")
@@ -215,7 +261,7 @@ internal class KalshiPatternLiveWorker(
         val sample=frame.sample?:return
         val m=markets.values.singleOrNull{it.ticker==frame.ticker}?:return
         val at=sample.quote.observedAt.toEpochMilli()
-        val now=System.currentTimeMillis()
+        val now=KalshiServerClock.nowMs()
         val rule=KalshiAdaptiveBtcStrategy.match(m.ticker,m.close,sample.quote,sample.quote)
         val reason=when {
             rule==null->"NO_85C_ENTRY"
@@ -272,7 +318,7 @@ internal class KalshiPatternLiveWorker(
         if(coin!=null){
             discovered[coin]=now
             val m=api.patternCurrentMarket(coin)
-            if(m!=null && Instant.now().isBefore(m.close) && !Instant.now().isBefore(m.close.minusSeconds(900))){
+            if(m!=null && KalshiServerClock.instant().isBefore(m.close) && !KalshiServerClock.instant().isBefore(m.close.minusSeconds(900))){
                 markets[coin]=m
                 ledger.log("PATTERN_WATCH","coin=$coin market=${m.ticker} close=${m.close}")
             }
@@ -288,12 +334,12 @@ internal class KalshiPatternLiveWorker(
         }?:return
         prefetched[nextCoin]=now
         // A prefetch started near rollover can arrive after it. Retry discovery for the new quarter.
-        if(System.currentTimeMillis()/900_000L!=now/900_000L)return
+        if(KalshiServerClock.nowMs()/900_000L!=now/900_000L)return
         val m=try{api.patternCurrentMarket(nextCoin,nextClose)}catch(ex:Exception){
             if(errorCode(ex)=="HTTP_400_INVALID_PATTERN_DISCOVERY_WINDOW"){prefetched.remove(nextCoin);ledger.log("PREFETCH_ROLLOVER","market changed during discovery; retrying current quarter");return}
             throw ex
         }
-        if(m!=null && m.close.toEpochMilli()==nextClose && Instant.now().isBefore(m.close.minusSeconds(900))){
+        if(m!=null && m.close.toEpochMilli()==nextClose && KalshiServerClock.instant().isBefore(m.close.minusSeconds(900))){
             upcoming[nextCoin]=m
             ledger.log("PATTERN_PREFETCH","coin=$nextCoin market=${m.ticker} close=${m.close}")
         }
@@ -328,7 +374,7 @@ internal class KalshiPatternLiveWorker(
                 if(remaining.signum()==0)finish(p,0)
                 else {
                     ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
-                    nextExitPoll=if(f.quantity.signum()>0)0L else System.currentTimeMillis()+exitPollMs
+                    nextExitPoll=if(f.quantity.signum()>0)0L else KalshiServerClock.nowMs()+exitPollMs
                 }
             }
             ledger.pendingAccounting("TRADING_ACTIVE")
@@ -340,7 +386,7 @@ internal class KalshiPatternLiveWorker(
             }else force("PATTERN_ACCOUNTING_REVIEW: "+errorCode(ex))
         }
     }
-    private fun finish(p:Position,settlementMicros:Long,settledAt:Long=System.currentTimeMillis()){
+    private fun finish(p:Position,settlementMicros:Long,settledAt:Long=KalshiServerClock.nowMs()){
         val pnl=ledger.patternFinish(p.market.ticker,settlementMicros,settledAt)
         afterFinish(p,pnl)
     }
@@ -403,7 +449,7 @@ internal class KalshiPatternLiveWorker(
             pendingExit=receipt
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
             lastFillRead=0L
-            recoverAccounting(System.currentTimeMillis())
+            recoverAccounting(KalshiServerClock.nowMs())
         } catch(ex:Exception){
             val code=errorCode(ex)
             // These exact errors originate before the gateway submits an order.
@@ -427,12 +473,12 @@ internal class KalshiPatternLiveWorker(
         val q=api.patternExitSample(p.market,p.rule.side,p.receipt)
         if(q!=null)trace?.snapshot(p.market.ticker,p.market.close.toEpochMilli(),q.quote.ask("YES"),q.quote.ask("NO"),"EXIT_MONITOR",q.quote.observedAt.toEpochMilli())
         if(q==null){
-            if(System.currentTimeMillis()>=p.market.close.toEpochMilli())return
+            if(KalshiServerClock.nowMs()>=p.market.close.toEpochMilli())return
             range.reject("NO_HELD_SIDE_BID")
             alert("No fresh executable bid for ${p.market.ticker}; position remains open.")
             return
         }
-        if(System.currentTimeMillis()-q.quote.observedAt.toEpochMilli() !in 0L..6000L){range.reject("PHONE_STALE_QUOTE");return}
+        if(KalshiServerClock.nowMs()-q.quote.observedAt.toEpochMilli() !in 0L..6000L){range.reject("PHONE_STALE_QUOTE");return}
         range.addHeldBid(p.rule.side,q.quote.bid(p.rule.side))
         KalshiPhoneTradingService.recordPositionQuote(p.market.ticker,q.quote.bid("YES"),q.quote.bid("NO"),
             q.quote.observedAt.toEpochMilli(),p.market.close.toEpochMilli())
@@ -478,7 +524,7 @@ internal class KalshiPatternLiveWorker(
             return
         }
         if(desiredBudget()<=0L)return
-        val m=markets.values.firstOrNull{it.exchangeIndex>=0 && Instant.now().isBefore(it.close) && needsFunding(it)}?:return
+        val m=markets.values.firstOrNull{it.exchangeIndex>=0 && KalshiServerClock.instant().isBefore(it.close) && needsFunding(it)}?:return
         ledger.pendingAccounting("FUNDING_PENDING")
         val prepared=fundingPlan
         if(prepared!=null){
@@ -541,7 +587,7 @@ internal class KalshiPatternLiveWorker(
         }
         // Persisted risk policy is sent to the bridge; cached balances are not
         // purchase authorization. The bridge validates the actual account before writing.
-        if(System.currentTimeMillis()-entry.quote.observedAt.toEpochMilli() !in 0L..6000L){
+        if(KalshiServerClock.nowMs()-entry.quote.observedAt.toEpochMilli() !in 0L..6000L){
             ledger.log("PATTERN_SKIP","market=${m.ticker} reason=ENTRY_QUOTE_STALE")
             return
         }
@@ -566,7 +612,7 @@ internal class KalshiPatternLiveWorker(
             reversalAnchors.clear()
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")
             lastFillRead=0L
-            recoverAccounting(System.currentTimeMillis())
+            recoverAccounting(KalshiServerClock.nowMs())
         } catch(ex:Exception){
             val code=errorCode(ex)
             val definite=code in setOf("HTTP_409_KALSHI_ORDER_REJECTED_409_FILL_OR_KILL_INSUFFICIENT_RESTING_VOLUME",
@@ -645,7 +691,7 @@ internal class KalshiPatternLiveWorker(
         if(!active()||exposure())return
         val frame=stream.next(50L)?:return
         val m=stream.markets.singleOrNull{it.ticker==frame.ticker}?:return
-        val now=System.currentTimeMillis()
+        val now=KalshiServerClock.nowMs()
         if(now>=m.close.toEpochMilli()||stream.closed){trace?.decision(frame,null,null,null,null,"CLOSED_OR_DISCONNECTED");return}
         val range=rangeFor(m.ticker,frame.at)
         range.entryChecks++
@@ -693,7 +739,7 @@ internal class KalshiPatternLiveWorker(
                 }else range.block(block)
                 continue
             }
-            if(System.currentTimeMillis()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");trace?.decision(frame,side,prior.quote.ask(side),state.wager,cost,"STALE");continue}
+            if(KalshiServerClock.nowMs()-s.quote.observedAt.toEpochMilli() !in 0L..6000L){range.block("STALE");trace?.decision(frame,side,prior.quote.ask(side),state.wager,cost,"STALE");continue}
             ledger.log("PATTERN_SIGNAL","market=${m.ticker} rule=${rule.id} side=${rule.side} priorAsk=${prior.quote.ask(side)} ask=${s.quote.ask(side)} stakeCents=${state.wager} requiredCents=$cost stopDistance=5c")
             if(stream.closed){range.block("STREAM_DISCONNECTED");trace?.decision(frame,side,prior.quote.ask(side),state.wager,cost,"STREAM_DISCONNECTED");return}
             trace?.decision(frame,side,prior.quote.ask(side),state.wager,cost,"ENTRY_ATTEMPT")
@@ -763,6 +809,7 @@ internal class KalshiPatternLiveWorker(
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}
+        ledger.log("SERVER_CLOCK_SYNC",KalshiServerClock.diagnostic())
         ledger.log("RECORDER_START","contract quotes final 4m plus BRTI; one-second samples and raw quote updates; missing values are blank")
         try {
         while(active()||exposure()||fastMarket!=null){
@@ -772,17 +819,17 @@ internal class KalshiPatternLiveWorker(
                     ledger.log("SESSION_REAUTH_REQUIRED","Authorization expires soon; press Start to authorize again. No new order sent.")
                     break
                 }
-                auditHeartbeat(System.currentTimeMillis())
+                auditHeartbeat(KalshiServerClock.nowMs())
                 if(KalshiPhoneApi.inRateLimitCooldown()){
                     if(exposure())alert("API cooldown with open or unverified position; check Kalshi directly.")
-                    val cooldownNow=System.currentTimeMillis()
+                    val cooldownNow=KalshiServerClock.nowMs()
                     if(cooldownNow-lastCooldownLogAt>=30_000L){
                         ledger.log("PATTERN_LIVE_SCAN","reason=API_RATE_LIMIT_COOLDOWN")
                         lastCooldownLogAt=cooldownNow
                     }
                     sleep(1000);continue
                 }
-                val now=System.currentTimeMillis()
+                val now=KalshiServerClock.nowMs()
                 rollMarkets(now)
                 flushMinute(now)
                 trace?.market(markets.values.firstOrNull()?.ticker,markets.values.firstOrNull()?.close?.toEpochMilli())
@@ -796,6 +843,7 @@ internal class KalshiPatternLiveWorker(
                 if(!exposure()&&ledger.dailyProfitReached()&&active())ledger.pendingAccounting(ledger.dailyCutoffReason()?:"DAILY_CUTOFF")
                 maintainLiveStream(now)
                 when{
+                    reviewMarket!=null -> reviewLostStream(now)
                     pendingEntry!=null || pendingExit!=null -> recoverAccounting(now)
                     position?.let{now>=it.market.close.toEpochMilli()}==true -> checkSettlement(now)
                     // An open position must not wait at the minute boundary for an exit.
@@ -838,6 +886,6 @@ internal class KalshiPatternLiveWorker(
             // While receiving events, the blocking FIFO wakes immediately on a quote.
             if(exposure()||liveStream==null) sleep(50)
         }
-        } finally { brti.close();closeLiveStream();flushMinute(System.currentTimeMillis(),true);ledger.liveTrace=null;trace?.close();trace=null }
+        } finally { brti.close();closeLiveStream();flushMinute(KalshiServerClock.nowMs(),true);ledger.liveTrace=null;trace?.close();trace=null }
     }
 }

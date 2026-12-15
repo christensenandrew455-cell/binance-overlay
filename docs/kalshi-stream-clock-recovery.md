@@ -1,0 +1,5 @@
+# Stream clock and recovery
+- The start response and capabilities provide millisecond server time. Bounded request/response timing anchors it to Android elapsedRealtime. Local wall-clock skew is logged; it cannot discard actual order receipts. Server order freshness, thresholds and position sizing are unchanged.
+- Stale diagnostic quote samples are withheld without closing the stream merely because of clock skew. Receipt, no-order and uncertainty messages remain processed in order.
+- Explicit terminal server no-entry confirmation releases a claim and permits reconnect on transient stream errors. Missing terminal confirmation preserves the claim, blocks all new entries, and checks finalized-market order history and flat positions at least sixty seconds after close. Only verified no-fill permits automatic continuation. Actual or unresolved orders retain the safety lock. Verification times out after fifteen minutes past close.
+- Raw phone receive timestamps remain in the price trace. The updated APK is required.
