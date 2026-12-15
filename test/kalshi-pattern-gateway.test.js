@@ -213,7 +213,8 @@ test("BTC85 IOC caps price, count and fresh account budget",async()=>{
    now:()=>e.observedAt+2200};
  const r=await enter({...args,kalshi:f.kalshi});
  assert.equal(r.limitUnits,8500);
- assert.equal(r.receipt.requested,"4.00");
+ assert.equal(r.budgetCents,560); // 7% of $80, with the existing fee reserve
+ assert.equal(r.receipt.requested,"6.00");
  assert.equal(f.writes[0].price,"0.1500");
  assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
  const g=fake();g.setBook({yes_dollars:[["0.14","200.00"]],no_dollars:[["0.84","200.00"]]});
