@@ -22,8 +22,11 @@ class KalshiAdaptiveBtcStrategyTest {
     }
     @Test fun perTradeBudgetCutoffsAndEasternReset(){
         val s=KalshiAdaptiveBtcStrategy
-        assertEquals(400L,s.stake(8000L))
-        assertEquals(410L,s.stake(8200L))
+        assertEquals(560L,s.stake(8000L))
+        assertEquals(140L,s.stake(2000L))
+        assertEquals(152L,s.stake(2185L))
+        assertEquals(0L,s.stake(0L))
+        assertEquals(574L,s.stake(8200L))
         assertEquals(8700L,s.stake(1000000L))
         assertNull(s.cutoff(8000L,-799L))
         assertEquals("DAILY_LOSS_CUTOFF",s.cutoff(8000L,-800L))

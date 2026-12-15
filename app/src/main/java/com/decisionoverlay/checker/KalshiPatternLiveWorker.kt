@@ -805,7 +805,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC 85c executable ask; final 4m; at 45s left sell if held bid <=50c; one opposite 80c reentry after full confirmed sale; hold to settlement; 5% per-trade compounding; 100 contracts maximum; -10%/+25% realized daily cutoffs; midnight Eastern; 24h")
+        ledger.log("PATTERN_LIVE","BTC 85c executable ask; final 4m; at 45s left sell if held bid <=50c; one opposite 80c reentry after full confirmed sale; hold to settlement; 7% per-trade compounding; 100 contracts maximum; -10%/+25% realized daily cutoffs; midnight Eastern; 24h")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}

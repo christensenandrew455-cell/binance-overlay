@@ -37,7 +37,7 @@ test("out-of-window, stale, 84c, 86c and expired market never fire",()=>{
 });
 test("arm cannot bypass open position or balance cap",()=>{
  assert.throws(()=>prepareFastBtc({funds:{exchangeIndex:2,equityCents:2000,cashCents:2000,exchangeCashCents:2000},anchorCents:2000,wagerCents:100,open:true}),/OPEN_POSITION_EXISTS/);
- assert.throws(()=>prepareFastBtc({funds:{exchangeIndex:2,equityCents:1600,cashCents:1600,exchangeCashCents:1600},anchorCents:2000,wagerCents:100,open:false}),/PATTERN_BUDGET_UNAVAILABLE/);
+ assert.throws(()=>prepareFastBtc({funds:{exchangeIndex:2,equityCents:1200,cashCents:1200,exchangeCashCents:1200},anchorCents:2000,wagerCents:100,open:false}),/PATTERN_BUDGET_UNAVAILABLE/);
 });
 
 test("warmup permits clock skew but the four-minute trigger remains exact",()=>{
@@ -46,4 +46,17 @@ test("warmup permits clock skew but the four-minute trigger remains exact",()=>{
  assert.equal(armWindow(close,close-270001),false);
  const f=setup();f.setAt(close-240001);assert.equal(f.fast.observe(f.q(8400,8500)),null);
  f.setAt(close-240000);assert.equal(f.fast.observe(f.q(8400,8500)).rule.side,"YES");
+});
+
+test("7 percent of selected balance, limited by actual cash, existing count cap and account equity",()=>{
+ const funds={exchangeIndex:2,equityCents:8000,cashCents:8000,exchangeCashCents:8000};
+ const p=prepareFastBtc({funds,anchorCents:8000,wagerCents:560,open:false});
+ assert.equal(p.budgetCents,560);assert.equal(p.count,6);
+ const q=prepareFastBtc({funds,anchorCents:8000,wagerCents:99999,open:false});
+ assert.equal(q.budgetCents,560);
+ const r=prepareFastBtc({funds:{...funds,exchangeCashCents:250},anchorCents:8000,wagerCents:560,open:false});
+ assert.equal(r.budgetCents,250);assert.equal(r.count,2);
+ const big=prepareFastBtc({funds:{...funds,equityCents:1000000,cashCents:1000000,exchangeCashCents:1000000},anchorCents:1000000,wagerCents:70000,open:false});
+ assert.equal(big.count,100);assert.equal(big.budgetCents,8700);
+ assert.throws(()=>new FastBtcEntry({claim,permit:{...p,budgetCents:561},kalshi:()=>{}}),/FAST_ARM_INVALID/);
 });

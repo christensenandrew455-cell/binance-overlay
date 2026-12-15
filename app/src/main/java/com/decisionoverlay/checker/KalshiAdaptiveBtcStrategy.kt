@@ -7,7 +7,7 @@ import java.time.ZoneId
 /** Executable-quote translation of the simulated BTC 85c settlement strategy.
  * Only an actual fresh 85c ask qualifies. No synthetic fills or momentum filter. */
 internal object KalshiAdaptiveBtcStrategy {
-    const val VERSION = "btc-85-settlement-5pct-et-cutoffs-v1"
+    const val VERSION = "btc-85-settlement-7pct-et-cutoffs-v2"
     const val RULE_ID = 94
     const val LOOKBACK_MS = 240_000L
     const val HISTORY_WINDOW_MS = 360_000L
@@ -15,12 +15,16 @@ internal object KalshiAdaptiveBtcStrategy {
     const val MONITOR_MS = 250L
     const val MIN_BUDGET_CENTS = 87L
     const val MAX_CONTRACTS = 100
+    const val ALLOCATION_PERCENT = 7L
     const val LOSS_PERCENT = 10
     const val PROFIT_PERCENT = 25
     val coins = setOf("BTC")
     private val zone = ZoneId.of("America/New_York")
     fun day(now:Instant = Instant.now()) = now.atZone(zone).toLocalDate().toString()
-    fun stake(balance:Long):Long = (balance.coerceAtLeast(0L)/20L).coerceAtMost(MIN_BUDGET_CENTS*MAX_CONTRACTS)
+    fun stake(balance:Long):Long {
+        val cents=balance.coerceAtLeast(0L)
+        return (cents/100L*ALLOCATION_PERCENT+(cents%100L)*ALLOCATION_PERCENT/100L).coerceAtMost(MIN_BUDGET_CENTS*MAX_CONTRACTS)
+    }
     fun cutoff(opening:Long,net:Long):String? {
         if(opening<=0)return null
         val loss=opening/10L + if(opening%10L==0L)0L else 1L
