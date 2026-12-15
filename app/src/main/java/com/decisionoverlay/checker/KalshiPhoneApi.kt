@@ -107,7 +107,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker) in Kalshi60LiveStrategy.coins})
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
         val body=JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
-        if(fastArm!=null)body.put("fastArm",fastArm)
+        if(fastArm!=null)body.put("fastArm",fastArm).put("managedCycle",true)
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")
@@ -217,7 +217,8 @@ internal class KalshiPhoneApi(private val context: Context) {
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
             j.optString("patternDiscoveryVersion")!="next-market-v1" ||
-            j.optString("patternStreamVersion")!="btc-full-window-recording-v2")
+            j.optString("patternStreamVersion")!="btc-full-window-recording-v2" ||
+            j.optString("patternManagedCycleVersion")!="btc85-50-at-45s-opposite80-v1")
             error("VERCEL_SERVER_UPDATE_PENDING")
         return j.optBoolean("patternLiveExecutionEnabled",false)
     }
@@ -295,7 +296,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternFundingPlan(market:PatternMarket,anchor:Long,wager:Long,fast:Boolean=false):JSONObject =
         call(JSONObject().put("action","pattern_funding_plan").put("market",market.proof)
-            .put("anchorCents",anchor).put("wagerCents",wager).put("manual",true).put("fast",fast))
+            .put("anchorCents",anchor).put("wagerCents",wager).put("manual",true).put("fast",fast).put("managedCycle",fast))
 
     fun patternFundingSubmit(proof:String):JSONObject =
         callSerial(JSONObject().put("action","pattern_funding_submit").put("proof",proof),urgent=true)
@@ -327,19 +328,26 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(j.getString("ticker")==ticker)
         return j
     }
-    data class RecoveredEntry(val ticker:String,val orderId:String,val fill:PatternFill,val revenueMicros:Long,val settledAt:Long)
+    data class RecoveredEntry(val ticker:String,val orderId:String,val fill:PatternFill,val revenueMicros:Long,val settledAt:Long,
+        val saleMicros:Long=0,val settlementMicros:Long=revenueMicros,val exitQuantity:BigDecimal=BigDecimal.ZERO,
+        val reentryQuantity:BigDecimal=BigDecimal.ZERO)
     fun recoverSettledEntry(ticker:String,orderId:String,side:String):RecoveredEntry {
         require(KalshiPatternCatalog.coinFor(ticker)!=null && side in setOf("YES","NO"))
         require(Regex("^[-A-Za-z0-9]{8,128}$").matches(orderId))
         val j=call(JSONObject().put("action","pattern_recover_settled").put("ticker",ticker)
-            .put("orderId",orderId).put("side",side))
+            .put("orderId",orderId).put("side",side).put("managedCycle",ticker.startsWith("KXBTC15M-")))
         require(j.getString("ticker")==ticker && j.getString("orderId")==orderId)
         val q=j.getString("quantity").toBigDecimal()
         val n=j.getLong("notionalMicros");val f=j.getLong("feeMicros")
         val revenue=j.getLong("revenueMicros");val at=j.getLong("settledAt")
         require(q.signum()>0 && q<=BigDecimal(1000) && n>0 && f>=0 && revenue>=0 &&
             at>0 && at<=System.currentTimeMillis())
-        return RecoveredEntry(ticker,orderId,PatternFill(q,n,f),revenue,at)
+        if(!ticker.startsWith("KXBTC15M-"))return RecoveredEntry(ticker,orderId,PatternFill(q,n,f),revenue,at)
+        val sale=j.getLong("saleMicros");val payout=j.getLong("settlementMicros")
+        val exited=j.getString("exitQuantity").toBigDecimal();val reentered=j.getString("reentryQuantity").toBigDecimal()
+        require(sale>=0&&payout>=0&&sale+payout==revenue&&exited>=BigDecimal.ZERO&&exited<=q&&
+            reentered>=BigDecimal.ZERO&&reentered<=q&&(reentered.signum()==0||exited.compareTo(q)==0))
+        return RecoveredEntry(ticker,orderId,PatternFill(q,n,f),revenue,at,sale,payout,exited,reentered)
     }
     fun patternStatus(ticker:String):JSONObject {
         require(KalshiPatternCatalog.coinFor(ticker)!=null)

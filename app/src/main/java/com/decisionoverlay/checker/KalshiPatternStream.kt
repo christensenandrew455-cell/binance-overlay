@@ -45,7 +45,7 @@ internal class KalshiPatternStream(
                     require(System.currentTimeMillis()-at in -2000L..5000L){"STREAM_STALE"}
                     when(frame.getString("type")){
                         "heartbeat"->ready=frame.optInt("ready",0)
-                        "fast_result","fast_idle","fast_unknown"->synchronized(evaluationLock){
+                        "fast_result","fast_idle","fast_unknown","fast_cycle"->synchronized(evaluationLock){
                             if(!closed)onFastEvent(frame)
                         }
                         "end"->error(frame.optString("reason","STREAM_END"))

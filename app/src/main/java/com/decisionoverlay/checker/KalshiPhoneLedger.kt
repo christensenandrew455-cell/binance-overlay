@@ -322,6 +322,26 @@ internal class KalshiPhoneLedger(context: Context) :
             WHERE ticker=? AND status='EXIT_PENDING'""",arrayOf(receipt.orderId,remaining.toPlainString(),fill.notionalMicros,fill.feeMicros,ticker))
         log("PATTERN_EXIT_FILL","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} remaining=$remaining proceedsMicros=${fill.notionalMicros} feesMicros=${fill.feeMicros}")
     }
+    @Synchronized fun patternFinishManaged(ticker:String,r:KalshiPhoneApi.RecoveredEntry):Long {
+        require(r.ticker==ticker&&r.revenueMicros==r.saleMicros+r.settlementMicros)
+        val db=writableDatabase
+        val pnl=java.math.BigDecimal(r.revenueMicros-r.fill.notionalMicros-r.fill.feeMicros).movePointLeft(4)
+            .setScale(0,java.math.RoundingMode.HALF_UP).longValueExact()
+        db.beginTransaction()
+        try{
+            db.rawQuery("SELECT buy_order,quantity FROM pattern_orders WHERE ticker=? AND rule_id=? AND status='OPEN'",
+                arrayOf(ticker,KalshiAdaptiveBtcStrategy.RULE_ID.toString())).use{
+                check(it.moveToFirst()&&it.getString(0)==r.orderId&&it.getString(1).toBigDecimal().compareTo(r.fill.quantity)==0)
+            }
+            db.execSQL("""UPDATE pattern_orders SET status='SETTLED',remaining='0',paid_micros=?,fees_micros=?,
+                returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND rule_id=? AND status='OPEN'""",
+                arrayOf(r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,ticker,KalshiAdaptiveBtcStrategy.RULE_ID))
+            applyLivePnl(db,KalshiAdaptiveBtcStrategy.RULE_ID,pnl,r.settledAt)
+            db.setTransactionSuccessful()
+        }finally{db.endTransaction()}
+        log("PATTERN_SETTLED","market=$ticker pnlCents=$pnl saleMicros=${r.saleMicros} settlementMicros=${r.settlementMicros} reentryQuantity=${r.reentryQuantity}")
+        return pnl
+    }
     @Synchronized fun patternFinish(ticker:String,settlementMicros:Long,settledAt:Long=System.currentTimeMillis()):Long {
         require(settlementMicros>=0)
         val db=writableDatabase

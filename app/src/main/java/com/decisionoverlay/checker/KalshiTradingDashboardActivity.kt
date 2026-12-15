@@ -417,8 +417,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun money(cents:Long):String="$"+BigDecimal(cents).movePointLeft(2).setScale(2,RoundingMode.UNNECESSARY).toPlainString()
     private fun refresh(){
         if(!unlocked||!::balance.isInitialized)return
-        val s=ledger.status()
         val worker=KalshiPhoneTradingService.isWorkerRunning()
+        if(!worker&&ledger.status().active)ledger.stop("TRADING_PROCESS_INTERRUPTED")
+        val s=ledger.status()
         val cutoff=ledger.dailyCutoffReason()
         val reason=when{
             authorizingStart->"AUTHORIZING / SELECTING BALANCE"

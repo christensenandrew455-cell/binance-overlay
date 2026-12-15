@@ -26,7 +26,8 @@ internal class KalshiPatternLiveWorker(
     private val prefetched=HashMap<String,Long>()
     private var prefetchClose=0L
     private var lastMinute=Long.MIN_VALUE
-    private var liveStream:KalshiPatternStream?=null
+    @Volatile private var liveStream:KalshiPatternStream?=null
+    fun cancelManagedConnection(){liveStream?.close()}
     private var fastMarket:KalshiPhoneApi.PatternMarket?=null
     private var liveStreamArmed=false
     private val fastEvents=java.util.concurrent.ConcurrentLinkedQueue<org.json.JSONObject>()
@@ -61,6 +62,9 @@ internal class KalshiPatternLiveWorker(
     }
     private fun maintainLiveStream(now:Long){
         drainFastEvents()
+        // Stop revokes this stream's new-order authority. Keep the durable
+        // position until its actual orders and settlement reconcile.
+        if(!active()&&liveStreamArmed){closeLiveStream();return}
         // Warm up 15s early; server allows 30s margin for clock skew, but evaluates only the last 240s.
         val candidates=markets.values.filter{ now in (it.close.toEpochMilli()-255_000L) until it.close.toEpochMilli() }
         val earliest=candidates.minOfOrNull{it.close}
@@ -164,6 +168,15 @@ internal class KalshiPatternLiveWorker(
     private fun drainFastEvents(){
         while(true){
             val event=fastEvents.poll()?:return
+            if(event.optString("type")=="fast_cycle"){
+                val ticker=event.optString("ticker")
+                val expected=position?.market?.ticker?:pendingEntry?.market?.ticker?:fastMarket?.ticker
+                if(expected!=ticker){force("FAST_ENTRY_REVIEW: MANAGED_EVENT_MISMATCH");continue}
+                val stage=event.optString("stage").take(80)
+                ledger.log("BTC85_MANAGED","market=$ticker stage=$stage side=${event.optString("side")} limitUnits=${event.optInt("limitUnits",0)} bidUnits=${event.optInt("bidUnits",0)} requested=${event.optString("requested")} filled=${event.optString("filled")} order=${event.optString("orderId")} phase=${event.optString("phase")}")
+                if(stage=="MANAGED_WRITE_UNCERTAIN")force("FAST_ENTRY_REVIEW: MANAGED_WRITE_UNCERTAIN")
+                continue
+            }
             val m=fastMarket?:continue
             try{
                 require(event.getString("ticker")==m.ticker)
@@ -327,6 +340,9 @@ internal class KalshiPatternLiveWorker(
     }
     private fun finish(p:Position,settlementMicros:Long,settledAt:Long=System.currentTimeMillis()){
         val pnl=ledger.patternFinish(p.market.ticker,settlementMicros,settledAt)
+        afterFinish(p,pnl)
+    }
+    private fun afterFinish(p:Position,pnl:Long){
         position=null
         wager=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L
         fundedShards.clear();fastArms.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
@@ -349,21 +365,24 @@ internal class KalshiPatternLiveWorker(
             return
         }
         if(result !in setOf("yes","no")){force("PATTERN_SETTLEMENT_REVIEW");return}
-        val paid=if(result==p.rule.side.lowercase())p.remaining.movePointRight(6).longValueExact() else 0L
-        ledger.log("SETTLEMENT_RESULT","market=${p.market.ticker} result=$result side=${p.rule.side} quantity=${p.remaining} payoutMicros=$paid")
         if(p.rule.id==KalshiAdaptiveBtcStrategy.RULE_ID){
-            // Verify the actual exchange settlement and original fills before recording net P/L.
+            // Verify every actual order and fee, including any server stop and flip.
             val verified=try{api.recoverSettledEntry(p.market.ticker,p.receipt.orderId,p.rule.side)}
                 catch(ex:Exception){
                     ledger.log("SETTLEMENT_CONFIRMATION_PENDING","market=${p.market.ticker} reason=${errorCode(ex)}")
                     return
                 }
-            if(verified.fill.quantity.compareTo(p.remaining)!=0||verified.revenueMicros!=paid){
-                force("SETTLEMENT_CONFIRMATION_MISMATCH");return
+            if(verified.fill.quantity.compareTo(p.receipt.filled)!=0){
+                force("FAST_ENTRY_REVIEW: SETTLEMENT_CONFIRMATION_MISMATCH");return
             }
-            ledger.log("SETTLEMENT_VERIFIED","market=${p.market.ticker} payoutMicros=${verified.revenueMicros} feesMicros=${verified.fill.feeMicros} settledAt=${verified.settledAt}")
-            finish(p,verified.revenueMicros,verified.settledAt)
-        }else finish(p,paid)
+            val pnl=ledger.patternFinishManaged(p.market.ticker,verified)
+            ledger.log("SETTLEMENT_VERIFIED","market=${p.market.ticker} result=$result saleMicros=${verified.saleMicros} payoutMicros=${verified.settlementMicros} feesMicros=${verified.fill.feeMicros} exited=${verified.exitQuantity} reentered=${verified.reentryQuantity} settledAt=${verified.settledAt}")
+            afterFinish(p,pnl)
+        }else{
+            val paid=if(result==p.rule.side.lowercase())p.remaining.movePointRight(6).longValueExact() else 0L
+            ledger.log("SETTLEMENT_RESULT","market=${p.market.ticker} result=$result side=${p.rule.side} quantity=${p.remaining} payoutMicros=$paid")
+            finish(p,paid)
+        }
     }
     private fun managePosition(q:KalshiPhoneApi.PatternSample){
         val p=position?:return
@@ -466,7 +485,7 @@ internal class KalshiPatternLiveWorker(
             val record=KalshiPhoneLedger.FundingPending(p.getString("clientId"),p.getInt("source"),
                 p.getInt("destination"),p.getLong("amountCents"))
             val proof=prepared.getString("proof")
-            require(proof.length in 40..8192 && record.amountCents<=desiredBudget())
+            require(proof.length in 40..8192 && record.amountCents<=desiredBudget()*2L)
             ledger.recordFundingPending(record)
             if(!active()){
                 ledger.clearFundingPending(record,"NOT_SUBMITTED")
@@ -737,13 +756,13 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BTC 85c executable ask; final 4m; settlement only; 5% per-trade compounding; 100 contracts maximum; -10%/+25% realized daily cutoffs; midnight Eastern; 24h")
+        ledger.log("PATTERN_LIVE","BTC 85c executable ask; final 4m; at 45s left sell if held bid <=50c; one opposite 80c reentry after full confirmed sale; hold to settlement; 5% per-trade compounding; 100 contracts maximum; -10%/+25% realized daily cutoffs; midnight Eastern; 24h")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}
         ledger.log("RECORDER_START","contract quotes final 4m plus BRTI; one-second samples and raw quote updates; missing values are blank")
         try {
-        while(active()||exposure()){
+        while(active()||exposure()||fastMarket!=null){
             try{
                 if(!exposure()&&!api.canOpenNewPosition()){
                     ledger.stop("TRADING_SESSION_REAUTH_REQUIRED")

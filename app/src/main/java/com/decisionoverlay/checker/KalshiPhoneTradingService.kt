@@ -64,6 +64,7 @@ class KalshiPhoneTradingService : Service() {
     }
 
     private val stopped = AtomicBoolean(false)
+    @Volatile private var patternWorker:KalshiPatternLiveWorker?=null
     private lateinit var ledger: KalshiPhoneLedger
     private lateinit var api: KalshiPhoneApi
     private var lastError: String = ""
@@ -163,6 +164,7 @@ class KalshiPhoneTradingService : Service() {
             }
             ACTION_STOP -> {
                 stopped.set(true)
+                patternWorker?.cancelManagedConnection()
                 ledger.stop()
                 // Stop means no new buys. Keep the foreground service, session and
                 // wake lock until an in-flight order / known position is reconciled.
@@ -233,12 +235,14 @@ class KalshiPhoneTradingService : Service() {
                         foreground(TradingNotifications.activeNotification(this))
                         ledger.log("WORKER","BTC85 settlement worker started; 5% compounded; ET daily cutoffs")
                         beginRuntime()
-                        KalshiPatternLiveWorker(api,ledger,{stopped.get()},
+                        val liveWorker=KalshiPatternLiveWorker(api,ledger,{stopped.get()},
                             {reason->TradingNotifications.showPositionWarning(this,reason)}) { ticker,pnl ->
                             val amount=BigDecimal(kotlin.math.abs(pnl)).movePointLeft(2)
                                 .setScale(2,RoundingMode.UNNECESSARY).toPlainString()
                             TradingNotifications.showSettlement(this,(if(pnl>=0) "+" else "-")+amount,ticker.hashCode())
-                        }.run()
+                        }
+                        patternWorker=liveWorker
+                        if(!stopped.get())liveWorker.run()
                     } catch(ex: Exception) {
                         val message=ex.message.orEmpty().uppercase()
                         val reason=when {
@@ -274,6 +278,7 @@ class KalshiPhoneTradingService : Service() {
                         ledger.connectionFailed(reason)
                     } finally {
                         cpuLock?.let { lock -> if(lock.isHeld)lock.release() }
+                        patternWorker=null
                         endRuntime()
                         closeStream()
                         if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
@@ -545,6 +550,7 @@ class KalshiPhoneTradingService : Service() {
 
     override fun onDestroy() {
         stopped.set(true)
+        patternWorker?.cancelManagedConnection()
         stream?.close()
         super.onDestroy()
     }

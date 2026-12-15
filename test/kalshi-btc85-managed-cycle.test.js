@@ -81,3 +81,12 @@ test("partial sale, fully flat sale without settlement, and unrelated fill",asyn
  assert.equal(flat.settlementMicros,0);assert.equal(flat.saleMicros,490000);
  await assert.rejects(recoverManagedCycle(historical({external:true}),args,close+70000),/MANAGED_EXTERNAL_FILL/);
 });
+
+test("managed funding reserves shard cash before entry, no extra initial stake",()=>{
+ const {planFunding}=require("../lib/kalshi-pattern-funding");
+ const total={equityCents:2000,cashCents:2000},balances={subaccount_balances:[
+  {subaccount_number:0,exchange_index:0,balance:"19.0000"},{subaccount_number:0,exchange_index:2,balance:"1.0000"}]};
+ const args={total,balances,destination:2,anchor:2000,wager:100,manual:true};
+ assert.equal(planFunding(args).state,"ready");
+ const p=planFunding({...args,managed:true});assert.equal(p.state,"transfer");assert.equal(p.plan.amountCents,100);assert.equal(p.plan.managed,true);
+});

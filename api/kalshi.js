@@ -307,6 +307,7 @@ module.exports=async function handler(req,res){
       patternRiskVersion:"fresh-balance-v1",
       patternDiscoveryVersion:"next-market-v1",
       patternStreamVersion:"btc-full-window-recording-v2",
+      patternManagedCycleVersion:require("../lib/kalshi-btc85-managed-cycle").VERSION,
       patternFastPreviewVersion:"server-prepared-read-only-v1",
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
@@ -446,7 +447,8 @@ module.exports=async function handler(req,res){
           Date.now()<Date.parse(m.closeTime)-900000)return reject(res,409,"FUNDING_MARKET_STALE");
         const [total,balances,positions]=await Promise.all([funds(),kalshi("GET","/portfolio/subaccounts/balances"),
           body.fast===true?require("../lib/kalshi-pattern-gateway").accountPositions(kalshi):Promise.resolve([])]);
-        const result=funding.planFunding({total,balances,destination:m.exchangeIndex,anchor:body.anchorCents,wager:body.wagerCents,manual:body.manual===true});
+        const managed=body.fast===true&&body.managedCycle===true&&body.manual===true;
+        const result=funding.planFunding({total,balances,destination:m.exchangeIndex,anchor:body.anchorCents,wager:body.wagerCents,manual:body.manual===true,managed});
         if(result.plan)return res.status(200).json({...result,proof:patternProof(req,"funding",result.plan)});
         if(body.fast===true&&result.state==="ready"){
           if(!require("../lib/kalshi-adaptive-btc").enabled()||patternSchedule.coinForTicker(m.ticker)!=="BTC")
@@ -455,7 +457,7 @@ module.exports=async function handler(req,res){
           const {prepareFastBtc}=require("../lib/kalshi-btc85-fast-entry");
           const permit=prepareFastBtc({funds:{...total,exchangeIndex:m.exchangeIndex,exchangeCashCents:Math.min(total.cashCents,result.localCents)},
             anchorCents:body.anchorCents,wagerCents:body.wagerCents,open:false});
-          return res.status(200).json({...result,armProof:patternProof(req,"fast_btc_arm",permit)});
+          return res.status(200).json({...result,armProof:patternProof(req,"fast_btc_arm",{...permit,managedCycle:managed})});
         }
         return res.status(200).json(result);
       }
@@ -474,7 +476,9 @@ module.exports=async function handler(req,res){
     if(action==="pattern_recover_settled"){
       authenticate(req);
       const gateway=require("../lib/kalshi-pattern-gateway");
-      return res.status(200).json(await gateway.recoverSettledEntry(kalshi,{ticker:body.ticker,orderId:body.orderId,side:body.side}));
+      const args={ticker:body.ticker,orderId:body.orderId,side:body.side};
+      if(body.managedCycle===true)return res.status(200).json(await require("../lib/kalshi-btc85-managed-cycle").recoverManagedCycle(kalshi,args));
+      return res.status(200).json(await gateway.recoverSettledEntry(kalshi,args));
     }
     if(action==="pattern_buy"||action==="pattern_sell"||action==="pattern_fills"){
       authenticate(req);
@@ -542,7 +546,14 @@ module.exports=async function handler(req,res){
         }
         const permit=readPatternProof(req,body.fastArm,"fast_btc_arm");
         if(!permit){console.warn("FAST_ARM_INVALID_PROOF");return reject(res,409,"FAST_ARM_INVALID");}
-        try{fast=new FastBtcEntry({claim:claims[0],permit,kalshi});}
+        try{
+          if(body.managedCycle===true&&permit.managedCycle!==true)throw Error("FAST_ARM_INVALID");
+          fast=new FastBtcEntry({claim:claims[0],permit,kalshi});
+          if(body.managedCycle===true){
+            const {ManagedBtcCycle}=require("../lib/kalshi-btc85-managed-cycle");
+            fast.cycle=new ManagedBtcCycle({claim:claims[0],permit,kalshi});
+          }
+        }
         catch(e){
           console.warn("FAST_ARM_INVALID_POLICY",JSON.stringify({ticker:claims[0].ticker,reason:e.message==="FAST_ARM_INVALID"?"POLICY_MISMATCH":"ORDER_PREPARATION_FAILED",exchangeIndex:claims[0].exchangeIndex,permitExchangeIndex:permit.exchangeIndex}));
           return reject(res,409,"FAST_ARM_INVALID");
