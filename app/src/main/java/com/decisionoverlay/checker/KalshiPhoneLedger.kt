@@ -294,6 +294,31 @@ internal class KalshiPhoneLedger(context: Context) :
         writableDatabase.execSQL("UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND status='CLAIMED'",arrayOf(ticker))
         log("PATTERN_NO_FILL","market=$ticker reason=${reason.take(100)}")
     }
+    /** Read-only missed entry audit. Use durable order status and known side, never a pending claim.
+     * The audit result is deliberately separate from actual orders, P&L and balance.
+     */
+    data class MissedEntry(val ticker:String,val side:String,val reason:String)
+    @Synchronized fun unresolvedMissedEntries():List<MissedEntry>{
+        val out=mutableListOf<MissedEntry>()
+        readableDatabase.rawQuery("""SELECT p.ticker,p.outcome,a.message FROM pattern_orders p
+            JOIN audit a ON a.id=(SELECT MAX(n.id) FROM audit n WHERE n.name='PATTERN_NO_FILL'
+                AND n.message LIKE 'market=' || p.ticker || ' reason=%')
+            WHERE p.rule_id=94 AND p.status='NO_FILL' AND p.outcome IN ('YES','NO')
+            AND NOT EXISTS(SELECT 1 FROM audit r WHERE r.name='MISSED_ENTRY_SETTLEMENT'
+                AND r.message LIKE 'market=' || p.ticker || ' side=%')
+            ORDER BY p.created,p.ticker""",null).use{c->
+            while(c.moveToNext())out.add(MissedEntry(c.getString(0),c.getString(1),c.getString(2).substringAfter(" reason=")))
+        }
+        return out
+    }
+    @Synchronized fun missedEntrySettlement(entry:MissedEntry,result:String,closeMs:Long){
+        require(result in setOf("YES","NO"))
+        val winner=if(result==entry.side)"WIN" else "LOSS"
+        val gross=if(winner=="WIN")15 else -85
+        val already=readableDatabase.rawQuery("SELECT 1 FROM audit WHERE name='MISSED_ENTRY_SETTLEMENT' AND message LIKE ? LIMIT 1",
+            arrayOf("market="+entry.ticker+" side=%")).use{it.moveToFirst()}
+        if(!already)log("MISSED_ENTRY_SETTLEMENT","market=${entry.ticker} side=${entry.side} entryCents=85 reason=${entry.reason} closeMs=$closeMs officialResult=$result holdToSettlement=$winner hypotheticalGrossPerContractCents=$gross actualFill=0 feesExcluded=true managedStopAndReentry=NOT_SIMULATED")
+    }
     @Synchronized fun patternReceiptRecorded(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,exit:Boolean=false){
         val column=if(exit)"exit_order" else "buy_order"
         val expected=if(exit)"EXIT_PENDING" else "CLAIMED"

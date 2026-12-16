@@ -69,14 +69,14 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         if(remaining !in 1L..240_000L)return null
         return listOf("YES","NO").singleOrNull{q.ask(it).compareTo(BigDecimal(85))==0}
     }
-    private fun second(now:Long):String{
+    private fun second(now:Long,type:String="SECOND"):String{
         val m=currentMarket;val p=policy;val frame=lastQuote?.takeIf{it.ticker==m.ticker}
         val q=frame?.sample?.quote
         val left=m.close?.minus(now)
         val match=q?.let{left!=null&&left in 1L..240_000L&&(it.ask("YES").compareTo(BigDecimal(85))==0||it.ask("NO").compareTo(BigDecimal(85))==0)}==true
         val age=frame?.let{now-it.at}
         val status=when{m.ticker==null->"NO_MARKET";q==null->"NO_QUOTE";age==null||age !in 0L..6000L->"STALE_QUOTE";left==null||left !in 1L..240_000L->"OUTSIDE_ENTRY_WINDOW";match->"85C_PRICE_SNAPSHOT";else->"NO_85C_MATCH"}
-        return csv("SECOND",now,m.ticker,m.close,frame?.connection,frame?.seq,frame?.exchangeAt,frame?.receivedAt,
+        return csv(type,now,m.ticker,m.close,frame?.connection,frame?.seq,frame?.exchangeAt,frame?.receivedAt,
             price(q?.ask("YES")),price(q?.ask("NO")),price(q?.bid("YES")),price(q?.bid("NO")),null,null,p.stake,87,status,p.reason)+","+btcColumns(lastBrti,now)
     }
     private fun offer(row:Row){
@@ -107,7 +107,7 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
     fun event(at:Long,name:String,detail:String){
         // Only whitelisted trading events; avoid generic network messages.
         if(name !in setOf("PATTERN_SIGNAL","PATTERN_CLAIM","PATTERN_ENTRY_RECEIPT","PATTERN_ORDER_BUDGET",
-                "PATTERN_NO_FILL","PATTERN_OPEN","PATTERN_EXIT_SENT","PATTERN_EXIT_RECEIPT","PATTERN_EXIT_FILL",
+                "PATTERN_NO_FILL","MISSED_ENTRY_SETTLEMENT","PATTERN_OPEN","PATTERN_EXIT_SENT","PATTERN_EXIT_RECEIPT","PATTERN_EXIT_FILL",
                 "PATTERN_EXIT_RETRY","PATTERN_EXIT_TRIGGER","PATTERN_SETTLED","PATTERN_STREAM_START","PATTERN_STREAM_END",
                 "BTC85_SCAN","BTC85_HIT","BTC85_MANAGED","SERVER_CLOCK_SYNC","STREAM_TIMESTAMP_DIAGNOSTIC","FAST_STREAM_VERIFY","FAST_STREAM_VERIFY_WAIT","FAST_STREAM_RESUMED","FAST_ARM_RETRY","BRTI_TIMESTAMP_REJECTED","BRTI_CONNECTED","BRTI_GAP","RECORDER_START","DAILY_LOSS_CUTOFF","DAILY_PROFIT_CUTOFF","DAILY_RESET","SETTLEMENT_RESULT","SETTLEMENT_VERIFIED","PATTERN_HEARTBEAT","PATTERN_AUDIT","PATTERN_WORKER_ERROR","PATTERN_WATCH","PATTERN_PREFETCH","PATTERN_LIVE_SCAN","POSITION_WARNING","PATTERN_SKIP","PATTERN_BUDGET_BLOCK","PATTERN_FILL_READ","FORCE_STOP","STOP","LIVE_BALANCE"))return
         val ticker=Regex("market=([A-Za-z0-9-]+)").find(detail)?.groupValues?.get(1)
@@ -150,8 +150,12 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
             file.bufferedWriter(Charsets.UTF_8).use{writer->
                 synchronized(fileLock){writer.appendLine(HEADER);writer.flush()}
                 var lastSecond=-1L
+                var lastSlot=-1L
+                var lastSlotTicker:String?=null
                 while(running||queue.isNotEmpty()){
-                    val first=queue.poll(250,TimeUnit.MILLISECONDS)
+                    // Wake on each quarter-second boundary even when no quote changes.
+                    val before=KalshiServerClock.nowMs()
+                    val first=queue.poll(250L-Math.floorMod(before,250L),TimeUnit.MILLISECONDS)
                     val batch=ArrayList<Row>(512)
                     if(first!=null){batch.add(first);queue.drainTo(batch,511)}
                     val lost=dropped.getAndSet(0)
@@ -160,6 +164,20 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
                         for(row in batch)writer.appendLine(row.line+","+btcColumns(row.btc,row.frame?.at?:KalshiServerClock.nowMs()))
                         val now=KalshiServerClock.nowMs()
                         if(running&&now/1000L!=lastSecond){lastSecond=now/1000L;writer.appendLine(second(now))}
+                        val m=currentMarket
+                        val slot=now/250L
+                        if(running&&slot!=lastSlot){
+                            val left=m.close?.minus(now)
+                            if(m.ticker!=null&&left!=null&&left in 1L..240_000L){
+                                if(lastSlot>=0L&&lastSlotTicker==m.ticker&&slot>lastSlot+1L){
+                                    writer.appendLine(csv("GAP",now,m.ticker,m.close,null,null,null,null,null,null,null,null,null,null,null,null,"SAMPLE_250MS_GAP","missedSlots=${slot-lastSlot-1L}")+",,,,")
+                                }
+                                // Timestamp the real sample, not an invented historical tick.
+                                writer.appendLine(second(now,"SAMPLE_250MS"))
+                                lastSlotTicker=m.ticker
+                            }else lastSlotTicker=null
+                            lastSlot=slot
+                        }
                         writer.flush()
                     }
                     if(lost>0)notice("PATTERN_TRACE_GAP","Recorder queue overflow; $lost rows lost")

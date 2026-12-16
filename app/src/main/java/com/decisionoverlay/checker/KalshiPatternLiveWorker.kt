@@ -396,6 +396,28 @@ internal class KalshiPatternLiveWorker(
         fundedShards.clear();fastArms.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
         settled(p.market.ticker,pnl)
     }
+    private var nextMissedReview=0L
+    private var lastMissedTicker=""
+    private fun reviewMissedEntries(now:Long){
+        // Keep this optional read out of the final trading window and away from real exposure.
+        if(now<nextMissedReview||exposure()||fastMarket!=null||liveStream!=null||
+            (markets.values+upcoming.values).any{it.close.toEpochMilli()-now in 0L..300_000L})return
+        nextMissedReview=now+20_000L
+        val pending=ledger.unresolvedMissedEntries()
+        if(pending.isEmpty())return
+        val index=pending.indexOfFirst{it.ticker==lastMissedTicker}
+        val entry=pending[(index+1)%pending.size]
+        lastMissedTicker=entry.ticker
+        try{
+            val m=api.market(entry.ticker)
+            if(m.optString("ticker")!=entry.ticker)return
+            val result=m.optString("result").uppercase()
+            if(m.optString("status").lowercase() !in setOf("settled","finalized")||result !in setOf("YES","NO"))return
+            ledger.missedEntrySettlement(entry,result,Instant.parse(m.getString("close_time")).toEpochMilli())
+        }catch(e:Exception){
+            ledger.log("MISSED_ENTRY_REVIEW_WAIT","market=${entry.ticker} reason=${errorCode(e)}")
+        }
+    }
     private fun checkSettlement(now:Long){
         val p=position?:return
         val wait=if(p.rule.id==KalshiAdaptiveBtcStrategy.RULE_ID)60_000L else 0L
@@ -810,7 +832,7 @@ internal class KalshiPatternLiveWorker(
         ledger.liveTrace=trace
         val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}
         ledger.log("SERVER_CLOCK_SYNC",KalshiServerClock.diagnostic())
-        ledger.log("RECORDER_START","contract quotes final 4m plus BRTI; one-second samples and raw quote updates; missing values are blank")
+        ledger.log("RECORDER_START","contract quotes final 4m plus BRTI; 250ms snapshots, one-second samples and raw quote updates; missed entries checked against official settlement; missing values are blank")
         try {
         while(active()||exposure()||fastMarket!=null){
             try{
@@ -866,7 +888,7 @@ internal class KalshiPatternLiveWorker(
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }
-                    else -> sleep(KalshiAdaptiveBtcStrategy.MONITOR_MS)
+                    else -> {reviewMissedEntries(now);sleep(KalshiAdaptiveBtcStrategy.MONITOR_MS)}
                 }
             }catch(ex:Exception){
                 ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))

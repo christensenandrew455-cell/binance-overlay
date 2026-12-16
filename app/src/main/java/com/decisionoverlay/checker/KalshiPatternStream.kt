@@ -90,7 +90,8 @@ internal class KalshiPatternStream(
                                 if(closed)return@use
                                 val received=Frame(ticker,sample,at,connection,seq,j?.optLong("exchangeAt"),System.currentTimeMillis(),evaluating)
                                 onFrame(received,market.close.toEpochMilli())
-                                if(evaluating&&!queue.offer(received))error("STREAM_OVERFLOW")
+                                // Repeated best prices are audit observations, not new phone entry decisions.
+                                if(evaluating&&!frame.optBoolean("auditOnly",false)&&!queue.offer(received))error("STREAM_OVERFLOW")
                             }
                         }
                         else->error("STREAM_BAD_MESSAGE")
