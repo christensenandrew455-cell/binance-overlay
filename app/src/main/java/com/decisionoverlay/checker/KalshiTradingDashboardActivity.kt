@@ -244,17 +244,6 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun chooseBudget(funds:KalshiPhoneApi.Funds,request:Int){
         val maximum=minOf(funds.cashCents,funds.equityCents)
         if(maximum<=0L){ledger.log("START_REJECTED","NO_AVAILABLE_FUNDS");cancelStart();return}
-        fun launchBudget(cents:Long){
-            // Every START asks percent, full or custom; 2% pre-selected.
-            val labels=KalshiDeadZoneStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
-            var chosen=KalshiDeadZoneStrategy.PERCENTS.indexOf(KalshiDeadZoneStrategy.DEFAULT_PERCENT)
-            AlertDialog.Builder(this).setTitle("Percent of balance per trade")
-                .setSingleChoiceItems(labels,chosen){_,which->chosen=which}
-                .setNegativeButton("Cancel"){_,_->cancelStart()}
-                .setOnCancelListener{cancelStart()}
-                .setPositiveButton("Start"){_,_->startWith(cents,KalshiDeadZoneStrategy.PERCENTS[chosen])}
-                .show()
-        }
         fun startWith(cents:Long,percent:Int){
             if(request!=startRequestId||!authorizingStart||isFinishing)return
             val saved=runCatching{require(cents in 1L..maximum);ledger.saveLiveSettings(cents,percent)}
@@ -267,6 +256,17 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             authorizingStart=false
             command(KalshiPhoneTradingService.ACTION_START)
             refresh()
+        }
+        fun launchBudget(cents:Long){
+            // Every START asks percent, full or custom; 2% pre-selected.
+            val labels=KalshiDeadZoneStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
+            var chosen=KalshiDeadZoneStrategy.PERCENTS.indexOf(KalshiDeadZoneStrategy.DEFAULT_PERCENT)
+            AlertDialog.Builder(this).setTitle("Percent of balance per trade")
+                .setSingleChoiceItems(labels,chosen){_,which->chosen=which}
+                .setNegativeButton("Cancel"){_,_->cancelStart()}
+                .setOnCancelListener{cancelStart()}
+                .setPositiveButton("Start"){_,_->startWith(cents,KalshiDeadZoneStrategy.PERCENTS[chosen])}
+                .show()
         }
         AlertDialog.Builder(this).setTitle("Trading balance")
             .setMessage("Full: ${money(maximum)} in verified spendable funds. Custom: choose an amount below that balance.")

@@ -599,6 +599,8 @@ internal class KalshiPatternLiveWorker(
     }
     private fun catalogPosition(rule:KalshiPatternCatalog.Rule,ticker:String,cents:BigDecimal)=
         KalshiPatternCatalog.PaperPosition(rule,ticker,cents)
+    private var lastAuditMinute=Long.MIN_VALUE
+    private var lastAuditQuote=0L
     private fun auditHours(now:Long)=Instant.ofEpochMilli(now).atZone(java.time.ZoneId.of("America/New_York")).hour in 8..19
     private fun auditHeartbeat(now:Long){
         if(now/60000L==lastAuditMinute)return
