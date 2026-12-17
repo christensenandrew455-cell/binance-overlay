@@ -233,7 +233,7 @@ class KalshiPhoneTradingService : Service() {
                         ledger.log("WAKE_LOCK","CPU monitoring lock acquired")
                         if(stopped.get())return@Thread
                         foreground(TradingNotifications.activeNotification(this))
-                        ledger.log("WORKER","BTC85 settlement worker started; 7% compounded; ET daily cutoffs")
+                        ledger.log("WORKER","Dead-zone BTC worker started; percent=${ledger.selectedPercent()}% per trade; ET daily cutoffs")
                         beginRuntime()
                         val liveWorker=KalshiPatternLiveWorker(api,ledger,{stopped.get()},
                             {reason->TradingNotifications.showPositionWarning(this,reason)}) { ticker,pnl ->
@@ -283,6 +283,7 @@ class KalshiPhoneTradingService : Service() {
                         closeStream()
                         if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
                             "Worker ended with unresolved exposure. Check and manage it directly in Kalshi.")
+                        if(stopped.get())ledger.resetSessionSelectionIfFlat() // STOP: forget custom, ask fresh next START
                         api.clearSession()
                         if (ledger.status().active) {
                             ledger.connectionFailed("TRADING_WORKER_STOPPED")

@@ -10,13 +10,23 @@ import java.util.UUID
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 7) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 8) {
     val traceDirectory=java.io.File(context.applicationContext.filesDir,"kalshi-live-traces")
     @Volatile var liveTrace:KalshiLivePriceTrace?=null
     private val zone = ZoneId.of("America/New_York")
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
     @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-    @Synchronized fun saveLiveSettings(balance:Long){
+    @Synchronized fun selectedPercent():Int=readableDatabase.rawQuery("SELECT percent FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)}
+    /** STOP reset: custom selection forgotten; next START asks full/custom + percent fresh.
+     * Never clears unresolved position accounting. */
+    @Synchronized fun resetSessionSelectionIfFlat(){
+        if(hasUnresolvedPattern()||pending().isNotEmpty())return
+        writableDatabase.execSQL("UPDATE live_settings SET balance_cents=0,session_anchor=0,percent=${KalshiDeadZoneStrategy.DEFAULT_PERCENT} WHERE id=1")
+        writableDatabase.execSQL("UPDATE state SET wager=0 WHERE id=1")
+        log("SESSION_RESET","custom balance cleared; next start asks full/custom and percent (2% pre-selected)")
+    }
+    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiDeadZoneStrategy.DEFAULT_PERCENT){
+        require(percent in KalshiDeadZoneStrategy.PERCENTS)
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
         require(balance in 1L..9_007_199_254_740_991L)
         val db=writableDatabase
@@ -24,18 +34,18 @@ internal class KalshiPhoneLedger(context: Context) :
         try{
             val previous=liveBalance()
             val anchor=sessionAnchor()
-            val today=KalshiAdaptiveBtcStrategy.day()
+            val today=KalshiDeadZoneStrategy.day()
             val saved=db.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
                 check(it.moveToFirst());Pair(it.getString(0),it.getLong(1))
             }
-            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=? WHERE id=1",
-                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor))
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=?,percent=? WHERE id=1",
+                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor,percent))
             // Changing the session allocation must not clear the same-day cutoff.
             if(saved.first!=today||saved.second<=0L)setDayStake(db,today,balance)
-            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiAdaptiveBtcStrategy.stake(balance)))
+            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(balance,percent)))
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
-        log("SESSION_BUDGET","selectedCents=$balance nextStakeCents=${KalshiAdaptiveBtcStrategy.stake(balance)}")
+        log("SESSION_BUDGET","selectedCents=$balance percent=$percent nextStakeCents=${KalshiDeadZoneStrategy.stake(balance,percent)}")
     }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
@@ -55,7 +65,7 @@ internal class KalshiPhoneLedger(context: Context) :
         createDailySettings(db)
     }
     private fun createLiveSettings(db:SQLiteDatabase){
-        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT 2)")
         db.execSQL("INSERT OR IGNORE INTO live_settings(id,balance_cents,trail_cents) VALUES(1,?,?)",arrayOf(livePrefs.getLong("balanceCents",0L),livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)))
     }
     private fun createDailySettings(db:SQLiteDatabase){
@@ -64,12 +74,12 @@ internal class KalshiPhoneLedger(context: Context) :
     }
     private fun setDayStake(db:SQLiteDatabase,day:String,opening:Long){
         db.execSQL("UPDATE daily_settings SET day=?,opening_cents=?,paused=0 WHERE id=1",arrayOf(day,opening))
-        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiAdaptiveBtcStrategy.stake(opening)))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(opening,selectedPercent())))
     }
     @Synchronized fun dailyStake(now:Instant=KalshiServerClock.instant()):Long =
-        KalshiAdaptiveBtcStrategy.stake(liveBalance())
+        KalshiDeadZoneStrategy.stake(liveBalance(),selectedPercent())
     @Synchronized fun refreshDailyStake(now:Instant=KalshiServerClock.instant()):Boolean {
-        val today=KalshiAdaptiveBtcStrategy.day(now)
+        val today=KalshiDeadZoneStrategy.day(now)
         val db=writableDatabase
         db.beginTransaction()
         try {
@@ -83,10 +93,10 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun sessionAnchor():Long=readableDatabase.rawQuery("SELECT session_anchor FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
     @Synchronized fun dailyProfitReached(now:Instant=KalshiServerClock.instant()):Boolean =
         readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
-            check(it.moveToFirst());it.getString(0)==KalshiAdaptiveBtcStrategy.day(now)&&it.getInt(1)!=0
+            check(it.moveToFirst());it.getString(0)==KalshiDeadZoneStrategy.day(now)&&it.getInt(1)!=0
         }
     @Synchronized fun dailyCutoffReason(now:Instant=KalshiServerClock.instant()):String? {
-        val today=KalshiAdaptiveBtcStrategy.day(now)
+        val today=KalshiDeadZoneStrategy.day(now)
         val row=readableDatabase.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
         }
@@ -98,27 +108,27 @@ internal class KalshiPhoneLedger(context: Context) :
         val from=date.atStartOfDay(zone).toInstant().toEpochMilli()
         val to=date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
         return db.rawQuery("SELECT COALESCE(SUM(pnl_cents),0) FROM pattern_orders WHERE status='SETTLED' AND rule_id=? AND settled>=? AND settled<?",
-            arrayOf(KalshiAdaptiveBtcStrategy.RULE_ID.toString(),from.toString(),to.toString())).use{check(it.moveToFirst());it.getLong(0)}
+            arrayOf(KalshiDeadZoneStrategy.RULE_ID.toString(),from.toString(),to.toString())).use{check(it.moveToFirst());it.getLong(0)}
     }
     /** Confirmed fills and settlement only. Net P/L includes actual fees. */
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long,settledAt:Long=System.currentTimeMillis()){
-        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID&&ruleId!=93&&ruleId!=KalshiAdaptiveBtcStrategy.RULE_ID)return
+        if(ruleId!=Kalshi60LiveStrategy.RULE_ID&&ruleId!=KalshiDailyBtcStrategy.RULE_ID&&ruleId!=93&&ruleId!=KalshiDeadZoneStrategy.RULE_ID)return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
         val now=KalshiServerClock.instant()
-        val day=KalshiAdaptiveBtcStrategy.day(now)
+        val day=KalshiDeadZoneStrategy.day(now)
         val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
         }
         // A settlement after midnight belongs to the new Eastern day.
         val after=Kalshi60LiveStrategy.balanceAfterTrade(before,pnl)
-        if(saved.first!=day||saved.second<=0L)setDayStake(db,day,if(KalshiAdaptiveBtcStrategy.day(Instant.ofEpochMilli(settledAt))==day)before else after)
+        if(saved.first!=day||saved.second<=0L)setDayStake(db,day,if(KalshiDeadZoneStrategy.day(Instant.ofEpochMilli(settledAt))==day)before else after)
         db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))
-        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiAdaptiveBtcStrategy.stake(after)))
-        if(ruleId==KalshiAdaptiveBtcStrategy.RULE_ID){
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(after,selectedPercent())))
+        if(ruleId==KalshiDeadZoneStrategy.RULE_ID){
             val row=db.rawQuery("SELECT opening_cents,paused FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());Pair(it.getLong(0),it.getInt(1))}
             val net=strategyNet(db,now)
-            val reason=KalshiAdaptiveBtcStrategy.cutoff(row.first,net)
-            log("DAILY_NET","day=$day openingCents=${row.first} netCents=$net balanceCents=$after nextStakeCents=${KalshiAdaptiveBtcStrategy.stake(after)}")
+            val reason=KalshiDeadZoneStrategy.cutoff(row.first,net)
+            log("DAILY_NET","day=$day openingCents=${row.first} netCents=$net balanceCents=$after nextStakeCents=${KalshiDeadZoneStrategy.stake(after,selectedPercent())}")
             if(reason!=null&&row.second==0){
                 db.execSQL("UPDATE daily_settings SET paused=? WHERE id=1",arrayOf(if(reason=="DAILY_LOSS_CUTOFF")2 else 1))
                 log(reason,"day=$day openingCents=${row.first} realizedNetCents=$net; no new entries until midnight Eastern")
@@ -145,6 +155,7 @@ internal class KalshiPhoneLedger(context: Context) :
         }
         if(old in 4..5)db.execSQL("ALTER TABLE live_settings ADD COLUMN session_anchor INTEGER NOT NULL DEFAULT 0")
         if(old<7)db.execSQL("UPDATE daily_settings SET day='',opening_cents=0,paused=0 WHERE id=1")
+        if(old<8)db.execSQL("ALTER TABLE live_settings ADD COLUMN percent INTEGER NOT NULL DEFAULT 2")
     }
     private fun createFundingJournal(db:SQLiteDatabase){
         db.execSQL("""CREATE TABLE IF NOT EXISTS funding_pending(
@@ -189,7 +200,7 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun claimFastMarket(ticker:String):Boolean {
         if(!status().active||status().locked||fundingPending()!=null||hasMarket(ticker)||hasPatternMarket(ticker)||hasUnresolvedPattern()||pending().isNotEmpty())return false
         writableDatabase.execSQL("INSERT INTO pattern_orders(ticker,outcome,rule_id,mirrored,status,created) VALUES(?,?,?,0,\'CLAIMED\',?)",
-            arrayOf(ticker,"PENDING",KalshiAdaptiveBtcStrategy.RULE_ID,System.currentTimeMillis()))
+            arrayOf(ticker,"PENDING",KalshiDeadZoneStrategy.RULE_ID,System.currentTimeMillis()))
         log("PATTERN_CLAIM","market=$ticker rule=94 server-armed")
         return true
     }
@@ -332,10 +343,19 @@ internal class KalshiPhoneLedger(context: Context) :
     }
     @Synchronized fun patternOpen(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,fill:KalshiPhoneApi.PatternFill){
         require(fill.quantity.signum()>0)
+        val prior=writableDatabase.rawQuery("SELECT quantity,remaining,paid_micros,fees_micros FROM pattern_orders WHERE ticker=? AND status IN ('CLAIMED','OPEN')",arrayOf(ticker)).use{
+            check(it.moveToFirst());listOf(it.getString(0),it.getString(1),it.getLong(2).toString(),it.getLong(3).toString())}
+        val totalQty=(prior[0]?.toBigDecimal()?:java.math.BigDecimal.ZERO)+fill.quantity
+        val totalRem=(prior[1]?.toBigDecimal()?:java.math.BigDecimal.ZERO)+fill.quantity
         writableDatabase.execSQL("""UPDATE pattern_orders SET status='OPEN',buy_order=?,quantity=?,remaining=?,paid_micros=?,fees_micros=?
-            WHERE ticker=? AND status='CLAIMED'""",
-            arrayOf(receipt.orderId,fill.quantity.toPlainString(),fill.quantity.toPlainString(),fill.notionalMicros,fill.feeMicros,ticker))
+            WHERE ticker=? AND status IN ('CLAIMED','OPEN')""",
+            arrayOf(receipt.orderId,totalQty.toPlainString(),totalRem.toPlainString(),
+                prior[2].toLong()+fill.notionalMicros,prior[3].toLong()+fill.feeMicros,ticker))
         log("PATTERN_OPEN","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} avgPriceCents=${java.math.BigDecimal(fill.notionalMicros).movePointLeft(4).divide(fill.quantity,4,java.math.RoundingMode.HALF_UP)} paidDollars=${java.math.BigDecimal(fill.notionalMicros).movePointLeft(6)} feesDollars=${java.math.BigDecimal(fill.feeMicros).movePointLeft(6)}")
+    }
+    @Synchronized fun deadZoneNoFill(ticker:String){
+        writableDatabase.execSQL("DELETE FROM pattern_orders WHERE ticker=? AND status='CLAIMED' AND paid_micros=0",arrayOf(ticker))
+        log("DEADZONE_NO_FILL","market=$ticker claim released; fresh cross required")
     }
     @Synchronized fun patternExitPending(ticker:String,reason:String){
         writableDatabase.execSQL("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status='OPEN'",arrayOf(ticker))
@@ -361,13 +381,13 @@ internal class KalshiPhoneLedger(context: Context) :
         db.beginTransaction()
         try{
             db.rawQuery("SELECT buy_order,quantity FROM pattern_orders WHERE ticker=? AND rule_id=? AND status='OPEN'",
-                arrayOf(ticker,KalshiAdaptiveBtcStrategy.RULE_ID.toString())).use{
-                check(it.moveToFirst()&&it.getString(0)==r.orderId&&it.getString(1).toBigDecimal().compareTo(r.fill.quantity)==0)
+                arrayOf(ticker,KalshiDeadZoneStrategy.RULE_ID.toString())).use{
+                check(it.moveToFirst()&&it.getString(1).toBigDecimal().compareTo(r.fill.quantity)==0) // aggregate qty; buy_order is latest cycle
             }
             db.execSQL("""UPDATE pattern_orders SET status='SETTLED',remaining='0',paid_micros=?,fees_micros=?,
                 returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND rule_id=? AND status='OPEN'""",
-                arrayOf(r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,ticker,KalshiAdaptiveBtcStrategy.RULE_ID))
-            applyLivePnl(db,KalshiAdaptiveBtcStrategy.RULE_ID,pnl,r.settledAt)
+                arrayOf(r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,ticker,KalshiDeadZoneStrategy.RULE_ID))
+            applyLivePnl(db,KalshiDeadZoneStrategy.RULE_ID,pnl,r.settledAt)
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
         log("PATTERN_SETTLED","market=$ticker pnlCents=$pnl saleMicros=${r.saleMicros} settlementMicros=${r.settlementMicros} reentryQuantity=${r.reentryQuantity}")
@@ -473,7 +493,7 @@ internal class KalshiPhoneLedger(context: Context) :
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        if(wager<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","selectedCents=$manual stakeCents=$wager minimumOrderCents=${KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS}; monitoring only; no order fits.")
+        if(wager<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","selectedCents=$manual stakeCents=$wager minimumOrderCents=${KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}; monitoring only; no order fits.")
         return "ACTIVE"
     }
 
@@ -481,6 +501,7 @@ internal class KalshiPhoneLedger(context: Context) :
         writableDatabase.execSQL("UPDATE state SET active=0,reason=CASE WHEN locked=1 THEN reason ELSE ? END WHERE id=1",
             arrayOf(reason.take(100)))
         log("STOP",reason)
+        if(reason=="USER_STOP")resetSessionSelectionIfFlat()
     }
 
     @Synchronized fun forceStop(reason: String) {
@@ -516,7 +537,7 @@ internal class KalshiPhoneLedger(context: Context) :
         s=status()
         dailyCutoffReason()?.let{pendingAccounting(it);return null}
         val available=minOf(s.wager,funds.cashCents,liveBalance())
-        if(available<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)return null
+        if(available<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)return null
         return available
     }
 

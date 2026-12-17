@@ -109,10 +109,10 @@ internal class KalshiPhoneApi(private val context: Context) {
             .retryOnConnectionFailure(false).build().newCall(request)
     }
     fun patternLiveStream(markets:List<PatternMarket>,fastArm:String?=null,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
-        require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker) in Kalshi60LiveStrategy.coins})
+        require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker)=="BTC"})
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
         val body=JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
-        if(fastArm!=null)body.put("fastArm",fastArm).put("managedCycle",true)
+        require(fastArm==null){"FAST_ENTRY_DISABLED"} // dead-zone: phone-side state, no server arm
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")
@@ -218,12 +218,12 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternLiveEnabled():Boolean {
         val j=call(JSONObject().put("action","capabilities"))
-        if(j.optString("patternScheduleVersion")!=KalshiAdaptiveBtcStrategy.VERSION ||
+        if(j.optString("patternScheduleVersion")!=KalshiDeadZoneStrategy.VERSION ||
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
             j.optString("patternDiscoveryVersion")!="next-market-v1" ||
             j.optString("patternStreamVersion")!="btc-full-window-recording-v2" ||
-            j.optString("patternManagedCycleVersion")!="btc85-50-at-45s-opposite80-v1" ||
+            j.optString("patternManagedCycleVersion")!=KalshiDeadZoneStrategy.VERSION ||
             j.optString("patternClockVersion")!="monotonic-server-clock-v1")
             error("VERCEL_SERVER_UPDATE_PENDING")
         repeat(2){if(!KalshiServerClock.ready())call(JSONObject().put("action","capabilities"))}
@@ -312,11 +312,13 @@ internal class KalshiPhoneApi(private val context: Context) {
     fun patternFundingStatus(clientId:String):JSONObject =
         call(JSONObject().put("action","pattern_funding_status").put("clientId",clientId))
 
-    fun patternBuy(rule:KalshiPatternCatalog.Rule,prior:PatternSample,entry:PatternSample,anchor:Long,wager:Long):PatternReceipt {
+    fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Int,anchor:Long,wager:Long):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
         return patternReceipt(callSerial(JSONObject().put("action","pattern_buy")
+            .put("hitPrior",hitPrior.proof).put("hit",hit.proof)
             .put("prior",prior.proof).put("entry",entry.proof).put("ruleId",rule.id)
-            .put("mirrored",rule.mirrored).put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true),urgent=true))
+            .put("mirrored",rule.mirrored).put("markUnits",markUnits).put("cycle",cycle).put("percent",percent)
+            .put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true),urgent=true))
     }
     fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")

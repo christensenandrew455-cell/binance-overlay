@@ -303,13 +303,13 @@ module.exports=async function handler(req,res){
       serverTimeMs:Date.now(),
       patternClockVersion:"monotonic-server-clock-v1",
       scheduleVersion:"original-hours-v1",
-      patternScheduleVersion:require("../lib/kalshi-adaptive-btc").enabled()?require("../lib/kalshi-adaptive-btc").VERSION:"adaptive-disabled",
-      patternLiveExecutionEnabled:patternExecutionEnabled()&&require("../lib/kalshi-adaptive-btc").enabled(),
+      patternScheduleVersion:require("../lib/kalshi-deadzone").enabled()?require("../lib/kalshi-deadzone").VERSION:"deadzone-disabled",
+      patternLiveExecutionEnabled:patternExecutionEnabled()&&require("../lib/kalshi-deadzone").enabled(),
       patternExitVersion:"off-minute-fok-entry-v1",
       patternRiskVersion:"fresh-balance-v1",
       patternDiscoveryVersion:"next-market-v1",
       patternStreamVersion:"btc-full-window-recording-v2",
-      patternManagedCycleVersion:require("../lib/kalshi-btc85-managed-cycle").VERSION,
+      patternManagedCycleVersion:require("../lib/kalshi-deadzone").VERSION,
       patternFastPreviewVersion:"server-prepared-read-only-v1",
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
@@ -453,13 +453,11 @@ module.exports=async function handler(req,res){
         const result=funding.planFunding({total,balances,destination:m.exchangeIndex,anchor:body.anchorCents,wager:body.wagerCents,manual:body.manual===true,managed});
         if(result.plan)return res.status(200).json({...result,proof:patternProof(req,"funding",result.plan)});
         if(body.fast===true&&result.state==="ready"){
-          if(!require("../lib/kalshi-adaptive-btc").enabled()||patternSchedule.coinForTicker(m.ticker)!=="BTC")
+          // Dead-zone: funding only, no server-armed entry. Phone holds state.
+          if(!require("../lib/kalshi-deadzone").enabled()||patternSchedule.coinForTicker(m.ticker)!=="BTC")
             return reject(res,409,"PATTERN_NOT_MATCHED");
           if(positions.length)return reject(res,409,"OPEN_POSITION_EXISTS");
-          const {prepareFastBtc}=require("../lib/kalshi-btc85-fast-entry");
-          const permit=prepareFastBtc({funds:{...total,exchangeIndex:m.exchangeIndex,exchangeCashCents:Math.min(total.cashCents,result.localCents)},
-            anchorCents:body.anchorCents,wagerCents:body.wagerCents,open:false});
-          return res.status(200).json({...result,armProof:patternProof(req,"fast_btc_arm",{...permit,managedCycle:managed})});
+          return res.status(200).json(result);
         }
         return res.status(200).json(result);
       }
@@ -479,7 +477,7 @@ module.exports=async function handler(req,res){
       authenticate(req);
       const gateway=require("../lib/kalshi-pattern-gateway");
       const args={ticker:body.ticker,orderId:body.orderId,side:body.side};
-      if(body.managedCycle===true)return res.status(200).json(await require("../lib/kalshi-btc85-managed-cycle").recoverManagedCycle(kalshi,args));
+      if(body.managedCycle===true)return res.status(200).json(await require("../lib/kalshi-deadzone-recovery").recoverDeadZone(kalshi,args));
       return res.status(200).json(await gateway.recoverSettledEntry(kalshi,args));
     }
     if(action==="pattern_buy"||action==="pattern_sell"||action==="pattern_fills"){
@@ -487,12 +485,13 @@ module.exports=async function handler(req,res){
       if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
       const gateway=require("../lib/kalshi-pattern-gateway");
       if(action==="pattern_buy"){
-        const adaptive=require("../lib/kalshi-adaptive-btc");
-        if(!adaptive.enabled()||body.ruleId!==adaptive.RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED");
-        const prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
+        const dz=require("../lib/kalshi-deadzone");
+        if(!dz.enabled()||body.ruleId!==dz.RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED");
+        const hitPrior=readPatternProof(req,body.hitPrior,"quote"),hit=readPatternProof(req,body.hit,"quote"),
+          prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         const started=Date.now();
         const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});
-        const record=await gateway.enter({kalshi,marketFunds:readFastFunds,prior,entry,id:body.ruleId,mirrored:body.mirrored,
+        const record=await gateway.enter({kalshi,marketFunds:readFastFunds,hitPrior,hit,prior,entry,id:body.ruleId,mirrored:body.mirrored,markUnits:body.markUnits,cycle:body.cycle,percent:body.percent,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
         console.info("PATTERN_ENTRY_TIMING",JSON.stringify({ticker:entry.ticker,serverMs:Date.now()-started,preflight:record.preflight,timing:record.timing}));
         return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,token:patternProof(req,"receipt",record)});
@@ -511,16 +510,16 @@ module.exports=async function handler(req,res){
     }
     if(action==="pattern_live_stream"||action==="pattern_fast_preview"){
       authenticate(req);
-      const coins=require("../lib/kalshi-60-live").COINS;
+      const coins=["BTC"]; // dead-zone BTC only
       if(!Array.isArray(body.markets)||body.markets.length<1||body.markets.length>coins.length)
         return reject(res,400,"INVALID_PATTERN_MARKETS");
       const claims=body.markets.map(t=>readPatternProof(req,t,"market"));
       const now=Date.now();
       const adaptive=action==="pattern_live_stream"&&body.adaptive===true;
-      if(adaptive&&(!require("../lib/kalshi-adaptive-btc").enabled()||claims.some(m=>!m||patternSchedule.coinForTicker(m.ticker)!=="BTC")))return reject(res,409,"PATTERN_NOT_MATCHED");
+      if(adaptive&&(!require("../lib/kalshi-deadzone").enabled()||claims.some(m=>!m||patternSchedule.coinForTicker(m.ticker)!=="BTC")))return reject(res,409,"PATTERN_NOT_MATCHED");
       if(claims.some(m=>!m||!coins.includes(patternSchedule.coinForTicker(m.ticker))||
         !Number.isSafeInteger(m.exchangeIndex)||m.exchangeIndex<0||
-        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-(adaptive?270000:145000)||now>=Date.parse(m.closeTime))||
+        !Number.isFinite(Date.parse(m.closeTime))||now<Date.parse(m.closeTime)-(adaptive?900000:145000)||now>=Date.parse(m.closeTime))||
         new Set(claims.map(m=>m.ticker)).size!==claims.length||
         new Set(claims.map(m=>m.closeTime)).size!==1||
         new Set(claims.map(m=>patternSchedule.coinForTicker(m.ticker))).size!==claims.length)
@@ -536,31 +535,8 @@ module.exports=async function handler(req,res){
         preview=new FastEntryPreview({claims,anchorCents:body.anchorCents,wagerCents:body.wagerCents,
           readRisk:()=>readFastRisk({kalshi:readOnly,readTotal:()=>funds()})});
       }
-      let fast=null;
-      if(body.fastArm!=null){
-        if(!adaptive||claims.length!==1||!patternExecutionEnabled()||!require("../lib/kalshi-adaptive-btc").enabled())
-          return reject(res,409,"FAST_ENTRY_DISABLED");
-        const {FastBtcEntry,armWindow}=require("../lib/kalshi-btc85-fast-entry");
-        const close=Date.parse(claims[0].closeTime);
-        if(!armWindow(close,now)){
-          console.warn("FAST_ARM_TOO_EARLY",JSON.stringify({ticker:claims[0].ticker,remainingMs:close-now}));
-          return reject(res,409,"FAST_ARM_TOO_EARLY");
-        }
-        const permit=readPatternProof(req,body.fastArm,"fast_btc_arm");
-        if(!permit){console.warn("FAST_ARM_INVALID_PROOF");return reject(res,409,"FAST_ARM_INVALID");}
-        try{
-          if(body.managedCycle===true&&permit.managedCycle!==true)throw Error("FAST_ARM_INVALID");
-          fast=new FastBtcEntry({claim:claims[0],permit,kalshi});
-          if(body.managedCycle===true){
-            const {ManagedBtcCycle}=require("../lib/kalshi-btc85-managed-cycle");
-            fast.cycle=new ManagedBtcCycle({claim:claims[0],permit,kalshi});
-          }
-        }
-        catch(e){
-          console.warn("FAST_ARM_INVALID_POLICY",JSON.stringify({ticker:claims[0].ticker,reason:e.message==="FAST_ARM_INVALID"?"POLICY_MISMATCH":"ORDER_PREPARATION_FAILED",exchangeIndex:claims[0].exchangeIndex,permitExchangeIndex:permit.exchangeIndex}));
-          return reject(res,409,"FAST_ARM_INVALID");
-        }
-      }
+      if(body.fastArm!=null)return reject(res,409,"FAST_ENTRY_DISABLED"); // dead-zone: no server-armed entry
+      const fast=null;
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,
         record=>({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,

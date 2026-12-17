@@ -245,8 +245,19 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val maximum=minOf(funds.cashCents,funds.equityCents)
         if(maximum<=0L){ledger.log("START_REJECTED","NO_AVAILABLE_FUNDS");cancelStart();return}
         fun launchBudget(cents:Long){
+            // Every START asks percent, full or custom; 2% pre-selected.
+            val labels=KalshiDeadZoneStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
+            var chosen=KalshiDeadZoneStrategy.PERCENTS.indexOf(KalshiDeadZoneStrategy.DEFAULT_PERCENT)
+            AlertDialog.Builder(this).setTitle("Percent of balance per trade")
+                .setSingleChoiceItems(labels,chosen){_,which->chosen=which}
+                .setNegativeButton("Cancel"){_,_->cancelStart()}
+                .setOnCancelListener{cancelStart()}
+                .setPositiveButton("Start"){_,_->startWith(cents,KalshiDeadZoneStrategy.PERCENTS[chosen])}
+                .show()
+        }
+        fun startWith(cents:Long,percent:Int){
             if(request!=startRequestId||!authorizingStart||isFinishing)return
-            val saved=runCatching{require(cents in 1L..maximum);ledger.saveLiveSettings(cents)}
+            val saved=runCatching{require(cents in 1L..maximum);ledger.saveLiveSettings(cents,percent)}
             if(saved.isFailure){
                 ledger.log("START_REJECTED","INVALID_BUDGET_OR_UNRESOLVED_POSITION")
                 cancelStart()
@@ -394,7 +405,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             startRequestId++
             authorizingStart=false
             // Never invalidate the session while a confirmed position is being reconciled.
-            if(!KalshiPhoneTradingService.isWorkerRunning())KalshiPhoneApi(this).clearSession()
+            if(!KalshiPhoneTradingService.isWorkerRunning()){KalshiPhoneApi(this).clearSession();ledger.resetSessionSelectionIfFlat()}
             command(KalshiPhoneTradingService.ACTION_STOP)
         }
         row.addView(startButton,LinearLayout.LayoutParams(0,dp(54),1f))
@@ -426,7 +437,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.locked->"SAFETY LOCK · ${s.reason}"
             !s.active&&worker->"STOPPING · RECONCILING"
             s.active&&cutoff!=null->"PAUSED · $cutoff · RESETS MIDNIGHT ET"
-            s.active&&ledger.dailyStake()<KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS->"MONITORING ONLY · STAKE "+money(ledger.dailyStake())+" < "+money(KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS)
+            s.active&&ledger.dailyStake()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS->"MONITORING ONLY · STAKE "+money(ledger.dailyStake())+" < "+money(KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
             s.active&&KalshiPhoneApi.inRateLimitCooldown()->"API COOLDOWN"
             s.active&&!worker->"WORKER NOT RUNNING"
             s.active&&s.reason!="TRADING_ACTIVE"->s.reason
@@ -435,7 +446,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             checkingBalance->"VERIFYING BALANCE"
             else->s.reason
         }
-        val on=s.active&&worker&&!s.locked&&cutoff==null&&!KalshiPhoneApi.inRateLimitCooldown()&&ledger.dailyStake()>=KalshiAdaptiveBtcStrategy.MIN_BUDGET_CENTS
+        val on=s.active&&worker&&!s.locked&&cutoff==null&&!KalshiPhoneApi.inRateLimitCooldown()&&ledger.dailyStake()>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
         state.text=(if(on)"TRADING ON" else "TRADING OFF")+(if(reason.isBlank())"" else "\n$reason")
         state.setTextColor(if(on)green else if(s.locked)red else muted)
         val selected=ledger.liveBalance()
