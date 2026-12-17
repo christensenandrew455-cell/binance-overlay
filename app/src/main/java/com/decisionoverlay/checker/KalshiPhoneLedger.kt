@@ -493,10 +493,14 @@ internal class KalshiPhoneLedger(context: Context) :
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        val rawStake=KalshiDeadZoneStrategy.percentStake(manual,selectedPercent())
-        if(wager>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS&&rawStake<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
-            log("STAKE_FLOOR","selectedCents=$manual percent=${selectedPercent()} percentStakeCents=$rawStake floored to stakeCents=$wager (1 contract minimum)")
-        if(wager<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","selectedCents=$manual stakeCents=$wager minimumOrderCents=${KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}; balance below 1 contract; monitoring only; no order fits.")
+        if(wager<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS){
+            val pct=selectedPercent()
+            val fitPercent=KalshiDeadZoneStrategy.PERCENTS.firstOrNull{
+                KalshiDeadZoneStrategy.stake(manual,it)>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}
+            val hint=if(fitPercent!=null)"raise percent to $fitPercent% (${KalshiDeadZoneStrategy.stake(manual,fitPercent)}c) or raise amount"
+                else "raise amount to at least ${(KalshiDeadZoneStrategy.MIN_BUDGET_CENTS*100+pct-1)/pct}c at $pct%"
+            log("STAKE_TOO_SMALL","selectedCents=$manual percent=$pct stakeCents=$wager minimumOrderCents=${KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}; stake cannot afford 1 contract; NOT trading, monitoring only; $hint")
+        }
         return "ACTIVE"
     }
 

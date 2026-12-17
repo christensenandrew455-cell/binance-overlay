@@ -35,13 +35,12 @@ internal object KalshiDeadZoneStrategy {
         return (cents / 100L * percent + (cents % 100L) * percent / 100L)
             .coerceAtMost(MIN_BUDGET_CENTS * MAX_CONTRACTS)
     }
-    /** Percent of balance, floored at one contract (47c) when the balance
-     * covers it, so a small test balance (e.g. $10 at 2% = 20c) still
-     * trades 1 contract instead of silently monitoring forever. */
-    fun stake(balance: Long, percent: Int = DEFAULT_PERCENT): Long {
-        val raw = percentStake(balance, percent)
-        return if (balance >= MIN_BUDGET_CENTS) maxOf(raw, MIN_BUDGET_CENTS) else raw
-    }
+    /** Exactly percent of balance, no rounding up. If that is below
+     * MIN_BUDGET_CENTS (1 contract) the stake cannot trade: Andrew's rule
+     * is it should not trade at all, not bump up to 47c. START logs
+     * STAKE_TOO_SMALL so this is never silent. */
+    fun stake(balance: Long, percent: Int = DEFAULT_PERCENT): Long =
+        percentStake(balance, percent)
     // Daily realized cutoffs retained from the previous live strategy.
     fun cutoff(opening: Long, net: Long): String? {
         if (opening <= 0) return null

@@ -318,8 +318,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }.start()
     }
 
+    private fun balanceTooLow():Boolean=ledger.status().active&&ledger.dailyStake()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
     private fun copyLogs(){
-        val summary="Kalshi Trader\nStatus: "+ledger.status().reason+"\n"+runtime.text+"\nTrading balance: "+money(ledger.liveBalance())+"\n\n"+ledger.recentEvents(true).take(180_000)
+        val summary="Kalshi Trader\nStatus: "+(if(balanceTooLow())"BALANCE TOO LOW" else ledger.status().reason)+"\n"+runtime.text+"\nTrading balance: "+money(ledger.liveBalance())+"\n\n"+ledger.recentEvents(true).take(180_000)
         val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Kalshi Trader logs",summary))
         Toast.makeText(this,"Logs copied; saving live CSV",Toast.LENGTH_SHORT).show()
@@ -431,13 +432,14 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val worker=KalshiPhoneTradingService.isWorkerRunning()
         if(!worker&&ledger.status().active)ledger.stop("TRADING_PROCESS_INTERRUPTED")
         val s=ledger.status()
+        val balanceTooLow=s.active&&ledger.dailyStake()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
         val cutoff=ledger.dailyCutoffReason()
         val reason=when{
             authorizingStart->"AUTHORIZING / SELECTING BALANCE"
             s.locked->"SAFETY LOCK · ${s.reason}"
             !s.active&&worker->"STOPPING · RECONCILING"
             s.active&&cutoff!=null->"PAUSED · $cutoff · RESETS MIDNIGHT ET"
-            s.active&&ledger.dailyStake()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS->"MONITORING ONLY · STAKE "+money(ledger.dailyStake())+" < "+money(KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
+            balanceTooLow->"STAKE TOO SMALL · "+money(ledger.dailyStake())+" < "+money(KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)+" MIN · RAISE % OR AMOUNT · NOT TRADING"
             s.active&&KalshiPhoneApi.inRateLimitCooldown()->"API COOLDOWN"
             s.active&&!worker->"WORKER NOT RUNNING"
             s.active&&s.reason!="TRADING_ACTIVE"->s.reason
@@ -446,9 +448,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             checkingBalance->"VERIFYING BALANCE"
             else->s.reason
         }
-        val on=s.active&&worker&&!s.locked&&cutoff==null&&!KalshiPhoneApi.inRateLimitCooldown()&&ledger.dailyStake()>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
-        state.text=(if(on)"TRADING ON" else "TRADING OFF")+(if(reason.isBlank())"" else "\n$reason")
-        state.setTextColor(if(on)green else if(s.locked)red else muted)
+        val on=s.active&&worker&&!s.locked&&cutoff==null&&!KalshiPhoneApi.inRateLimitCooldown()&&!balanceTooLow
+        state.text=(if(balanceTooLow)"BALANCE TOO LOW" else if(on)"TRADING ON" else "TRADING OFF")+(if(reason.isBlank())"" else "\n$reason")
+        state.setTextColor(if(on)green else if(s.locked||balanceTooLow)red else muted)
         val selected=ledger.liveBalance()
         balanceTitle.text=if(selected>0L)"TRADING BALANCE" else "ACCOUNT BALANCE"
         balance.text=if(selected>0L)money(selected) else s.equity?.let{money(it)}?:"—"

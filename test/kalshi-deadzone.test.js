@@ -10,8 +10,9 @@ test("hit 20 then cross up 40 evidence, percent stake",()=>{
  assert.equal(s.evidence(hitPrior,hit,prior,entry,{id:94,mirrored:false,markUnits:4000,cycle:1,percent:2}),null);
  assert.equal(s.evidence(hitPrior,hit,prior,q(4300,4400,close-699000),{id:95,mirrored:false,markUnits:4000,cycle:1,percent:2}),null);
  assert.equal(s.stake(8500,2),170);assert.equal(s.stake(8500,10),850);
- assert.equal(s.stake(1000,2),47); // $10 at 2% floors to 1 contract
+ assert.equal(s.stake(1000,2),20); // $10 at 2%: exact percent, no floor, cannot trade
  assert.equal(s.percentStake(1000,2),20);
- assert.equal(s.stake(46,10),4); // balance below 1 contract: no floor
- assert.equal(s.stake(47,1),47);
+ assert.equal(s.stake(1000,5),50); // 5% of $10 fits 1 contract
+ assert.equal(s.stake(46,10),4);
+ assert.equal(s.stake(47,1),0); // no rounding up to 47c
 });
