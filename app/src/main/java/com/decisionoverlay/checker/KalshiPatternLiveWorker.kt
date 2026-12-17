@@ -632,7 +632,7 @@ internal class KalshiPatternLiveWorker(
         ledger.liveTrace=trace
         val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}
         ledger.log("SERVER_CLOCK_SYNC",KalshiServerClock.diagnostic())
-        ledger.log("RECORDER_START","contract quotes final 4m plus BRTI; 250ms snapshots, one-second samples and raw quote updates; missed entries checked against official settlement; missing values are blank")
+        ledger.log("RECORDER_START","contract quotes final 4m plus BRTI; 250ms snapshots and one-second samples (no raw quote rows); missed entries checked against official settlement; missing values are blank")
         try {
         while(active()||exposure()||dzMarkets.values.any{it.claimed}){
             try{

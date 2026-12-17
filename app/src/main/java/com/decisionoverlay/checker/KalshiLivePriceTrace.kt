@@ -51,6 +51,8 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
     @Volatile private var policy=Policy(0,"STARTING")
     @Volatile private var lastQuote:KalshiPatternStream.Frame?=null
     @Volatile private var lastBrti:Brti?=null
+    private val minuteLock=Any()
+    private val minutes=linkedMapOf<Pair<String,Long>,Minute>()
     init {thread.start()}
     fun market(ticker:String?,close:Long?){currentMarket=MarketState(ticker,close)}
     fun policy(stake:Long,reason:String){policy=Policy(stake,reason)}
@@ -63,12 +65,6 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
     }
     private fun btcColumns(value:Brti?,now:Long):String = if(value==null)csv(null,null,null,"MISSING") else
         csv(value.price.toPlainString(),value.source,value.received,if(now-value.source in -2000L..3000L)"FRESH" else "STALE")
-    private fun hit(frame:KalshiPatternStream.Frame,close:Long):String?{
-        val q=frame.sample?.quote?:return null
-        val remaining=close-frame.at
-        if(remaining !in 1L..240_000L)return null
-        return listOf("YES","NO").singleOrNull{q.ask(it).compareTo(BigDecimal(85))==0}
-    }
     private fun second(now:Long,type:String="SECOND"):String{
         val m=currentMarket;val p=policy;val frame=lastQuote?.takeIf{it.ticker==m.ticker}
         val q=frame?.sample?.quote
@@ -92,13 +88,15 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         offer(Row(csv("WINDOW",System.currentTimeMillis(),ticker,close,null,null,null,null,null,null,null,null,null,null,null,null,"SUBSCRIBE",null),close=close,expectedTicker=ticker))
     }
     fun quote(frame:KalshiPatternStream.Frame,close:Long){
+        // No raw QUOTE row per orderbook update: that was ~945 rows/sec,
+        // 743MB in an hour. The 250ms SAMPLE_250MS + 1s SECOND rows (from
+        // lastQuote) and EVENT/BRTI/WINDOW rows are the audit trail; the
+        // final-minute price-path summary is aggregated in memory here.
         lastQuote=frame
-        val q=frame.sample?.quote
-        val side=hit(frame,close)
-        offer(Row(csv("QUOTE",frame.at,frame.ticker,close,frame.connection,frame.seq,frame.exchangeAt,frame.receivedAt,
-            price(q?.ask("YES")),price(q?.ask("NO")),price(q?.yesBid),
-            price(q?.yesAsk?.let{BigDecimal(100).subtract(it)}),side,null,policy.stake,87,
-            if(q==null)"UNAVAILABLE" else if(side!=null)"85C_OBSERVED" else if(frame.entryEnabled)"RECEIVED" else "ENTRY_PAUSED",policy.reason),frame,close,btc=lastBrti))
+        if(frame.at in close-60_000L until close){
+            val start=close-60_000L
+            synchronized(minuteLock){minutes.getOrPut(frame.ticker to start){Minute(frame.ticker,close,start)}.add(frame)}
+        }
     }
     fun decision(frame:KalshiPatternStream.Frame,side:String?,anchor:BigDecimal?,stake:Long?,cost:Long?,reason:String){
         offer(Row(csv("DECISION",System.currentTimeMillis(),frame.ticker,null,frame.connection,frame.seq,null,null,
@@ -138,12 +136,12 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         fun summary()="${ticker.substringBefore('-').removePrefix("KX").removeSuffix("15M")} YES ${yes.preview()} ($frames updates${if(unavailable>0)", $unavailable missing" else ""}${if(frames==0)", NO DATA" else ""})"
     }
     private fun writeLoop(){
-        val minutes=linkedMapOf<Pair<String,Long>,Minute>()
-        val loggedHits=mutableSetOf<Pair<String,String>>()
         fun finishMinutes(now:Long,all:Boolean=false){
-            for((key,m) in minutes.toMap())if(all||now>=m.start+60_000L+3000L){
-                notice("PATTERN_PRICE_PATH",m.summary());minutes.remove(key)
+            val done=synchronized(minuteLock){
+                val ready=minutes.entries.filter{all||now>=it.value.start+60_000L+3000L}
+                ready.forEach{minutes.remove(it.key)};ready.map{it.value}
             }
+            done.forEach{notice("PATTERN_PRICE_PATH",it.summary())}
         }
         try{
             directoryCheck()
@@ -184,16 +182,8 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
                     for(row in batch){
                         row.expectedTicker?.let{ticker->
                             val start=row.close-60_000L
-                            minutes.getOrPut(ticker to start){Minute(ticker,row.close,start)}
+                            synchronized(minuteLock){minutes.getOrPut(ticker to start){Minute(ticker,row.close,start)}}
                         }
-                        val f=row.frame?:continue
-                        hit(f,row.close)?.let{side->
-                            if(loggedHits.add(f.ticker to side))notice("BTC85_HIT","market=${f.ticker} side=$side quoteMs=${f.at} remainingMs=${row.close-f.at} stakeCents=${policy.stake} state=${policy.reason}; observed quote, not a fill")
-                        }
-                        // Compact dashboard previews are final-minute only; CSV includes both minutes.
-                        if(f.at<row.close-60_000L||f.at>=row.close)continue
-                        val start=row.close-60_000L
-                        minutes.getOrPut(f.ticker to start){Minute(f.ticker,row.close,start)}.add(f)
                     }
                     if(queue.isEmpty())finishMinutes(KalshiServerClock.nowMs())
                 }

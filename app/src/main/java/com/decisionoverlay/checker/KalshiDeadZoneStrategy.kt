@@ -29,11 +29,18 @@ internal object KalshiDeadZoneStrategy {
     private val LOWER = BigDecimal(35)
     private val zone = ZoneId.of("America/New_York")
     fun day(now: Instant = Instant.now()) = now.atZone(zone).toLocalDate().toString()
-    fun stake(balance: Long, percent: Int = DEFAULT_PERCENT): Long {
+    fun percentStake(balance: Long, percent: Int = DEFAULT_PERCENT): Long {
         require(balance in 0L..9_007_199_254_740_991L && percent in PERCENTS)
         val cents = balance.coerceAtLeast(0L)
         return (cents / 100L * percent + (cents % 100L) * percent / 100L)
             .coerceAtMost(MIN_BUDGET_CENTS * MAX_CONTRACTS)
+    }
+    /** Percent of balance, floored at one contract (47c) when the balance
+     * covers it, so a small test balance (e.g. $10 at 2% = 20c) still
+     * trades 1 contract instead of silently monitoring forever. */
+    fun stake(balance: Long, percent: Int = DEFAULT_PERCENT): Long {
+        val raw = percentStake(balance, percent)
+        return if (balance >= MIN_BUDGET_CENTS) maxOf(raw, MIN_BUDGET_CENTS) else raw
     }
     // Daily realized cutoffs retained from the previous live strategy.
     fun cutoff(opening: Long, net: Long): String? {

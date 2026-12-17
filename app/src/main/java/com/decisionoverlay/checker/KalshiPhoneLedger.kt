@@ -493,7 +493,10 @@ internal class KalshiPhoneLedger(context: Context) :
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        if(wager<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","selectedCents=$manual stakeCents=$wager minimumOrderCents=${KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}; monitoring only; no order fits.")
+        val rawStake=KalshiDeadZoneStrategy.percentStake(manual,selectedPercent())
+        if(wager>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS&&rawStake<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
+            log("STAKE_FLOOR","selectedCents=$manual percent=${selectedPercent()} percentStakeCents=$rawStake floored to stakeCents=$wager (1 contract minimum)")
+        if(wager<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)log("BUDGET_WAIT","selectedCents=$manual stakeCents=$wager minimumOrderCents=${KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}; balance below 1 contract; monitoring only; no order fits.")
         return "ACTIVE"
     }
 

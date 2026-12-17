@@ -38,5 +38,9 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(85L,KalshiDeadZoneStrategy.stake(8500,1))
         assertEquals(850L,KalshiDeadZoneStrategy.stake(8500,10))
         assertEquals(4700L,KalshiDeadZoneStrategy.stake(10_000_000,10)) // 100-contract cap
+        assertEquals(47L,KalshiDeadZoneStrategy.stake(1000,2)) // $10 at 2% floors to 1 contract
+        assertEquals(20L,KalshiDeadZoneStrategy.percentStake(1000,2))
+        assertEquals(4L,KalshiDeadZoneStrategy.stake(46,10)) // below 1 contract: no floor
+        assertEquals(47L,KalshiDeadZoneStrategy.stake(47,1))
     }
 }
