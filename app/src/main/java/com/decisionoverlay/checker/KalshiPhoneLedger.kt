@@ -280,6 +280,12 @@ internal class KalshiPhoneLedger(context: Context) :
         log("PATTERN_CLAIM","market=$ticker rule=${rule.id} mirrored=${rule.mirrored} side=${rule.side}")
         return true
     }
+    /** Read-only mirror of claimFastMarket gates: lets the worker rotate
+     * an unarmed stream to arm the moment a stuck prior-market row clears,
+     * instead of staying unarmed all market (live 2026-12-18 17:45). */
+    @Synchronized fun canClaimFastMarket(ticker:String):Boolean =
+        status().active&&!status().locked&&fundingPending()==null&&!hasMarket(ticker)&&
+        !hasPatternMarket(ticker)&&!hasUnresolvedPattern()&&pending().isEmpty()
     /** Arm once before subscribing, so a lost server response can never be treated as no trade. */
     @Synchronized fun claimFastMarket(ticker:String):Boolean {
         if(!status().active||status().locked||fundingPending()!=null||hasMarket(ticker)||hasPatternMarket(ticker)||hasUnresolvedPattern()||pending().isNotEmpty())return false

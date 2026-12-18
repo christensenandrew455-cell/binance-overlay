@@ -34,6 +34,12 @@ internal fun buyRejectionRearms(code:String):Boolean=
 internal fun exitRearmsServerSell(remainingSignum:Int,stopped:Boolean):Boolean=
     remainingSignum>0&&!stopped
 
+/** Settlement confirmation retry backoff: 20s, 60s, 3m, then 5m cap.
+ * A permanent mismatch (live 2026-12-18: own server sell misread as
+ * external) must not burn a Vercel call + log line every 20s forever. */
+internal fun settlementRetryDelayMs(failures:Int):Long=when{
+    failures<=1->20_000L;failures==2->60_000L;failures==3->180_000L;else->300_000L}
+
 /** Phone-watch latch (live 2026-12-18 thrash): only a FRESH phone-watch
  * sample at/above 35 may turn the server stream on. Server/drained
  * samples can turn it off (below 34) but never on — stale queued quotes
@@ -216,6 +222,24 @@ internal class KalshiPatternLiveWorker(
             return
         }
         if(liveStream==null&&!wantStream)return // phone watches; no server function time
+        // Stream opened unarmed (claim blocked by a stuck prior market)
+        // and the block has now cleared: rotate so the replacement stream
+        // carries the phoneSeed arm and the level-triggered buy can fire.
+        // Without this the market stays unarmed even after settlement
+        // clears (live 2026-12-18 17:45 cross missed).
+        if(liveStream!=null&&wantStream&&!liveStreamArmed&&!sellStreamArmed&&
+            position==null&&pendingEntry==null&&pendingExit==null&&
+            gateDz?.state?.side!=null&&eligible.singleOrNull()?.ticker!=armSuppressedTicker&&
+            entryAllowed()&&desiredBudget()>0L&&ledger.dailyCutoffReason()==null&&
+            (gateDz.claimed||ledger.canClaimFastMarket(eligible.single().ticker))&&
+            now>=rearmNotBeforeMs){
+            rearmNotBeforeMs=now+5_000L
+            ledger.log("DEADZONE_FAST_REARM_ROTATE","market=${eligible.single().ticker} unarmed stream rotating to arm server trigger")
+            drainQueuedQuotes(liveStream!!)
+            if(position==null&&pendingEntry==null&&pendingExit==null){
+                fastMarket=null;closeLiveStream();streamRetryAt=0L;streamBackoff=1000L
+            }
+        }
         // Keep queueing quotes while exposure is open even if entries are
         // locked/paused: the exit state machine still needs every quote.
         // dzBuy itself gates new entries on entryAllowed().
@@ -274,6 +298,15 @@ internal class KalshiPatternLiveWorker(
         s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}
     }
     private var lastSettlement=0L
+    private var settlementFailures=0;private var nextSettlementAt=0L
+    private fun settlementFailed(ticker:String,reason:String){
+        settlementFailures++
+        val delay=settlementRetryDelayMs(settlementFailures)
+        nextSettlementAt=KalshiServerClock.nowMs()+delay
+        if(settlementFailures<=3||settlementFailures%10==0)
+            ledger.log("SETTLEMENT_CONFIRMATION_PENDING","market=$ticker reason=$reason failures=$settlementFailures nextRetryInMs=$delay")
+    }
+    private fun settlementCleared(){settlementFailures=0;nextSettlementAt=0L}
     private val exitPollMs=KalshiDeadZoneStrategy.MONITOR_MS // Best effort; actual network latency can exceed this.
     private var nextExitPoll=0L
     private data class Position(
@@ -370,16 +403,24 @@ internal class KalshiPatternLiveWorker(
      * never in the trigger path (Andrew 2026-12-18). */
     private fun buildFastArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?{
         val m=eligible.singleOrNull()?:return null
-        if(m.ticker==armSuppressedTicker)return null // fast failed this market; phone-side only, re-arm next market
-        if(!entryAllowed()||position!=null||pendingEntry!=null||pendingExit!=null)return null
-        if(ledger.fundingPending()!=null||m.exchangeIndex in unavailableShards)return null
-        if(ledger.dailyCutoffReason()!=null)return null
+        fun blocked(reason:String):org.json.JSONObject?{
+            ledger.log("DEADZONE_ARM_BLOCKED","market=${m.ticker} reason=$reason")
+            if(reason.startsWith("CLAIM_BLOCKED"))plainNotify("arm-blocked:${m.ticker}",
+                "Server trigger not armed",
+                "Price is recovering but the fast buy trigger could not arm — an old market's settlement/accounting is stuck. Check the app.")
+            return null}
+        if(m.ticker==armSuppressedTicker)return blocked("ARM_SUPPRESSED")
+        if(!entryAllowed()||position!=null||pendingEntry!=null||pendingExit!=null)
+            return blocked("ENTRY_NOT_ALLOWED active=${active()} review=${reviewMarket!=null} exposure=${exposure()}")
+        if(ledger.fundingPending()!=null||m.exchangeIndex in unavailableShards)return blocked("FUNDING_PENDING")
+        if(ledger.dailyCutoffReason()!=null)return blocked("DAILY_CUTOFF")
         val budget=desiredBudget();val anchor=ledger.status().anchor
-        if(budget<=0L||anchor<=0L)return null
+        if(budget<=0L||anchor<=0L)return blocked("BUDGET_NOT_READY budget=$budget")
         val dz=dzMarkets.getOrPut(m.ticker){Dz(m)}
-        if(dz.state.holding||dz.rejectedAttempts>=3)return null
+        if(dz.state.holding||dz.rejectedAttempts>=3)return blocked("HOLDING_OR_STOOD_DOWN")
         if(!dz.claimed){
-            if(!ledger.claimFastMarket(m.ticker))return null
+            if(!ledger.claimFastMarket(m.ticker))
+                return blocked("CLAIM_BLOCKED unresolved=${ledger.hasUnresolvedPattern()}")
             dz.claimed=true
         }
         armedTicker=m.ticker;armedCycle=dz.cycle+1;fastMarket=m
@@ -651,8 +692,8 @@ internal class KalshiPatternLiveWorker(
             // Hit was observed on unsigned phone quotes; server cannot
             // verify that proof (live PROOF rejections burned the market
             // to standdown). Server phoneSeed arm owns the next cross.
-            ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=PHONE_WATCH_HIT_UNSIGNED")
-            missed("buy",m.ticker,"PHONE_WATCH_HIT_UNSIGNED");rearmPendingTicker=m.ticker;return}
+            ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=PHONE_WATCH_HIT_UNSIGNED server phoneSeed arm owns cross, no missed alert")
+            rearmPendingTicker=m.ticker;return}
         // A BUY signal consumes the cross (a fresh cross is required to
         // retry), so every skip must log its reason; never fail silently.
         fun skip(reason:String){ledger.log("DEADZONE_SKIP","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} reason=$reason")
@@ -953,7 +994,7 @@ internal class KalshiPatternLiveWorker(
         if(stopped())return
         val flat=dzMarkets.values.firstOrNull{it.claimed&&position==null&&pendingEntry==null&&pendingExit==null&&now>=it.market.close.toEpochMilli()+60_000L}
         if(position==null&&flat!=null){
-            if(now-lastSettlement<20_000L)return;lastSettlement=now
+            if(now<nextSettlementAt)return;lastSettlement=now
             val dz=flat;val side=dz.state.side?:return
             val receipt=dz.receipt
             if(receipt==null){
@@ -970,7 +1011,8 @@ internal class KalshiPatternLiveWorker(
                 return
             }
             val verified=try{api.recoverSettledEntry(dz.market.ticker,receipt.orderId,side)}
-                catch(ex:Exception){ledger.log("SETTLEMENT_CONFIRMATION_PENDING","market=${dz.market.ticker} reason=${errorCode(ex)}");return}
+                catch(ex:Exception){settlementFailed(dz.market.ticker,errorCode(ex));return}
+            settlementCleared()
             if(verified.fill.quantity.compareTo(dz.totalBought)!=0)
                 // Flat: bookkeeping mismatch only, never force-stop. Ledger
                 // reconciles to verified in patternFinishManaged.
@@ -983,14 +1025,14 @@ internal class KalshiPatternLiveWorker(
         }
         val p=position?:return
         val wait=60_000L
-        if(now-lastSettlement<20_000L)return
+        if(now<nextSettlementAt)return
         // Stamp the attempt even when this position is not yet due (a flat
         // claimed market may have triggered the branch), so the run loop's
         // due-gate cannot spin on this branch.
         lastSettlement=now
         if(now<p.market.close.toEpochMilli()+wait)return
         val market=try{api.patternStatus(p.market.ticker)}
-            catch(ex:Exception){ledger.log("SETTLEMENT_CONFIRMATION_PENDING","market=${p.market.ticker} reason=${errorDetail(ex)}");return}
+            catch(ex:Exception){settlementFailed(p.market.ticker,errorDetail(ex));return}
         val status=market.optString("status").lowercase()
         val result=market.optString("result").lowercase()
         if(status !in setOf("settled","finalized")){
@@ -1006,10 +1048,8 @@ internal class KalshiPatternLiveWorker(
         if(p.rule.id==KalshiDeadZoneStrategy.RULE_ID){
             // Verify every actual order and fee, including any server stop and flip.
             val verified=try{api.recoverSettledEntry(p.market.ticker,p.receipt.orderId,p.rule.side)}
-                catch(ex:Exception){
-                    ledger.log("SETTLEMENT_CONFIRMATION_PENDING","market=${p.market.ticker} reason=${errorCode(ex)}")
-                    return
-                }
+                catch(ex:Exception){settlementFailed(p.market.ticker,errorCode(ex));return}
+            settlementCleared()
             if(verified.fill.quantity.compareTo(dzMarkets[p.market.ticker]?.totalBought?:p.receipt.filled)!=0){
                 force("FAST_ENTRY_REVIEW: SETTLEMENT_CONFIRMATION_MISMATCH");return
             }

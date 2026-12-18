@@ -54,4 +54,13 @@ class KalshiRearmPolicyTest {
             on=phoneWatchLatch(on,java.math.BigDecimal(36),true,9_000L); assertFalse(on) }
         on=phoneWatchLatch(on,java.math.BigDecimal(35),true,0L); assertTrue(on)
     }
+    @Test fun settlementRetryBacksOffAndCaps(){
+        // Live 2026-12-18: permanent EXTERNAL_ORDER mismatch retried +
+        // logged every 20s for 38+ min. Backoff caps at 5 minutes.
+        assertEquals(20_000L,settlementRetryDelayMs(1))
+        assertEquals(60_000L,settlementRetryDelayMs(2))
+        assertEquals(180_000L,settlementRetryDelayMs(3))
+        assertEquals(300_000L,settlementRetryDelayMs(4))
+        assertEquals(300_000L,settlementRetryDelayMs(100))
+    }
 }

@@ -123,3 +123,14 @@ test("schema-invalid order fields are a 409 mismatch, not a bare 500 code",async
   {ticker,orderId:"buy-00000001",side:"YES"},now),
   e=>e.message==="DEADZONE_ORDER_HISTORY_MISMATCH"&&e.status===409);
 });
+
+test("server fast-exit sell is own order, not external (live 17:00 wedge)",async()=>{
+ const orders=[order("entry",1,{id:"buy-00000001",qty:"1.00",limit:"0.4200"}),
+  order("exit",1,{id:"sell-0000001",qty:"1.00",limit:"0.3700",
+   client:stableId(`deadzone-fast-exit:${ticker}:1:1`)})];
+ const fills=[fill("f1","buy-00000001",{qty:"1.00",price:"0.4000"}),
+  fill("f2","sell-0000001",{qty:"1.00",price:"0.4000",buy:false})];
+ const r=await recoverDeadZone(fake({orders,fills,result:"no"}),
+  {ticker,orderId:"buy-00000001",side:"YES"},now);
+ a.equal(r.exitQuantity,"1.00");a.equal(r.saleMicros,400000);a.equal(r.settlementMicros,0);
+});
