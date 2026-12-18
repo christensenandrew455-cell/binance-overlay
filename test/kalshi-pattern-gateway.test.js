@@ -55,7 +55,7 @@ test("live gateway mock: buy NO at 40c mark, actual fills, reduce-only sell NO a
  assert.deepEqual(await fills(f.kalshi,p),{quantity:"2.00",notionalMicros:820000,feeMicros:40000});
  f.setPositions([{ticker,exchange_index:2,position_fp:"-2.00"}]);
  const sale=await exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:1,now:()=>exitQuote.observedAt+100});
- assert.equal(f.writes[1].side,"bid");assert.equal(f.writes[1].price,"0.6600"); // NO sell limit 3400
+ assert.equal(f.writes[1].side,"bid");assert.equal(f.writes[1].price,"0.6800"); // NO sell limit 3200 (bid-3c floor)
  assert.equal(f.writes[1].reduce_only,true);
  f.setFills([{fill_id:"sell1",ticker,order_id:"order2",book_side:"bid",count_fp:"2.00",yes_price_dollars:"0.6500",fee_cost:"0.0200"}]);
  assert.deepEqual(await fills(f.kalshi,sale),{quantity:"2.00",notionalMicros:700000,feeMicros:20000});
@@ -103,8 +103,8 @@ test("partial IOC exit retries only the actual remaining held quantity with a fr
  const second=await exit({kalshi:f.kalshi,position:p,quote:fresh,attempt:2,now:()=>fresh.observedAt+100});
  assert.equal(second.receipt.filled,"80.11");
  assert.equal(f.writes[2].count,"80.11");
- assert.equal(f.writes[1].price,"0.6600");
- assert.equal(f.writes[2].price,"0.6700");
+ assert.equal(f.writes[1].price,"0.6800");
+ assert.equal(f.writes[2].price,"0.6900");
  assert.equal(f.writes[2].reduce_only,true);
  assert.notEqual(f.writes[1].client_order_id,f.writes[2].client_order_id);
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:{...fresh,yesAsk:10000},attempt:3,now:()=>fresh.observedAt+100}),/PATTERN_EXIT_NO_BID/);
@@ -256,11 +256,11 @@ test("dead-zone sell re-checks live bid: bounce above 40c after quote cannot fil
  f.setBook({yes_dollars:[["0.64","200.00"]],no_dollars:[]});
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:2,now:()=>exitQuote.observedAt+100}),/PATTERN_EXIT_NO_BID/);
  assert.equal(f.writes.length,1);
- // Live bid back at/below 40c sells at quote bid minus 1c, reduce-only.
+ // Live bid back at/below 40c sells with bid-3c floor, reduce-only.
  f.setBook({yes_dollars:[["0.59","200.00"]],no_dollars:[["0.40","200.00"]]});
  const sale=await exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:3,now:()=>exitQuote.observedAt+100});
  assert.equal(sale.receipt.filled,"2.00");
- assert.equal(f.writes[1].price,"0.6600");assert.equal(f.writes[1].reduce_only,true);
+ assert.equal(f.writes[1].price,"0.6800");assert.equal(f.writes[1].reduce_only,true);
 });
 test("order transport failure is uncertain, definite rejection stays definite",async()=>{
  const f=fake();

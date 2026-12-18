@@ -191,12 +191,13 @@ internal class KalshiPhoneApi(private val context: Context) {
         return http.newBuilder().readTimeout(20,TimeUnit.SECONDS).callTimeout(0,TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false).build().newCall(request)
     }
-    fun patternLiveStream(markets:List<PatternMarket>,fastArm:JSONObject?=null,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
+    fun patternLiveStream(markets:List<PatternMarket>,fastArm:JSONObject?=null,sellArm:JSONObject?=null,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker)=="BTC"})
         if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
         val body=JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
         if(fastArm!=null)body.put("fastArm",fastArm) // server-side buy trigger in-stream
+        if(sellArm!=null)body.put("sellArm",sellArm) // server-side sell trigger in-stream
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")

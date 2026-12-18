@@ -594,11 +594,39 @@ module.exports=async function handler(req,res){
         }catch{return reject(res,409,"FAST_ARM_INVALID");}
         fast.start();
       }
+      // Opt-in server sell trigger (new phones only; running 991/992
+      // sessions never send sellArm and are unaffected by this deploy).
+      // Authority is the signed buy receipt: side/qty bounded by it.
+      let sellArm=null;
+      if(body.sellArm!=null){
+        if(!adaptive||claims.length!==1||fast||!patternExecutionEnabled()||
+           !require("../lib/kalshi-deadzone").enabled())
+          return reject(res,409,"SELL_ARM_INVALID");
+        const a=body.sellArm;
+        const pos=readPatternProof(req,a.position,"receipt");
+        const {fixed}=require("../lib/kalshi-pattern-execution");
+        let qtyOk=false;
+        try{qtyOk=pos&&fixed(a.qty,2)>=1&&fixed(a.qty,2)<=fixed(pos.receipt?.filled,2);}catch{qtyOk=false;}
+        if(!pos||pos.order?.ticker!==claims[0].ticker||pos.order.reduce_only||
+           pos.closeTime!==claims[0].closeTime||pos.exchangeIndex!==claims[0].exchangeIndex||
+           !["YES","NO"].includes(pos.rule?.side)||a.side!==pos.rule.side||!qtyOk)
+          return reject(res,409,"SELL_ARM_INVALID");
+        try{
+          const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
+          sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,qty:a.qty,
+            guardPassed:a.guardPassed===true,cycle:a.cycle,attempt:a.attempt,kalshi});
+        }catch{return reject(res,409,"SELL_ARM_INVALID");}
+      }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,
         record=>({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,
           cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,
-          timing:record.timing,token:patternProof(req,"receipt",record)}));
+          timing:record.timing,token:patternProof(req,"receipt",record)}),
+        sellArm,
+        record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
+          attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,
+          bidUnits:record.bidUnits,limitUnits:record.limitUnits,timing:record.timing,
+          token:patternProof(req,"receipt",record)}));
     }
     if(action==="pattern_stream") {
       authenticate(req);

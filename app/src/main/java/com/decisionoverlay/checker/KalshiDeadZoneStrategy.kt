@@ -61,7 +61,7 @@ internal object KalshiDeadZoneStrategy {
     // order attempts: at most one per second, and never past the server's
     // attempt bound (attempt>1000 is rejected as an invalid exit, which the
     // worker would otherwise treat as an uncertain exit and force-stop).
-    const val SELL_RETRY_MS = 1000L
+    const val SELL_RETRY_MS = 250L // was 1000: live 11:41 crash fell 40->29 across two paced retries
     const val MAX_SELL_ATTEMPTS = 1000
     fun sellRetryDue(nextAttemptAt: Long, now: Long): Boolean = now >= nextAttemptAt
 
@@ -116,6 +116,8 @@ internal object KalshiDeadZoneStrategy {
             holding = true; guardPassed = false
         }
         fun onBuyNoFill() { /* stay flat; prev prices already advanced, needs a fresh cross */ }
+        /** Server sell arm saw bid>=45 while phone quotes were queued. */
+        fun markGuardPassed() { if (holding) guardPassed = true }
         fun onSold(reason: Signal) {
             holding = false; guardPassed = false
             // buyMark stays 40 always: no 45c re-entry.

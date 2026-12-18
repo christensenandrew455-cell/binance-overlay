@@ -1,0 +1,65 @@
+"use strict";
+const test=require("node:test"),assert=require("node:assert/strict");
+const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
+const close=Date.now()+600000,closeTime=new Date(close).toISOString();
+const claim={ticker:"KXBTC15M-TEST",exchangeIndex:0,closeTime};
+let seq=0;
+// YES side: yesBid is the held bid directly.
+const q=(yesBid,yesAsk)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,
+  observedAt:close-500000+(seq++)*1000,streamId:"s",streamSeq:seq,yesBid,yesAsk});
+function arm(extra={}){
+  const calls=[];
+  const a=new DeadZoneSellArm({claim,side:"YES",qty:"1.00",cycle:1,attempt:1,
+    kalshi:async(method,path,body)=>{calls.push([method,path,body]);
+      return{order:{order_id:"o1",client_order_id:body.client_order_id,fill_count:"1.00",remaining_count:"0.00"}};},
+    ...extra});
+  return{a,calls};
+}
+test("guard pass then bid 40 fires sell immediately, no reads before order",async()=>{
+  const{a,calls}=arm();
+  assert.equal(a.observe(q(4200,4300)),null); // inside zone, no guard yet
+  assert.equal(a.observe(q(4600,4700)),null); // guard passed
+  assert.equal(a.guardPassed,true);
+  assert.equal(a.observe(q(4100,4200)),null);
+  const attempt=a.observe(q(4000,4100));
+  assert.ok(attempt);assert.equal(attempt.reason,"DEADZONE_GUARD_SELL_40");
+  const record=await a.submit(attempt);
+  assert.equal(record.receipt.filled,"1.00");
+  assert.equal(record.limitUnits,3700); // bid-3c floor, fill at resting bid
+  assert.equal(calls.length,1);assert.equal(calls[0][0],"POST"); // no GETs at all
+  assert.equal(calls[0][2].reduce_only,true);
+  assert.equal(a.observe(q(3900,4000)),null); // one attempt per arm
+});
+test("no guard: bid 38 holds, bid 35 lower-sells; seeded guard sells at 40 first sample",async()=>{
+  const{a}=arm();
+  assert.equal(a.observe(q(3800,3900)),null);
+  const attempt=a.observe(q(3500,3600));
+  assert.equal(attempt.reason,"DEADZONE_LOWER_SELL_35");
+  const b=arm({guardPassed:true}).a;
+  assert.equal(b.observe(q(4000,4100)).reason,"DEADZONE_GUARD_SELL_40");
+  const c=arm().a; // gap straight through guard zone to 29: lower sell now, not after retries
+  assert.equal(c.observe(q(2900,3000)).reason,"DEADZONE_LOWER_SELL_35");
+});
+test("NO side bid is inverted from YES ask",async()=>{
+  const{a,calls}=arm({side:"NO",guardPassed:true});
+  // YES ask 6000 => NO bid 4000
+  const attempt=a.observe(q(5900,6000));
+  assert.ok(attempt);assert.equal(attempt.bidUnits,4000);
+  await a.submit(attempt);
+  assert.equal(calls[0][2].side,"bid"); // sell NO = bid YES book side... verify payload mapping
+});
+test("definite rejection vs unknown outcome",async()=>{
+  const rej=arm({kalshi:async()=>{throw Error("KALSHI_RATE_LIMITED");}}).a;
+  rej.observe(q(4600,4700));
+  await assert.rejects(rej.submit(rej.observe(q(4000,4100))),
+    e=>e.definite&&e.message==="KALSHI_RATE_LIMITED");
+  const unk=arm({kalshi:async()=>{throw Error("PATTERN_ORDER_UNCERTAIN");}}).a;
+  unk.observe(q(4600,4700));
+  await assert.rejects(unk.submit(unk.observe(q(4000,4100))),e=>!e.definite);
+});
+test("invalid arm params rejected definite",()=>{
+  assert.throws(()=>arm({qty:"0.00"}),/SELL_ARM_PARAMS/);
+  assert.throws(()=>arm({qty:"101.00"}),/SELL_ARM_PARAMS/);
+  assert.throws(()=>arm({attempt:0}),/SELL_ARM_PARAMS/);
+  assert.throws(()=>arm({side:"MAYBE"}),/SELL_ARM_PARAMS/);
+});
