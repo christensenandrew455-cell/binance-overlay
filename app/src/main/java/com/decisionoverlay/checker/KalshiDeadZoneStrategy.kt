@@ -56,6 +56,26 @@ internal object KalshiDeadZoneStrategy {
 
     enum class Signal { NONE, BUY, SELL }
 
+    /** Andrew 2026-12-18: alert if no trade for 1 hour while active.
+     * One alert, repeat at most hourly, any fill resets the clock. */
+    class NoTradeAlertTimer(startMs: Long) {
+        private var lastFillMs = startMs
+        private var lastAlertMs = 0L
+        fun onFill(nowMs: Long) { lastFillMs = nowMs; lastAlertMs = 0L }
+        fun due(nowMs: Long, active: Boolean): Boolean {
+            if (!active) return false
+            val base = maxOf(lastFillMs, lastAlertMs)
+            if (nowMs - base < 3_600_000L) return false
+            lastAlertMs = nowMs; return true
+        }
+    }
+    fun noTradeReason(balanceTooLow: Boolean, rejected: Int, errors: Int): String = when {
+        balanceTooLow -> "Balance too low to trade"
+        rejected > 0 -> "Setups seen but orders were rejected"
+        errors > 0 -> "Errors are blocking trades"
+        else -> "No 20 to 40 recovery seen"
+    }
+
     // Sell retries are level-triggered (see State.observe) so pace actual
     // order attempts: at most one per second, and never past the server's
     // attempt bound (attempt>1000 is rejected as an invalid exit, which the

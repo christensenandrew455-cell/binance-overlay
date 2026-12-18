@@ -86,6 +86,20 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(0L,KalshiDeadZoneStrategy.stake(-500,2))
         assertEquals(4400L,KalshiDeadZoneStrategy.stake(Long.MAX_VALUE,10))
     }
+    @Test fun noTradeAlertTimer(){
+        val t=KalshiDeadZoneStrategy.NoTradeAlertTimer(0L)
+        assertFalse(t.due(3_599_999L,true))
+        assertTrue(t.due(3_600_000L,true)) // 1 hour, no fills
+        assertFalse(t.due(3_600_001L,true)) // no spam
+        assertTrue(t.due(7_200_000L,true)) // hourly repeat
+        t.onFill(7_300_000L) // fill resets
+        assertFalse(t.due(10_899_999L,true))
+        assertTrue(t.due(10_900_000L,true))
+        assertFalse(KalshiDeadZoneStrategy.NoTradeAlertTimer(0L).due(9_999_999L,false))
+        assertEquals("Balance too low to trade",KalshiDeadZoneStrategy.noTradeReason(true,5,5))
+        assertEquals("Setups seen but orders were rejected",KalshiDeadZoneStrategy.noTradeReason(false,1,0))
+        assertEquals("No 20 to 40 recovery seen",KalshiDeadZoneStrategy.noTradeReason(false,0,0))
+    }
     @Test fun sellRetryPacing(){
         assertFalse(KalshiDeadZoneStrategy.sellRetryDue(10_000L,9_999L))
         assertTrue(KalshiDeadZoneStrategy.sellRetryDue(10_000L,10_000L))

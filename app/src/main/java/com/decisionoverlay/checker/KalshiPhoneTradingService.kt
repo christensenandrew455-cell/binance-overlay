@@ -282,7 +282,8 @@ class KalshiPhoneTradingService : Service() {
                         ledger.log("WORKER","Dead-zone BTC worker started; percent=${ledger.selectedPercent()}% per trade; ET daily cutoffs")
                         beginRuntime()
                         val liveWorker=KalshiPatternLiveWorker(api,ledger,{stopped.get()},
-                            {reason->TradingNotifications.showPositionWarning(this,reason)}) { ticker,_,closeMs ->
+                            {reason->TradingNotifications.showPositionWarning(this,reason)},
+                            {reason->TradingNotifications.showNoTrades(this,reason)}) { ticker,_,closeMs ->
                             // One notification per market at market end:
                             // aggregate net (all cycles/fees), zero = silent.
                             TradingNotifications.showMarketNet(this,ledger,ticker,closeMs)

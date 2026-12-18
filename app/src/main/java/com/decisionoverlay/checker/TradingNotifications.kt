@@ -87,6 +87,19 @@ internal object TradingNotifications {
         )
     }
 
+    /** Andrew 2026-12-18: no fills for 1 hour while trading active. */
+    fun showNoTrades(context: Context, reason: String) {
+        setup(context)
+        manager(context).notify(STATUS_ID + 3,
+            NotificationCompat.Builder(context, PNL_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_more)
+                .setContentTitle("No trades in 1 hour")
+                .setContentText(reason)
+                .setContentIntent(openApp(context))
+                .setAutoCancel(true)
+                .build())
+    }
+
     /** Critical only: unresolved/open exposure needing Andrew's attention. */
     fun showPositionWarning(context: Context, reason: String) {
         setup(context)

@@ -44,6 +44,7 @@ internal class KalshiPatternLiveWorker(
     private val ledger:KalshiPhoneLedger,
     private val stopped:()->Boolean,
     private val warning:(String)->Unit = {},
+    private val noTradeAlert:(String)->Unit = {},
     // (ticker, pnlCents, marketCloseMs): fired once when a market's
     // settlement accounting finalizes; drives the per-market net notice.
     private val settled:(String,Long,Long)->Unit
@@ -255,6 +256,9 @@ internal class KalshiPatternLiveWorker(
     private var pendingEntry:PendingEntry?=null
     private var pendingExit:KalshiPhoneApi.PatternReceipt?=null
     private var lastFillRead=0L
+    private val noTradeTimer=KalshiDeadZoneStrategy.NoTradeAlertTimer(KalshiServerClock.nowMs())
+    private var noTradeRejected=0; private var noTradeErrors=0
+    private fun noteFill(){noTradeTimer.onFill(KalshiServerClock.nowMs());noTradeRejected=0;noTradeErrors=0}
     private var uncertainExit=false
     private var lastWarning=""
     private var lastWarningAt=0L
@@ -386,7 +390,7 @@ internal class KalshiPatternLiveWorker(
                     }
                     ledger.deadZoneFastOutcome(ticker,side)
                     ledger.patternReceiptRecorded(ticker,receipt)
-                    dz.receipt=receipt;dz.totalBought+=receipt.filled
+                    dz.receipt=receipt;dz.totalBought+=receipt.filled;noteFill()
                     pendingEntry=PendingEntry(m,rule,receipt)
                     ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
                     dz.state.onBuyFilled() // guard tracking starts at fill, not accounting
@@ -401,7 +405,7 @@ internal class KalshiPatternLiveWorker(
                 if(reason.startsWith("FAST_DISARMED")){armSuppressedTicker=ticker;if(fastMarket?.ticker==ticker)fastMarket=null}
                 val dz=dzMarkets[ticker]
                 if(dz!=null&&dz.totalBought.signum()==0){ledger.deadZoneNoFill(ticker);dz.claimed=false}
-                if(reason.contains("PATTERN_NOT_MATCHED"))dz?.let{it.rejectedAttempts++}
+                if(reason.contains("PATTERN_NOT_MATCHED"))dz?.let{it.rejectedAttempts++};noTradeRejected++
                 if(reason.contains("PATTERN_FUNDING_REQUIRED"))fastMarket?.let{fundedShards.remove(it.exchangeIndex)}
                 // Definite rejection, no order placed: re-arm server-side
                 // for the next fresh cross (same cycle idempotency key if
@@ -449,6 +453,7 @@ internal class KalshiPatternLiveWorker(
                         if(result.optBoolean("guardPassed"))dz.state.markGuardPassed()
                     }
                     val timing=result.optJSONObject("timing")
+                    if(receipt.filled.signum()>0)noteFill()
                     ledger.log("DEADZONE_FAST_SELL","market=$ticker side=${e.optString("side")} reason=$reason attempt=$sellArmedAttempt order=${receipt.orderId} filled=${receipt.filled} bidUnits=${result.optInt("bidUnits")} limitUnits=${result.optInt("limitUnits")} triggerToOrderMs=${timing?.optLong("triggerToOrderMs")} orderRoundTripMs=${timing?.optLong("orderRoundTripMs")}")
                     ledger.patternExitPending(ticker,reason)
                     ledger.patternReceiptRecorded(ticker,receipt,exit=true)
@@ -593,7 +598,7 @@ internal class KalshiPatternLiveWorker(
                 return
             }
             ledger.patternReceiptRecorded(m.ticker,receipt)
-            dz.receipt=receipt;dz.totalBought+=receipt.filled
+            dz.receipt=receipt;dz.totalBought+=receipt.filled;noteFill()
             pendingEntry=PendingEntry(m,rule,receipt)
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
             dz.state.onBuyFilled()
@@ -618,7 +623,7 @@ internal class KalshiPatternLiveWorker(
                     "priorAsk=${prior.quote.ask(rule.side)}@${prior.quote.observedAt.toEpochMilli()} "+
                     "entryAsk=${entry.quote.ask(rule.side)}@${entry.quote.observedAt.toEpochMilli()}")
                 if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(m.ticker);dz.claimed=false}
-                if("PATTERN_NOT_MATCHED" in code)dz.rejectedAttempts++
+                if("PATTERN_NOT_MATCHED" in code)dz.rejectedAttempts++;noTradeRejected++
                 if(code=="HTTP_409_PATTERN_FUNDING_REQUIRED"){fundedShards.remove(m.exchangeIndex);unavailableShards.remove(m.exchangeIndex)}
                 if(buyRejectionRearms(code))rearmPendingTicker=m.ticker
             }else force("DEADZONE_ENTRY_REVIEW: "+code)
@@ -659,6 +664,7 @@ internal class KalshiPatternLiveWorker(
         ledger.patternExitPending(m.ticker,reason)
         try{
             val receipt=api.patternSell(p.receipt,sample,dz.attempt)
+            if(receipt.filled.signum()>0)noteFill()
             ledger.patternReceiptRecorded(m.ticker,receipt,exit=true)
             pendingExit=receipt;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
             recoverAccounting(KalshiServerClock.nowMs())
@@ -1044,6 +1050,12 @@ internal class KalshiPatternLiveWorker(
         if(now/60000L==lastAuditMinute)return
         lastAuditMinute=now/60000L
         val m=markets.values.firstOrNull()
+        if(noTradeTimer.due(now,active())){
+            val reason=KalshiDeadZoneStrategy.noTradeReason(
+                desiredBudget()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS,noTradeRejected,noTradeErrors)
+            ledger.log("NO_TRADES_ALERT","reason=$reason")
+            runCatching{noTradeAlert(reason)}
+        }
         ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget()} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} entryWindowStart=${m?.close?.minusSeconds(240)} feed=${if(liveStream?.closed==false)"CONNECTED" else "WAITING"}")
     }
     private fun auditQuote(now:Long){
@@ -1065,7 +1077,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","DEAD-ZONE BTC only; first side to 20c; buy back 40c; guard 45c arms sell at 40c; lower 35c sell; after any sell, cross back up through 40c buys again; never buys at 45c; percent=${ledger.selectedPercent()}% per trade; 100 contracts maximum; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","PURE40 BTC only; first side to 20c; buy cross up 40c; sell cross down 40c; rebuy every cross; no guard/lower/cutoffs; percent=${ledger.selectedPercent()}% per trade; 100 contracts maximum; -10%/+25% daily cutoffs")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}
