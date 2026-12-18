@@ -35,4 +35,23 @@ class KalshiRearmPolicyTest {
         on=phoneWatchLatch(on,java.math.BigDecimal("34.5"),false); assertTrue(on) // hysteresis
         on=phoneWatchLatch(on,java.math.BigDecimal(33),false); assertFalse(on)
     }
+    @Test fun staleQueuedSampleCannotOscillateLatch(){
+        // Live 2026-12-18 15:06: claim+arm at ask 35-39, then 24 stream
+        // starts in ~40s. Recorder live ask stayed 35-39 while
+        // STREAM_OFF logged sideAsk 28-33: queued server samples lagged
+        // the book, flipped latch off, fresh phone poll flipped it on.
+        var on=phoneWatchLatch(false,java.math.BigDecimal(36),true,0L); assertTrue(on)
+        // Claim -> queued drop below 34 (stale): no stream-off, no restart.
+        repeat(24){ on=phoneWatchLatch(on,java.math.BigDecimal(28),false,5_000L); assertTrue(on)
+            on=phoneWatchLatch(on,java.math.BigDecimal(33),false,3_000L); assertTrue(on) }
+        // Fresh drop below 34 turns off exactly once...
+        on=phoneWatchLatch(on,java.math.BigDecimal(33),false,100L); assertFalse(on)
+        // ...and nothing restarts it until a FRESH phone sample >=35:
+        // stale drained 36, fresh server 36, fresh phone 28 all stay off.
+        repeat(150){ on=phoneWatchLatch(on,java.math.BigDecimal(36),false,5_000L); assertFalse(on)
+            on=phoneWatchLatch(on,java.math.BigDecimal(36),false,0L); assertFalse(on)
+            on=phoneWatchLatch(on,java.math.BigDecimal(28),true,0L); assertFalse(on)
+            on=phoneWatchLatch(on,java.math.BigDecimal(36),true,9_000L); assertFalse(on) }
+        on=phoneWatchLatch(on,java.math.BigDecimal(35),true,0L); assertTrue(on)
+    }
 }

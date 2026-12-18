@@ -38,10 +38,15 @@ internal fun exitRearmsServerSell(remainingSignum:Int,stopped:Boolean):Boolean=
  * sample at/above 35 may turn the server stream on. Server/drained
  * samples can turn it off (below 34) but never on — stale queued quotes
  * at 35+ reopened the stream every ~400ms while price sat at 28,
- * defeating the hosting-usage cut. */
-internal fun phoneWatchLatch(current:Boolean,sideAsk:java.math.BigDecimal?,phoneSample:Boolean):Boolean=
+ * defeating the hosting-usage cut. Symmetrically (live 15:06, build
+ * 1000): a STALE queued server sample at 28-33 must not turn it off
+ * while the live ask is 35-39 — that off + fresh phone poll on
+ * oscillated 24 stream starts in ~40s. Latch moves only on samples
+ * observed within 2.5s of processing. */
+internal fun phoneWatchLatch(current:Boolean,sideAsk:java.math.BigDecimal?,phoneSample:Boolean,
+    sampleAgeMs:Long=0L):Boolean=
     when{
-        sideAsk==null->current
+        sideAsk==null||sampleAgeMs>2_500L||sampleAgeMs<-2_000L->current
         sideAsk<java.math.BigDecimal(34)->false
         phoneSample&&sideAsk>=java.math.BigDecimal(35)->true
         else->current
@@ -608,8 +613,10 @@ internal class KalshiPatternLiveWorker(
         val prior=dz.prev
         val wasSide=dz.state.side
         val signal=dz.state.observe(sample.quote)
-        if(dz.state.side!=null){dz.watchAsk=sample.quote.ask(dz.state.side!!)
-            phoneWatchServerOn=phoneWatchLatch(phoneWatchServerOn,dz.watchAsk,sample.proof=="PHONE_WATCH")}
+        if(dz.state.side!=null){val ask=sample.quote.ask(dz.state.side!!)
+            val ageMs=KalshiServerClock.nowMs()-sample.quote.observedAt.toEpochMilli()
+            if(ageMs in -2_000L..2_500L)dz.watchAsk=ask
+            phoneWatchServerOn=phoneWatchLatch(phoneWatchServerOn,ask,sample.proof=="PHONE_WATCH",ageMs)}
         if(wasSide==null&&dz.state.side!=null&&prior!=null){
             dz.hitPrior=prior;dz.hit=sample;dz.hitAtMs=sample.quote.observedAt.toEpochMilli()
             ledger.log("DEADZONE_HIT20","market=${m.ticker} side=${dz.state.side} ask=${sample.quote.ask(dz.state.side!!)}")
