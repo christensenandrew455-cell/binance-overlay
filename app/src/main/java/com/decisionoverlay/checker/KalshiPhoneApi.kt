@@ -177,7 +177,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             .post(JSONObject().put("action","stream").put("ticker",ticker)
                 .toString().toRequestBody("text/plain; charset=utf-8".toMediaType()))
             .build()
-        val client=http.newBuilder().readTimeout(16,TimeUnit.SECONDS)
+        val client=http.newBuilder().readTimeout(25,TimeUnit.SECONDS)
             .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
         return KalshiQuoteStream(ticker,client.newCall(request))
     }
@@ -191,7 +191,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         return http.newBuilder().readTimeout(20,TimeUnit.SECONDS).callTimeout(0,TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false).build().newCall(request)
     }
-    fun patternLiveStream(markets:List<PatternMarket>,fastArm:JSONObject?=null,sellArm:JSONObject?=null,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
+    fun patternLiveStream(markets:List<PatternMarket>,fastArm:JSONObject?=null,sellArm:JSONObject?=null,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->},onHeartbeat:()->Unit={}):KalshiPatternStream {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker)=="BTC"})
         if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
@@ -202,9 +202,9 @@ internal class KalshiPhoneApi(private val context: Context) {
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")
             .post(body.toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
-        val client=http.newBuilder().readTimeout(16,TimeUnit.SECONDS)
+        val client=http.newBuilder().readTimeout(25,TimeUnit.SECONDS)
             .callTimeout(0,TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
-        return KalshiPatternStream(markets,client.newCall(request),onFrame,onFastEvent,onDiagnostic)
+        return KalshiPatternStream(markets,client.newCall(request),onFrame,onFastEvent,onDiagnostic,onHeartbeat)
     }
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()

@@ -539,6 +539,10 @@ module.exports=async function handler(req,res){
       return res.status(200).json({receipt:record.receipt,token:patternProof(req,"receipt",record)});
     }
     if(action==="pattern_brti_stream"){
+      // Recorder-only feed disabled by default: a second always-open
+      // function doubled hosting usage and exhausted the free quota.
+      // Old phone builds reconnecting get a fast refusal, not a stream.
+      if(process.env.BRTI_STREAM_ENABLED!=="true")return reject(res,403,"BRTI_STREAM_DISABLED");
       authenticate(req);
       const {streamBrti}=require("../lib/kalshi-brti-stream");
       return await streamBrti(req,res,wsAuthHeaders(),()=>authenticate(req));

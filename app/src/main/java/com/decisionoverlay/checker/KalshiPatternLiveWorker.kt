@@ -192,7 +192,9 @@ internal class KalshiPatternLiveWorker(
             liveStreamArmed=arm!=null
             sellStreamArmed=sellArm!=null
             liveStream=api.patternLiveStream(eligible,arm,sellArm,{event->fastEvents.offer(event)},
-                {detail->ledger.log("STREAM_TIMESTAMP_DIAGNOSTIC",detail)}){frame,close->trace?.quote(frame,close)}
+                {detail->ledger.log("STREAM_TIMESTAMP_DIAGNOSTIC",detail)},
+                {frame,close->trace?.quote(frame,close)},
+                {lastQuoteMs=KalshiServerClock.nowMs()})
             traceEvaluation=true
             ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0 serverArmed=$liveStreamArmed sellArmed=$sellStreamArmed")
         }
@@ -1118,9 +1120,13 @@ internal class KalshiPatternLiveWorker(
         ledger.log("PATTERN_LIVE","PURE40 BTC only; first side to 20c; buy cross up 40c; sell cross down 40c; rebuy every cross; no guard/lower/cutoffs; percent=${ledger.selectedPercent()}% per trade; 100 contracts maximum; -10%/+25% daily cutoffs")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
-        val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}
+        // BRTI recorder DISABLED 2026-12-18: it held a second long-lived
+        // Vercel function open for the whole session (recorder only, never
+        // traded), doubling provisioned-memory burn and exhausting the
+        // free quota. Re-enable only on non-metered hosting.
+        val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger)
         ledger.log("SERVER_CLOCK_SYNC",KalshiServerClock.diagnostic())
-        ledger.log("RECORDER_START","contract quotes full 15m plus BRTI; 250ms snapshots and one-second samples (no raw quote rows); missed entries checked against official settlement; missing values are blank")
+        ledger.log("RECORDER_START","contract quotes full 15m, BRTI recorder disabled for hosting usage; 250ms snapshots and one-second samples (no raw quote rows); missed entries checked against official settlement; missing values are blank")
         try {
         while(!stopped()&&(active()||exposure()||dzMarkets.values.any{it.claimed})){ // STOP ends worker no matter what; open position left to settle on Kalshi
             try{
@@ -1174,12 +1180,12 @@ internal class KalshiPatternLiveWorker(
                     // An open position must not wait at the minute boundary for an exit.
                     // Preserve minute entry history when possible, but do not pre-wait six seconds.
                     position!=null && (liveStream==null||sellRetryPollDue(now)) && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
-                    !exposure() && balanceRefreshNeeded && now-lastBalanceAttempt>=5000L -> {
+                    !exposure() && balanceRefreshNeeded && now-lastBalanceAttempt>=15000L -> {
                         lastBalanceAttempt=now
                         wager=ledger.checkRisk(api.balance())
                         balanceRefreshNeeded=false
                     }
-                    active() && now-lastDiscoveryCheck>=5000L && (markets.size<KalshiDeadZoneStrategy.coins.size||upcoming.isEmpty()) -> {
+                    active() && now-lastDiscoveryCheck>=15000L && (markets.size<KalshiDeadZoneStrategy.coins.size||upcoming.isEmpty()) -> {
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }
@@ -1189,7 +1195,7 @@ internal class KalshiPatternLiveWorker(
                     // Capture while a position is open even if entries are
                     // locked/paused, or the guard/lower exit is never seen.
                     (active()||position!=null) && liveStream!=null && markets.isNotEmpty() -> captureDeadZone()
-                    !exposure() && now-lastDiscoveryCheck>=5000L -> {
+                    !exposure() && now-lastDiscoveryCheck>=15000L -> {
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }

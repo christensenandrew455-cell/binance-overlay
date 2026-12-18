@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: binance-overlay
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: PASSWORD
+        sync: false
+      - key: KALSHI_API_ID
+        sync: false
+      - key: KALSHI_API_KEY
+        sync: false
+      - key: KALSHI_DAILY_BTC_ENABLED
+        value: "true"
+      - key: KALSHI_PATTERN_LIVE_ENABLED
+        sync: false

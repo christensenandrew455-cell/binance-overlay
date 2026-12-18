@@ -12,7 +12,8 @@ internal class KalshiPatternStream(
     val markets:List<KalshiPhoneApi.PatternMarket>, private val call:Call,
     private val onFrame:(Frame,Long)->Unit={_,_->},
     private val onFastEvent:(JSONObject)->Unit={},
-    private val onDiagnostic:(String)->Unit={}
+    private val onDiagnostic:(String)->Unit={},
+    private val onHeartbeat:()->Unit={}
 ):AutoCloseable {
     data class Frame(val ticker:String,val sample:KalshiPhoneApi.PatternSample?,val at:Long,
                      val connection:String,val seq:Long,val exchangeAt:Long?,val receivedAt:Long,val entryEnabled:Boolean)
@@ -66,7 +67,7 @@ internal class KalshiPatternStream(
                     val relayFresh=KalshiServerClock.relayFresh(at,5000L)
                     if(!relayFresh)report(frame.getString("type"),at)
                     when(frame.getString("type")){
-                        "heartbeat"->ready=frame.optInt("ready",0)
+                        "heartbeat"->{ready=frame.optInt("ready",0);onHeartbeat()}
                         "fast_result","fast_idle","fast_unknown","fast_cycle","fast_rejected","sell_result","sell_idle","sell_unknown","sell_rejected"->synchronized(evaluationLock){
                             if(!closed)onFastEvent(frame)
                         }
