@@ -507,9 +507,10 @@ internal class KalshiPatternLiveWorker(
             }
             "sell_result"->{
                 sellStreamArmed=false;sellArmedTicker=null
+                var definiteReceipt:KalshiPhoneApi.PatternReceipt?=null
                 try{
                     val result=e.getJSONObject("result")
-                    val receipt=api.patternReceipt(result)
+                    val receipt=api.patternReceipt(result);definiteReceipt=receipt
                     val reason=result.optString("reason",e.optString("reason"))
                     val dz=dzMarkets[ticker]
                     if(dz!=null){
@@ -524,7 +525,18 @@ internal class KalshiPatternLiveWorker(
                     ledger.patternReceiptRecorded(ticker,receipt,exit=true)
                     pendingExit=receipt;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
                     recoverAccounting(KalshiServerClock.nowMs())
-                }catch(ex:Exception){uncertainExit=true;force("DEADZONE_FAST_SELL_REVIEW: "+errorCode(ex))}
+                }catch(ex:Exception){
+                    val r=definiteReceipt
+                    if(r!=null&&r.filled.signum()>0){
+                        // Sell definitely filled; ledger accounting lag is
+                        // retryable, never a force-stop / stuck exposure.
+                        pendingExit=r;lastFillRead=0L
+                        ledger.log("DEADZONE_FAST_SELL_ACCOUNTING_RETRY","market=$ticker order=${r.orderId} filled=${r.filled} reason=${errorCode(ex)}; reconciling, trading not locked")
+                        runCatching{ledger.patternExitPending(ticker,"DEADZONE_PURE_SELL_40")}
+                        runCatching{ledger.patternReceiptRecorded(ticker,r,exit=true)}
+                        recoverAccounting(KalshiServerClock.nowMs())
+                    }else{uncertainExit=true;force("DEADZONE_FAST_SELL_REVIEW: "+errorCode(ex))}
+                }
             }
             "sell_rejected"->{
                 // Definite: no sell order placed. Consume the attempt,
@@ -632,8 +644,7 @@ internal class KalshiPatternLiveWorker(
         if(liveStreamArmed&&armedTicker==m.ticker){
             ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=SERVER_ARMED");return}
         if(entry.proof=="PHONE_WATCH"){ // cross beat server startup; alert, never phone-buy unsigned
-            ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=PHONE_WATCH_CROSS_BEFORE_SERVER")
-            missed("buy",m.ticker,"PHONE_WATCH_CROSS_BEFORE_SERVER");return}
+            ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=PHONE_WATCH_CROSS_BEFORE_SERVER server arm starting; level-triggered fill may follow, no missed alert");return}
         val rule=dz.state.rule()?:return
         val hitPrior=dz.hitPrior?:return;val hit=dz.hit?:return
         if(hit.proof=="PHONE_WATCH"||hitPrior.proof=="PHONE_WATCH"){
@@ -743,8 +754,8 @@ internal class KalshiPatternLiveWorker(
         val p=position
         if(p==null){skip("NO_POSITION_STATE_DESYNC holding=${dz.state.holding}");return}
         if(p.market.ticker!=m.ticker){skip("POSITION_TICKER_MISMATCH position=${p.market.ticker}");return}
-        if(pendingExit!=null||pendingEntry!=null){skip("ACCOUNTING_PENDING");return}
-        if(uncertainExit){skip("UNCERTAIN_EXIT");return}
+        if(pendingExit!=null||pendingEntry!=null)return // definite order accounting; not a missed sell
+        if(uncertainExit)return // already force-alerted once; no spam
         val quoteAgeMs=nowMs-sample.quote.observedAt.toEpochMilli()
         if(quoteAgeMs !in 0L..6000L){skip("STALE_OR_FUTURE_QUOTE ageMs=$quoteAgeMs");return}
         if(nowMs>=m.close.toEpochMilli()){skip("MARKET_CLOSED");return}
@@ -873,10 +884,11 @@ internal class KalshiPatternLiveWorker(
                 pendingEntry=null
                 // Arm the server sell trigger now: rotate the unarmed
                 // stream so its replacement carries the sell arm.
-                if(!stopped()&&position!=null&&!(sellStreamArmed&&sellArmedTicker==e.market.ticker))rotateStreamForRearm()
+                if(!stopped()&&position!=null&&pendingExit==null&&!(sellStreamArmed&&sellArmedTicker==e.market.ticker))rotateStreamForRearm()
                 nextExitPoll=0L
                 wager=null
-            }else if(x!=null){
+            }
+            if(x!=null&&pendingExit!=null){
                 val p=checkNotNull(position)
                 val f=fill(x)
                 val remaining=p.remaining.subtract(f.quantity)

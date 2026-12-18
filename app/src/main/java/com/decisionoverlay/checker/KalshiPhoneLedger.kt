@@ -21,6 +21,11 @@ internal object KalshiLedgerRules {
      * settlement P&L was never applied. */
     val RECOVERY_STATUSES = listOf("CLAIMED", "OPEN", "EXIT_PENDING")
     fun isRecoveryStatus(status: String) = status in RECOVERY_STATUSES
+    /** Provisional sell can fill before buy fill-history accounting lands:
+     * row is still CLAIMED (live 2026-12-18 16:23 EXIT_PENDING_ROW_MISMATCH). */
+    fun canExitPendingFrom(status:String)=status in setOf("CLAIMED","OPEN","EXIT_PENDING")
+    /** Buy accounting landing after a provisional exit must not reopen it. */
+    fun statusAfterBuyAccounting(status:String)=if(status=="EXIT_PENDING")"EXIT_PENDING" else "OPEN"
     /** Rules whose CLAIMED/no-buy-order rows go through exchange review.
      * Dead-zone claims are rule 95; filtering on 94 only (the old code)
      * made a crash between claim and buy receipt unrecoverable. */
@@ -37,7 +42,7 @@ internal object KalshiLedgerRules {
     fun unlockableReviewReason(reason: String) = listOf(
         "FAST_ENTRY_REVIEW", "DEADZONE_ENTRY_REVIEW", "DEADZONE_EXIT_REVIEW",
         "PATTERN_ACCOUNTING_REVIEW", "PATTERN_SETTLEMENT_REVIEW",
-        "PATTERN_WORKER_REVIEW", "UNRESOLVED_POSITION_REVIEW",
+        "PATTERN_WORKER_REVIEW", "UNRESOLVED_POSITION_REVIEW", "DEADZONE_FAST_SELL_REVIEW", "DEADZONE_FAST_RESULT_REVIEW",
         "UNKNOWN_ORDER", "ORDER_UNCERTAIN", "MISSING_FILLS", "SETTLEMENT_REVIEW"
     ).any { reason.startsWith(it) }
     /** Migration guard: ALTER only when the column is actually absent.
@@ -449,7 +454,7 @@ internal class KalshiPhoneLedger(context: Context) :
         val column=if(exit)"exit_order" else "buy_order"
         // Buy receipt: CLAIMED first cycle, OPEN on rebuy cycles (aggregate
         // row stays OPEN while flat between cycles); always track latest.
-        val statuses=if(exit)"('EXIT_PENDING')" else "('CLAIMED','OPEN')"
+        val statuses=if(exit)"('EXIT_PENDING')" else "('CLAIMED','OPEN','EXIT_PENDING')"
         // A silently unmatched receipt loses the order id recovery needs.
         val st=writableDatabase.compileStatement("UPDATE pattern_orders SET $column=? WHERE ticker=? AND status IN $statuses")
         st.use{it.bindString(1,receipt.orderId);it.bindString(2,ticker)
@@ -479,23 +484,23 @@ internal class KalshiPhoneLedger(context: Context) :
             // Idempotent: a retry after accounting succeeded but the caller
             // saw a failure must not add qty/paid/fees a second time.
             if(alreadyAccounted(db,"PATTERN_OPEN",ticker,receipt.orderId)){
-                db.execSQL("UPDATE pattern_orders SET status='OPEN',buy_order=? WHERE ticker=? AND status IN ('CLAIMED','OPEN')",
+                db.execSQL("UPDATE pattern_orders SET buy_order=? WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING')",
                     arrayOf(receipt.orderId,ticker))
                 log("PATTERN_OPEN_DUPLICATE_IGNORED","market=$ticker order=${receipt.orderId} fill already accounted; aggregate unchanged")
                 db.setTransactionSuccessful();return
             }
-            val prior=db.rawQuery("SELECT quantity,remaining,paid_micros,fees_micros FROM pattern_orders WHERE ticker=? AND status IN ('CLAIMED','OPEN')",arrayOf(ticker)).use{
+            val prior=db.rawQuery("SELECT quantity,remaining,paid_micros,fees_micros,status FROM pattern_orders WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING')",arrayOf(ticker)).use{
                 check(it.moveToFirst()){"PATTERN_OPEN_ROW_MISSING ticker=$ticker"}
-                listOf(it.getString(0),it.getString(1),it.getLong(2).toString(),it.getLong(3).toString())}
+                listOf(it.getString(0),it.getString(1),it.getLong(2).toString(),it.getLong(3).toString(),it.getString(4))}
             val (totalQty,totalRem)=KalshiSettlementQty.afterBuy(
                 prior[0]?.toBigDecimal(),prior[1]?.toBigDecimal(),fill.quantity)
-            val st=db.compileStatement("""UPDATE pattern_orders SET status='OPEN',buy_order=?,quantity=?,remaining=?,paid_micros=?,fees_micros=?
-                WHERE ticker=? AND status IN ('CLAIMED','OPEN')""")
+            val st=db.compileStatement("""UPDATE pattern_orders SET status=?,buy_order=?,quantity=?,remaining=?,paid_micros=?,fees_micros=?
+                WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING')""")
             st.use{
-                it.bindString(1,receipt.orderId);it.bindString(2,totalQty.toPlainString())
-                it.bindString(3,totalRem.toPlainString())
-                it.bindLong(4,prior[2].toLong()+fill.notionalMicros)
-                it.bindLong(5,prior[3].toLong()+fill.feeMicros);it.bindString(6,ticker)
+                it.bindString(1,KalshiLedgerRules.statusAfterBuyAccounting(prior[4]));it.bindString(2,receipt.orderId);it.bindString(3,totalQty.toPlainString())
+                it.bindString(4,totalRem.toPlainString())
+                it.bindLong(5,prior[2].toLong()+fill.notionalMicros)
+                it.bindLong(6,prior[3].toLong()+fill.feeMicros);it.bindString(7,ticker)
                 check(it.executeUpdateDelete()==1){"PATTERN_OPEN_ROW_CHANGED ticker=$ticker"}
             }
             log("PATTERN_OPEN","market=$ticker order=${receipt.orderId} quantity=${fill.quantity} avgPriceCents=${java.math.BigDecimal(fill.notionalMicros).movePointLeft(4).divide(fill.quantity,4,java.math.RoundingMode.HALF_UP)} paidDollars=${java.math.BigDecimal(fill.notionalMicros).movePointLeft(6)} feesDollars=${java.math.BigDecimal(fill.feeMicros).movePointLeft(6)}")
@@ -513,7 +518,7 @@ internal class KalshiPhoneLedger(context: Context) :
         else log("DEADZONE_NO_FILL_BLOCKED","market=$ticker claim not releasable (order recorded or already accounted); left unresolved for exchange review")
     }
     @Synchronized fun patternExitPending(ticker:String,reason:String){
-        val st=writableDatabase.compileStatement("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status='OPEN'")
+        val st=writableDatabase.compileStatement("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING')")
         st.use{it.bindString(1,ticker)
             check(it.executeUpdateDelete()==1){"EXIT_PENDING_ROW_MISMATCH ticker=$ticker"}}
         log("PATTERN_EXIT_SENT","market=$ticker reason=$reason")

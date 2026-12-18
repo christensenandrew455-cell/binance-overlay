@@ -70,6 +70,20 @@ class KalshiLedgerRulesTest {
         assertFalse(canStartOrRecover(true,false,"TRADING_ACTIVE",false,false,false))
     }
 
+    /** Live 2026-12-18 16:23: provisional sell filled before buy
+     * accounting, row CLAIMED -> EXIT_PENDING must be allowed, and buy
+     * accounting landing after must not reopen the exit. */
+    @Test fun provisionalSellBeforeBuyAccounting(){
+        assertTrue(KalshiLedgerRules.canExitPendingFrom("CLAIMED"))
+        assertTrue(KalshiLedgerRules.canExitPendingFrom("OPEN"))
+        assertTrue(KalshiLedgerRules.canExitPendingFrom("EXIT_PENDING"))
+        assertFalse(KalshiLedgerRules.canExitPendingFrom("SETTLED"))
+        assertEquals("EXIT_PENDING",KalshiLedgerRules.statusAfterBuyAccounting("EXIT_PENDING"))
+        assertEquals("OPEN",KalshiLedgerRules.statusAfterBuyAccounting("CLAIMED"))
+        assertTrue(KalshiLedgerRules.unlockableReviewReason(
+            "DEADZONE_FAST_SELL_REVIEW: EXIT_PENDING_ROW_MISMATCH ticker=X"))
+    }
+
     @Test fun pnlCentsRoundsHalfUpAwayFromZero(){
         assertEquals(89L,KalshiLedgerRules.pnlCents(890_000))
         assertEquals(1L,KalshiLedgerRules.pnlCents(5_000))   // 0.5c -> 1c
