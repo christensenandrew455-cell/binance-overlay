@@ -484,7 +484,10 @@ internal class KalshiPatternLiveWorker(
             val dz=flat;val side=dz.state.side?:return
             val verified=try{api.recoverSettledEntry(dz.market.ticker,dz.receipt!!.orderId,side)}
                 catch(ex:Exception){ledger.log("SETTLEMENT_CONFIRMATION_PENDING","market=${dz.market.ticker} reason=${errorCode(ex)}");return}
-            if(verified.fill.quantity.compareTo(dz.totalBought)!=0){force("DEADZONE_SETTLEMENT_MISMATCH");return}
+            if(verified.fill.quantity.compareTo(dz.totalBought)!=0)
+                // Flat: bookkeeping mismatch only, never force-stop. Ledger
+                // reconciles to verified in patternFinishManaged.
+                ledger.log("SETTLEMENT_QTY_MISMATCH_FLAT","market=${dz.market.ticker} totalBought=${dz.totalBought} verifiedQty=${verified.fill.quantity} exposure=false; reconciling, keep trading")
             val pnl=ledger.patternFinishManaged(dz.market.ticker,verified)
             dzMarkets.remove(dz.market.ticker)
             wager=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L

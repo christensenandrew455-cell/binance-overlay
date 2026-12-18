@@ -348,11 +348,16 @@ internal class KalshiPhoneLedger(context: Context) :
     }
     @Synchronized fun patternReceiptRecorded(ticker:String,receipt:KalshiPhoneApi.PatternReceipt,exit:Boolean=false){
         val column=if(exit)"exit_order" else "buy_order"
-        val expected=if(exit)"EXIT_PENDING" else "CLAIMED"
-        writableDatabase.execSQL("UPDATE pattern_orders SET $column=? WHERE ticker=? AND status=?",
-            arrayOf(receipt.orderId,ticker,expected))
-        if(!exit)writableDatabase.execSQL("UPDATE pattern_orders SET quantity=?,remaining=? WHERE ticker=? AND status='CLAIMED'",
-            arrayOf(receipt.filled.toPlainString(),receipt.filled.toPlainString(),ticker))
+        // Buy receipt: CLAIMED first cycle, OPEN on rebuy cycles (aggregate
+        // row stays OPEN while flat between cycles); always track latest.
+        val statuses=if(exit)"('EXIT_PENDING')" else "('CLAIMED','OPEN')"
+        writableDatabase.execSQL("UPDATE pattern_orders SET $column=? WHERE ticker=? AND status IN $statuses",
+            arrayOf(receipt.orderId,ticker))
+        // Buy receipt records the order id only. Quantity/remaining are added
+        // exactly once by patternOpen from the verified fill; setting them
+        // here too double-counted every first-cycle buy (ledgerQty=4 vs
+        // verifiedQty=2 at settlement). Crash before patternOpen: row stays
+        // CLAIMED with buy_order set, recovery overwrites from exchange.
     }
     @Synchronized fun pendingAccounting(reason:String){
         writableDatabase.execSQL("UPDATE state SET reason=? WHERE id=1 AND active=1 AND locked=0",arrayOf(reason.take(100)))
@@ -361,8 +366,8 @@ internal class KalshiPhoneLedger(context: Context) :
         require(fill.quantity.signum()>0)
         val prior=writableDatabase.rawQuery("SELECT quantity,remaining,paid_micros,fees_micros FROM pattern_orders WHERE ticker=? AND status IN ('CLAIMED','OPEN')",arrayOf(ticker)).use{
             check(it.moveToFirst());listOf(it.getString(0),it.getString(1),it.getLong(2).toString(),it.getLong(3).toString())}
-        val totalQty=(prior[0]?.toBigDecimal()?:java.math.BigDecimal.ZERO)+fill.quantity
-        val totalRem=(prior[1]?.toBigDecimal()?:java.math.BigDecimal.ZERO)+fill.quantity
+        val (totalQty,totalRem)=KalshiSettlementQty.afterBuy(
+            prior[0]?.toBigDecimal(),prior[1]?.toBigDecimal(),fill.quantity)
         writableDatabase.execSQL("""UPDATE pattern_orders SET status='OPEN',buy_order=?,quantity=?,remaining=?,paid_micros=?,fees_micros=?
             WHERE ticker=? AND status IN ('CLAIMED','OPEN')""",
             arrayOf(receipt.orderId,totalQty.toPlainString(),totalRem.toPlainString(),
@@ -396,15 +401,25 @@ internal class KalshiPhoneLedger(context: Context) :
             .setScale(0,java.math.RoundingMode.HALF_UP).longValueExact()
         db.beginTransaction()
         try{
-            db.rawQuery("SELECT buy_order,quantity FROM pattern_orders WHERE ticker=? AND rule_id=? AND status='OPEN'",
+            var flatMismatch:String?=null
+            db.rawQuery("SELECT buy_order,quantity,remaining FROM pattern_orders WHERE ticker=? AND rule_id=? AND status='OPEN'",
                 arrayOf(ticker,KalshiDeadZoneStrategy.RULE_ID.toString())).use{
                 check(it.moveToFirst()){"SETTLEMENT_LEDGER_ROW_MISSING ticker=$ticker"}
-                check(it.getString(1).toBigDecimal().compareTo(r.fill.quantity)==0){
-                    "SETTLEMENT_LEDGER_QTY_MISMATCH ticker=$ticker ledgerQty=${it.getString(1)} verifiedQty=${r.fill.quantity}"} // aggregate qty; buy_order is latest cycle
+                val ledgerQty=it.getString(1)?.toBigDecimal()?:java.math.BigDecimal.ZERO
+                val remaining=if(it.isNull(2))null else it.getString(2)?.toBigDecimal()
+                // Aggregate qty vs exchange total filled buy qty; buy_order is latest cycle.
+                when(KalshiSettlementQty.settlementDecision(ledgerQty,r.fill.quantity,remaining)){
+                    KalshiSettlementQty.SettlementDecision.MATCH->{}
+                    KalshiSettlementQty.SettlementDecision.RECONCILE_FLAT->
+                        flatMismatch="ticker=$ticker ledgerQty=$ledgerQty verifiedQty=${r.fill.quantity} remaining=${remaining?:0}; reconciling ledger to verified, flat, keep trading"
+                    KalshiSettlementQty.SettlementDecision.ESCALATE->
+                        check(false){"SETTLEMENT_LEDGER_QTY_MISMATCH ticker=$ticker ledgerQty=$ledgerQty verifiedQty=${r.fill.quantity} remaining=$remaining"}
+                }
             }
-            db.execSQL("""UPDATE pattern_orders SET status='SETTLED',remaining='0',paid_micros=?,fees_micros=?,
+            if(flatMismatch!=null)log("SETTLEMENT_QTY_MISMATCH_FLAT",flatMismatch!!)
+            db.execSQL("""UPDATE pattern_orders SET status='SETTLED',quantity=?,remaining='0',paid_micros=?,fees_micros=?,
                 returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND rule_id=? AND status='OPEN'""",
-                arrayOf(r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,ticker,KalshiDeadZoneStrategy.RULE_ID))
+                arrayOf(r.fill.quantity.toPlainString(),r.fill.notionalMicros,r.fill.feeMicros,r.revenueMicros,r.settledAt,pnl,ticker,KalshiDeadZoneStrategy.RULE_ID))
             applyLivePnl(db,KalshiDeadZoneStrategy.RULE_ID,pnl,r.settledAt)
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
