@@ -71,11 +71,18 @@ internal class KalshiPhoneApi(private val context: Context) {
                     val retrySeconds=res.header("Retry-After")?.toLongOrNull()?.coerceIn(0L,3600L) ?: 0L
                     cooldownUntil=SystemClock.elapsedRealtime()+maxOf(RATE_LIMIT_BACKOFF_MS,retrySeconds*1000L)
                 }
-                val remoteError=runCatching {JSONObject(text).optString("error")}.getOrNull()
+                val remote=runCatching {JSONObject(text)}.getOrNull()
+                val remoteError=remote?.optString("error")
                 // Never put remote HTML, request headers or secret values into local logs.
+                // Server reason/detail fields are fixed-category codes; log them
+                // (sanitized) so a rejection is diagnosable from phone logs alone.
                 val code=remoteError?.takeIf { Regex("^[A-Z0-9_]{1,120}$").matches(it) }
                     ?: "NON_JSON_RESPONSE"
-                error("HTTP_${res.code}_$code")
+                val detail=listOf("reason","detail").mapNotNull { key->
+                    remote?.optString(key)?.takeIf { Regex("^[A-Za-z0-9_.:=-]{1,120}$").matches(it) }
+                        ?.let { "$key=$it" }
+                }.joinToString(" ")
+                error("HTTP_${res.code}_$code"+if(detail.isEmpty())"" else " $detail")
             }
             val result=runCatching {JSONObject(text)}
                 .getOrElse {error("SERVER_JSON_INVALID_${res.code}")}

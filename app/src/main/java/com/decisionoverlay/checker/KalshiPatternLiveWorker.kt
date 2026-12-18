@@ -157,7 +157,7 @@ internal class KalshiPatternLiveWorker(
         var prev:KalshiPhoneApi.PatternSample?=null
         var hitPrior:KalshiPhoneApi.PatternSample?=null
         var hit:KalshiPhoneApi.PatternSample?=null
-        var claimed=false; var cycle=0; var attempt=0
+        var claimed=false; var cycle=0; var attempt=0; var rejectedAttempts=0; var stoodDown=false
         var receipt:KalshiPhoneApi.PatternReceipt?=null
         var totalBought=BigDecimal.ZERO
         var pendingSell:KalshiDeadZoneStrategy.Signal?=null
@@ -243,6 +243,14 @@ internal class KalshiPatternLiveWorker(
         if(prior==null||!entryAllowed()||position!=null||pendingEntry!=null||pendingExit!=null)return
         if(ledger.fundingPending()!=null||ledger.dailyCutoffReason()!=null)return
         if(KalshiServerClock.nowMs()-entry.quote.observedAt.toEpochMilli() !in 0L..6000L)return
+        // Cap server-rejected attempts per market: one attempt per fresh
+        // cross, and after 3 PATTERN_NOT_MATCHED rejections stand down this
+        // market instead of retrying every chop cross.
+        if(dz.rejectedAttempts>=3){
+            if(!dz.stoodDown){dz.stoodDown=true
+                ledger.log("DEADZONE_STANDDOWN","market=${m.ticker} reason=MAX_REJECTED_ATTEMPTS attempts=${dz.rejectedAttempts}")}
+            return
+        }
         val budget=desiredBudget();val anchor=ledger.status().anchor
         if(budget<=0L||anchor<=0L){ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=BUDGET_NOT_READY");return}
         if(!dz.claimed){
@@ -252,6 +260,11 @@ internal class KalshiPatternLiveWorker(
         dz.cycle++
         try{
             if(!entryAllowed()){if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(m.ticker);dz.claimed=false};return}
+            ledger.log("DEADZONE_BUY_ATTEMPT","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} cycle=${dz.cycle} "+
+                "hitPriorAsk=${hitPrior.quote.ask(rule.side)}@${hitPrior.quote.observedAt.toEpochMilli()} "+
+                "hitAsk=${hit.quote.ask(rule.side)}@${hit.quote.observedAt.toEpochMilli()} "+
+                "priorAsk=${prior.quote.ask(rule.side)}@${prior.quote.observedAt.toEpochMilli()} "+
+                "entryAsk=${entry.quote.ask(rule.side)}@${entry.quote.observedAt.toEpochMilli()}")
             val receipt=api.patternBuy(rule,hitPrior,hit,prior,entry,dz.state.buyMark*100,dz.cycle,ledger.selectedPercent(),anchor,budget)
             ledger.log("DEADZONE_BUY","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){
@@ -269,8 +282,22 @@ internal class KalshiPatternLiveWorker(
             val code=errorCode(ex)
             val definite=code.startsWith("HTTP_409_")||code.startsWith("HTTP_429_")||code.startsWith("HTTP_400_")||code.startsWith("HTTP_403_")
             if(definite){
-                ledger.log("DEADZONE_BUY_REJECTED","market=${m.ticker} code=$code")
+                // Every rejection logs a specific reason plus the full evidence
+                // sent, so the log file alone diagnoses the next failure.
+                val reason=code.substringAfter("PATTERN_NOT_MATCHED_","")
+                    .takeIf{it.isNotEmpty()&&it!=code}
+                    ?:code.substringAfter("reason=","").substringBefore(" ")
+                        .takeIf{it.isNotEmpty()}
+                    ?:if("PATTERN_NOT_MATCHED" in code)"NONE_RETURNED_BY_SERVER" else code
+                ledger.log("DEADZONE_BUY_REJECTED","market=${m.ticker} code=$code reason=$reason "+
+                    "side=${rule.side} mark=${dz.state.buyMark} cycle=${dz.cycle} "+
+                    "percent=${ledger.selectedPercent()} stakeCents=$budget "+
+                    "hitPriorAsk=${hitPrior.quote.ask(rule.side)}@${hitPrior.quote.observedAt.toEpochMilli()} "+
+                    "hitAsk=${hit.quote.ask(rule.side)}@${hit.quote.observedAt.toEpochMilli()} "+
+                    "priorAsk=${prior.quote.ask(rule.side)}@${prior.quote.observedAt.toEpochMilli()} "+
+                    "entryAsk=${entry.quote.ask(rule.side)}@${entry.quote.observedAt.toEpochMilli()}")
                 if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(m.ticker);dz.claimed=false}
+                if("PATTERN_NOT_MATCHED" in code)dz.rejectedAttempts++
                 if(code=="HTTP_409_PATTERN_FUNDING_REQUIRED"){fundedShards.remove(m.exchangeIndex);unavailableShards.remove(m.exchangeIndex)}
             }else force("DEADZONE_ENTRY_REVIEW: "+code)
         }
@@ -632,7 +659,7 @@ internal class KalshiPatternLiveWorker(
         ledger.liveTrace=trace
         val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}
         ledger.log("SERVER_CLOCK_SYNC",KalshiServerClock.diagnostic())
-        ledger.log("RECORDER_START","contract quotes final 4m plus BRTI; 250ms snapshots and one-second samples (no raw quote rows); missed entries checked against official settlement; missing values are blank")
+        ledger.log("RECORDER_START","contract quotes full 15m plus BRTI; 250ms snapshots and one-second samples (no raw quote rows); missed entries checked against official settlement; missing values are blank")
         try {
         while(active()||exposure()||dzMarkets.values.any{it.claimed}){
             try{

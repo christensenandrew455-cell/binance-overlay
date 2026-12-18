@@ -15,7 +15,7 @@ import java.time.ZoneId
  * resets to 40c and the guard does not move.
  */
 internal object KalshiDeadZoneStrategy {
-    const val VERSION = "btc-deadzone-20-40-guard45-lower35-v1"
+    const val VERSION = "btc-deadzone-20-40-guard45-lower35-v2"
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
     const val MIN_BUDGET_CENTS = 47L // 45c buy mark + 2c fee reserve, 1 contract

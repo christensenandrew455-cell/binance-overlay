@@ -486,7 +486,8 @@ module.exports=async function handler(req,res){
       const gateway=require("../lib/kalshi-pattern-gateway");
       if(action==="pattern_buy"){
         const dz=require("../lib/kalshi-deadzone");
-        if(!dz.enabled()||body.ruleId!==dz.RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED");
+        if(!dz.enabled())return reject(res,409,"PATTERN_NOT_MATCHED_DISABLED");
+        if(body.ruleId!==dz.RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED_RULE");
         const hitPrior=readPatternProof(req,body.hitPrior,"quote"),hit=readPatternProof(req,body.hit,"quote"),
           prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         const started=Date.now();

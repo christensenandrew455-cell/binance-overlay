@@ -16,3 +16,28 @@ test("hit 20 then cross up 40 evidence, percent stake",()=>{
  assert.equal(s.stake(46,10),4);
  assert.equal(s.stake(47,1),0); // no rounding up to 47c
 });
+test("live 2026-12-17 regression: NO hit/cross pairs in same millisecond",()=>{
+ // NO ask = 10000-yesBid. Live: hit NO 21->20, cross NO 38->41, with
+ // consecutive orderbook deltas sharing an observedAt millisecond.
+ const nq=(noAsk,at,seq)=>({ticker:"KXBTC15M-26DEC171900-00",
+  closeTime:new Date(close).toISOString(),exchangeIndex:0,observedAt:at,
+  streamId:"stream-1",streamSeq:seq,yesBid:10000-noAsk,yesAsk:10100-noAsk});
+ const t=close-420000;
+ const hitPrior=nq(2100,t,100),hit=nq(2000,t,101),
+  prior=nq(3800,t+90000,500),entry=nq(4100,t+90000,501);
+ assert.deepEqual(
+  s.evidence(hitPrior,hit,prior,entry,{id:95,mirrored:true,markUnits:4000,cycle:1,percent:2}),
+  {id:95,mirrored:true,side:"NO",limitUnits:4000,markUnits:4000,cycle:1,percent:2});
+ // Same-ms without streamSeq (across rotations) also orders by non-decreasing time.
+ const strip=q=>{const{streamId,streamSeq,...rest}=q;return rest;};
+ assert.ok(s.evidence(strip(hitPrior),strip(hit),strip(prior),strip(entry),
+  {id:95,mirrored:true,markUnits:4000,cycle:2,percent:2}));
+ // Out-of-order sequence is still rejected, with a diagnosable reason.
+ assert.deepEqual(
+  s.evidenceWithReason(hit,hitPrior,prior,entry,{id:95,mirrored:true,markUnits:4000,cycle:1,percent:2}),
+  {reason:"ORDER"});
+ assert.deepEqual(
+  s.evidenceWithReason(hitPrior,hit,prior,nq(4300,t+90000,501),
+   {id:95,mirrored:true,markUnits:4000,cycle:1,percent:2}),
+  {reason:"BUY_CROSS"});
+});

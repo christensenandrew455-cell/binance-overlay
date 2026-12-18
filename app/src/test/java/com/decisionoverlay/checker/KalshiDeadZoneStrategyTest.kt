@@ -44,4 +44,15 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(4L,KalshiDeadZoneStrategy.stake(46,10))
         assertEquals(0L,KalshiDeadZoneStrategy.stake(47,1)) // no rounding up to 47c
     }
+    @Test fun chop37to44OneBuyPerFreshCross(){
+        // Live 2026-12-17 NO-side chop: crosses 38->41, 39->43, 39->44,
+        // 39->41, 38->40. Jumps past mark+2 do not trigger; staying above
+        // 40 does not retrigger. One BUY per fresh cross only.
+        val s=KalshiDeadZoneStrategy.State()
+        fun nq(noAsk:Int)=q(100-noAsk,101-noAsk)
+        s.observe(nq(30));s.observe(nq(19));assertEquals("NO",s.side)
+        val seq=listOf(38,41,38,43,39,44,39,41,41,38,40,41,38,40)
+        val buys=seq.count{s.observe(nq(it))==KalshiDeadZoneStrategy.Signal.BUY}
+        assertEquals(4,buys) // 38->41, 39->41, 38->40, 38->40
+    }
 }
