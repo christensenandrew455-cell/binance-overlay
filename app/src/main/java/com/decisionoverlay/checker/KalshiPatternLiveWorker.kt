@@ -41,6 +41,8 @@ internal class KalshiPatternLiveWorker(
     private var reviewMarket:KalshiPhoneApi.PatternMarket?=null
     private var nextReviewAt=0L
     private var liveStreamArmed=false
+    private var armedTicker:String?=null
+    private var armedCycle=0
     private val fastEvents=java.util.concurrent.ConcurrentLinkedQueue<org.json.JSONObject>()
     private val fastArms=HashMap<Int,String>()
     private var streamRetryAt=0L
@@ -52,6 +54,12 @@ internal class KalshiPatternLiveWorker(
         drainFastEvents()
         fastMarket?.let{m->
             when(failure){
+                "STREAM_ROTATE","MARKET_CLOSED","MARKET_ROLL_OR_EXPOSURE"->{
+                    // Server arm dies with the stream; a fired order would
+                    // have delivered fast_result/fast_unknown before end
+                    // (submit defers stream finish). Claim stays for re-arm.
+                    ledger.log("DEADZONE_FAST_DISARM","market=${m.ticker} reason=$failure")
+                }
                 "STREAM_HTTP_409_FAST_ARM_TOO_EARLY"->{
                     ledger.releaseUnsubmittedFastClaim(m.ticker,failure)
                 }
@@ -77,7 +85,7 @@ internal class KalshiPatternLiveWorker(
             }
             fastMarket=null
         }
-        liveStreamArmed=false
+        liveStreamArmed=false;armedTicker=null
         trace?.contractDisconnected()
         reversalAnchors.clear()
     }
@@ -124,8 +132,9 @@ internal class KalshiPatternLiveWorker(
         if(liveStream==null&&now>=streamRetryAt){
             // All simultaneous markets use one subscription and one exchange sequence.
             eligible.forEach{trace?.window(it.ticker,it.close.toEpochMilli())}
-            liveStreamArmed=false
-            liveStream=api.patternLiveStream(eligible,null,{event->fastEvents.offer(event)},
+            val arm=buildFastArm(eligible)
+            liveStreamArmed=arm!=null
+            liveStream=api.patternLiveStream(eligible,arm,{event->fastEvents.offer(event)},
                 {detail->ledger.log("STREAM_TIMESTAMP_DIAGNOSTIC",detail)}){frame,close->trace?.quote(frame,close)}
             traceEvaluation=true
             ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0 serverArmed=$liveStreamArmed")
@@ -237,9 +246,88 @@ internal class KalshiPatternLiveWorker(
             else->{force("FAST_ENTRY_REVIEW: EXCHANGE_VERIFICATION_INVALID");reviewMarket=null}
         }
     }
+    /** Pre-arm the server-side buy trigger for this stream. Size is the
+     * phone's percent stake now; balance is rechecked after the trade,
+     * never in the trigger path (Andrew 2026-12-18). */
+    private fun buildFastArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?{
+        val m=eligible.singleOrNull()?:return null
+        if(!entryAllowed()||position!=null||pendingEntry!=null||pendingExit!=null)return null
+        if(ledger.fundingPending()!=null||m.exchangeIndex in unavailableShards)return null
+        if(ledger.dailyCutoffReason()!=null)return null
+        val budget=desiredBudget();val anchor=ledger.status().anchor
+        if(budget<=0L||anchor<=0L)return null
+        val dz=dzMarkets.getOrPut(m.ticker){Dz(m)}
+        if(dz.state.holding||dz.rejectedAttempts>=3)return null
+        if(!dz.claimed){
+            if(!ledger.claimFastMarket(m.ticker))return null
+            dz.claimed=true
+        }
+        armedTicker=m.ticker;armedCycle=dz.cycle+1;fastMarket=m
+        val arm=org.json.JSONObject().put("anchorCents",anchor).put("wagerCents",budget)
+            .put("percent",ledger.selectedPercent()).put("cycle",armedCycle)
+        val side=dz.state.side
+        if(side!=null&&dz.hitPrior!=null&&dz.hit!=null)
+            arm.put("side",side).put("hitPrior",dz.hitPrior!!.proof).put("hit",dz.hit!!.proof)
+        ledger.log("DEADZONE_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} stakeCents=$budget")
+        return arm
+    }
     private fun drainFastEvents(){
-        while(true){val e=fastEvents.poll()?:return
-            ledger.log("FAST_EVENT_IGNORED","type=${e.optString("type")} dead-zone has no server-armed entry")}
+        while(true){val e=fastEvents.poll()?:return;handleFastEvent(e)}
+    }
+    private fun handleFastEvent(e:org.json.JSONObject){
+        val ticker=e.optString("ticker")
+        when(e.optString("type")){
+            "fast_result"->{
+                val m=markets[ticker]?:fastMarket?:run{force("DEADZONE_FAST_RESULT_NO_MARKET");return}
+                val dz=dzMarkets.getOrPut(ticker){Dz(m)}
+                try{
+                    val result=e.getJSONObject("result")
+                    val receipt=api.patternReceipt(result)
+                    val side=e.getString("side")
+                    val rule=KalshiPatternCatalog.Rule(KalshiDeadZoneStrategy.RULE_ID,side=="NO",20,40,0,15,side,0,24,0,0,0,KalshiDeadZoneStrategy.coins)
+                    dz.cycle=armedCycle
+                    val timing=result.optJSONObject("timing")
+                    ledger.log("DEADZONE_FAST_BUY","market=$ticker side=$side cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits} triggerToOrderMs=${timing?.optLong("triggerToOrderMs")} orderRoundTripMs=${timing?.optLong("orderRoundTripMs")}")
+                    liveStreamArmed=false;armedTicker=null
+                    if(receipt.filled.signum()==0){
+                        dz.state.onBuyNoFill()
+                        if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(ticker);dz.claimed=false}
+                        rotateStreamForRearm()
+                        return
+                    }
+                    ledger.deadZoneFastOutcome(ticker,side)
+                    ledger.patternReceiptRecorded(ticker,receipt)
+                    dz.receipt=receipt;dz.totalBought+=receipt.filled
+                    pendingEntry=PendingEntry(m,rule,receipt)
+                    ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
+                    recoverAccounting(KalshiServerClock.nowMs())
+                    if(position!=null)dz.state.onBuyFilled()
+                }catch(ex:Exception){force("DEADZONE_FAST_RESULT_REVIEW: "+errorCode(ex))}
+            }
+            "fast_rejected"->{
+                val reason=e.optString("reason")
+                ledger.log("DEADZONE_FAST_REJECTED","market=$ticker reason=$reason")
+                liveStreamArmed=false;armedTicker=null
+                val dz=dzMarkets[ticker]
+                if(dz!=null&&dz.totalBought.signum()==0){ledger.deadZoneNoFill(ticker);dz.claimed=false}
+                if(reason.contains("PATTERN_NOT_MATCHED"))dz?.let{it.rejectedAttempts++}
+                if(reason.contains("PATTERN_FUNDING_REQUIRED"))fastMarket?.let{fundedShards.remove(it.exchangeIndex)}
+                // Phone-side buy resumes on the next fresh cross.
+            }
+            "fast_unknown"->{liveStreamArmed=false;armedTicker=null;force("DEADZONE_FAST_UNKNOWN")}
+            "fast_idle"->ledger.log("DEADZONE_FAST_IDLE","market=$ticker reason=${e.optString("reason")}")
+            else->ledger.log("FAST_EVENT_IGNORED","type=${e.optString("type")}")
+        }
+    }
+    /** After a server-armed cycle ends flat, reopen the stream so the
+     * next buy is armed server-side again with fresh size/state. */
+    private fun rotateStreamForRearm(){
+        if(stopped()||!active())return
+        val current=liveStream?:return
+        drainQueuedQuotes(current)
+        fastMarket=null // arm already resolved; not a lost-stream review
+        closeLiveStream()
+        streamRetryAt=0L;streamBackoff=1000L
     }
     private var lastEntryDiagnostic=0L
     private fun captureDeadZone(stream:KalshiPatternStream?=liveStream,
@@ -282,6 +370,8 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun dzBuy(m:KalshiPhoneApi.PatternMarket,dz:Dz,prior:KalshiPhoneApi.PatternSample?,entry:KalshiPhoneApi.PatternSample){
+        if(liveStreamArmed&&armedTicker==m.ticker){
+            ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=SERVER_ARMED");return}
         val rule=dz.state.rule()?:return
         val hitPrior=dz.hitPrior?:return;val hit=dz.hit?:return
         // A BUY signal consumes the cross (a fresh cross is required to
@@ -512,6 +602,7 @@ internal class KalshiPatternLiveWorker(
                     dz?.pendingSell?.let{dz.state.onSold(it)};dz?.pendingSell=null
                     position=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L
                     ledger.log("DEADZONE_FLAT","market=${p.market.ticker} nextBuyMark=${dz?.state?.buyMark}")
+                    rotateStreamForRearm()
                 } else {
                     ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
                     nextExitPoll=if(f.quantity.signum()>0)0L else KalshiServerClock.nowMs()+exitPollMs

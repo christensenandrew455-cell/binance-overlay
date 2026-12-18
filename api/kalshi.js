@@ -7,6 +7,9 @@ const {startSession,startHistorySession,authenticate} = require("./device-auth")
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
 const patternSchedule=require("../lib/kalshi-pattern-schedule");
+try{const {Agent,setGlobalDispatcher}=require("undici");
+  setGlobalDispatcher(new Agent({keepAliveTimeout:60000,keepAliveMaxTimeout:60000,connections:8}));
+}catch{/* runtime without undici module: default fetch pooling applies */}
 // Hard maximum below 70 cents, enforced at matching with an IOC limit order.
 const MAX_ENTRY_CENTS = 69;
 const FEE_RESERVE_CENTS = 10;
@@ -126,9 +129,12 @@ function credentialDiagnostic() {
     passwordHasOuterWhitespace:typeof password==="string"&&password!==password.trim()
   }));
 }
+let credentialCache=null;
 function kalshiCredentials() {
   const id = process.env.KALSHI_API_ID?.trim();
   const pem = process.env.KALSHI_API_KEY;
+  if(credentialCache&&credentialCache.id===id&&credentialCache.pem===pem)
+    return credentialCache.value;
   if (!id || !pem) throw Object.assign(new Error("KALSHI_NOT_CONFIGURED"),{status:503});
   let privateKey;
   try {
@@ -137,7 +143,9 @@ function kalshiCredentials() {
     console.warn("KALSHI_PRIVATE_KEY_DIAGNOSTIC",keyFormatCategory(pem));
     throw Object.assign(new Error("KALSHI_PRIVATE_KEY_FORMAT_INVALID"),{status:503});
   }
-  return {id,privateKey};
+  const value={id,privateKey};
+  credentialCache={id,pem,value};
+  return value;
 }
 function wsAuthHeaders() {
   const {id,privateKey}=kalshiCredentials();
@@ -562,8 +570,30 @@ module.exports=async function handler(req,res){
         preview=new FastEntryPreview({claims,anchorCents:body.anchorCents,wagerCents:body.wagerCents,
           readRisk:()=>readFastRisk({kalshi:readOnly,readTotal:()=>funds()})});
       }
-      if(body.fastArm!=null)return reject(res,409,"FAST_ENTRY_DISABLED"); // dead-zone: no server-armed entry
-      const fast=null;
+      let fast=null;
+      if(body.fastArm!=null){
+        // Server-side dead-zone buy trigger inside this stream: the order
+        // fires on the cross with no phone hop. Phone seeds its state.
+        if(!adaptive||claims.length!==1||!patternExecutionEnabled()||
+           !require("../lib/kalshi-deadzone").enabled())
+          return reject(res,409,"FAST_ARM_INVALID");
+        const a=body.fastArm;
+        let seed=null;
+        if(a.side!=null){
+          const hitPrior=readPatternProof(req,a.hitPrior,"quote"),
+                hit=readPatternProof(req,a.hit,"quote");
+          if(!hitPrior||!hit)return reject(res,409,"FAST_ARM_SEED");
+          seed={side:a.side,hitPrior,hit};
+        }
+        try{
+          const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
+          fast=new DeadZoneFastArm({claim:claims[0],anchorCents:a.anchorCents,
+            wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,kalshi,
+            readFunds:market=>require("../lib/kalshi-pattern-funding")
+              .readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index})});
+        }catch{return reject(res,409,"FAST_ARM_INVALID");}
+        fast.start();
+      }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,
         record=>({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,

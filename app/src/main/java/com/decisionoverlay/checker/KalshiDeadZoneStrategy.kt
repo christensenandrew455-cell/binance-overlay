@@ -14,7 +14,7 @@ import java.time.ZoneId
  * it buys at 40c again. It never buys at 45c (Andrew, 2026-12-18).
  */
 internal object KalshiDeadZoneStrategy {
-    const val VERSION = "btc-deadzone-20-40-guard45-lower35-v3"
+    const val VERSION = "btc-deadzone-20-40-guard45-lower35-v4"
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
     const val MIN_BUDGET_CENTS = 42L // 40c buy mark + 2c limit cushion, 1 contract

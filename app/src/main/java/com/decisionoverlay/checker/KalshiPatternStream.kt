@@ -67,7 +67,7 @@ internal class KalshiPatternStream(
                     if(!relayFresh)report(frame.getString("type"),at)
                     when(frame.getString("type")){
                         "heartbeat"->ready=frame.optInt("ready",0)
-                        "fast_result","fast_idle","fast_unknown","fast_cycle"->synchronized(evaluationLock){
+                        "fast_result","fast_idle","fast_unknown","fast_cycle","fast_rejected"->synchronized(evaluationLock){
                             if(!closed)onFastEvent(frame)
                         }
                         "end"->{

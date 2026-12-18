@@ -285,6 +285,14 @@ internal class KalshiPhoneLedger(context: Context) :
         log("PATTERN_CLAIM","market=$ticker rule=${KalshiDeadZoneStrategy.RULE_ID} server-armed")
         return true
     }
+    /** Server-armed buy fired: record which side the claim became. */
+    @Synchronized fun deadZoneFastOutcome(ticker:String,side:String){
+        require(side in setOf("YES","NO"))
+        val st=writableDatabase.compileStatement(
+            "UPDATE pattern_orders SET outcome=?,mirrored=? WHERE ticker=? AND status IN ('CLAIMED','OPEN') AND outcome IN ('PENDING',?)")
+        st.use{it.bindString(1,side);it.bindLong(2,if(side=="NO")1L else 0L)
+            it.bindString(3,ticker);it.bindString(4,side);check(it.executeUpdateDelete()==1){"FAST_OUTCOME_MISMATCH $ticker"}}
+    }
     @Synchronized fun releaseUnsubmittedFastClaim(ticker:String,reason:String){
         require(reason in setOf("STREAM_HTTP_409_FAST_ARM_TOO_EARLY","SERVER_CONFIRMED_IDLE"))
         val statement=writableDatabase.compileStatement("DELETE FROM pattern_orders WHERE ticker=? AND status='CLAIMED' AND outcome='PENDING' AND buy_order IS NULL AND rule_id IN (94,${KalshiDeadZoneStrategy.RULE_ID})")
