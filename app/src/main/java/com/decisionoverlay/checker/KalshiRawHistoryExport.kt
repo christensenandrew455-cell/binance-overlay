@@ -178,7 +178,7 @@ internal class KalshiRawHistoryExport {
                         }
                         (delay ?: (2L shl attempt)).coerceAtLeast(2L)
                     } else (2L shl attempt)
-                    defer(retry.coerceAtMost(Long.MAX_VALUE/2000)*1000,r.code==429)
+                    defer(retry.coerceIn(2L,300L)*1000,r.code==429)
                     if(attempt==3)error("Kalshi HTTP "+r.code)
                     progress("Kalshi retry ${attempt+2}/4 in ${retry}s")
                 }

@@ -244,3 +244,55 @@ test("dead-zone book fetch begins while funds are pending and the exact cap rema
  const result=await promise;
  assert.equal(books,1);assert.equal(result.limitUnits,4200);assert.equal(f.writes.length,1);
 });
+
+test("dead-zone sell re-checks live bid: bounce above 40c after quote cannot fill above 40c",async()=>{
+ const f=fake();const p=await enter({...base,kalshi:f.kalshi});
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-2.00"}]);
+ // Signed quote NO bid 3500, but live book NO bid is now 4500 (guard line).
+ f.setBook({yes_dollars:[["0.54","200.00"]],no_dollars:[["0.45","200.00"]]});
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:1,now:()=>exitQuote.observedAt+100}),/DEADZONE_SELL_ABOVE_40/);
+ assert.equal(f.writes.length,1); // only the buy
+ // Live bid gone entirely: no sell either.
+ f.setBook({yes_dollars:[["0.64","200.00"]],no_dollars:[]});
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:2,now:()=>exitQuote.observedAt+100}),/PATTERN_EXIT_NO_BID/);
+ assert.equal(f.writes.length,1);
+ // Live bid back at/below 40c sells at quote bid minus 1c, reduce-only.
+ f.setBook({yes_dollars:[["0.59","200.00"]],no_dollars:[["0.40","200.00"]]});
+ const sale=await exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:3,now:()=>exitQuote.observedAt+100});
+ assert.equal(sale.receipt.filled,"2.00");
+ assert.equal(f.writes[1].price,"0.6600");assert.equal(f.writes[1].reduce_only,true);
+});
+test("order transport failure is uncertain, definite rejection stays definite",async()=>{
+ const f=fake();
+ const timeout=(method,path,body)=>method==="POST"
+  ?Promise.reject(Object.assign(new Error("The operation was aborted due to timeout"),{name:"TimeoutError"}))
+  :f.kalshi(method,path,body);
+ await assert.rejects(enter({...base,kalshi:timeout}),/PATTERN_ORDER_UNCERTAIN/);
+ const rejected=(method,path,body)=>method==="POST"
+  ?Promise.reject(Object.assign(new Error("KALSHI_ORDER_REJECTED_400_INVALID_ORDER"),{status:400}))
+  :f.kalshi(method,path,body);
+ await assert.rejects(enter({...base,kalshi:rejected}),/KALSHI_ORDER_REJECTED_400_INVALID_ORDER/);
+ const unknown=(method,path,body)=>method==="POST"
+  ?Promise.reject(Object.assign(new Error("KALSHI_ORDER_UNKNOWN_503_SERVICE_UNAVAILABLE"),{status:502}))
+  :f.kalshi(method,path,body);
+ await assert.rejects(enter({...base,kalshi:unknown}),/PATTERN_ORDER_UNCERTAIN/);
+});
+test("invalid risk params and malformed upstream shapes are specific, never generic 500s",async()=>{
+ const f=fake();
+ await assert.rejects(enter({...base,kalshi:f.kalshi,anchorCents:undefined}),/PATTERN_INVALID_RISK_PARAMS/);
+ await assert.rejects(enter({...base,kalshi:f.kalshi,wagerCents:-5}),/PATTERN_INVALID_RISK_PARAMS/);
+ await assert.rejects(enter({...base,kalshi:f.kalshi,entry:null}),/PATTERN_NOT_MATCHED_QUOTE_SHAPE/);
+ await assert.rejects(enter({...base,kalshi:f.kalshi,
+  marketFunds:async()=>({equityCents:100,cashCents:200,exchangeCashCents:200})}),/PATTERN_INVALID_RISK_STATE/);
+ assert.equal(f.writes.length,0);
+ const badPositions=(method,path,body)=>path.startsWith("/portfolio/positions")
+  ?Promise.resolve({market_positions:[{ticker,exchange_index:2,position_fp:"oops"}],cursor:""})
+  :f.kalshi(method,path,body);
+ await assert.rejects(enter({...base,kalshi:badPositions}),/POSITIONS_INCOMPLETE/);
+ const p=await enter({...base,kalshi:f.kalshi});
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:null,attempt:1,now:()=>entryAt}),/INVALID_PATTERN_EXIT/);
+ await assert.rejects(exit({kalshi:f.kalshi,position:{},quote:exitQuote,attempt:1,now:()=>exitQuote.observedAt}),/INVALID_PATTERN_EXIT/);
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:{...exitQuote,yesBid:6600,yesAsk:6400},attempt:1,now:()=>exitQuote.observedAt}),/INVALID_PATTERN_EXIT/);
+ assert.equal(bookSample({yes_dollars:[["oops","1.00"]],no_dollars:[["0.49","1.00"]]}),null);
+ assert.equal(exitBookSample({no_dollars:[["oops","1.00"]]},"NO"),null);
+});

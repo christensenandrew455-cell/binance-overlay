@@ -36,8 +36,27 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
             }
         }
         internal fun price(v:BigDecimal?)=v?.takeIf{it>BigDecimal.ZERO&&it<BigDecimal(100)}?.stripTrailingZeros()?.toPlainString()
+        /** SNAPSHOT callers disagree on units: REST asks are dollars
+         * (0.40) while stream quotes are cents (40). A pair both <=1 can
+         * only be dollars (asks sum to >=100c), so scale it; writing 0.4
+         * into yes_ask_c and 99.6 into yes_bid_c corrupted those rows. */
+        internal fun asksCents(yes:BigDecimal?,no:BigDecimal?):Pair<BigDecimal?,BigDecimal?>{
+            val dollars=(yes!=null||no!=null)&&(yes==null||yes<=BigDecimal.ONE)&&(no==null||no<=BigDecimal.ONE)
+            return if(dollars)yes?.movePointRight(2) to no?.movePointRight(2) else yes to no
+        }
+        /** Every DEADZONE_* event must land in the CSV, including ones
+         * added later (DEADZONE_FLAT was silently dropped by the old
+         * enumerated list). */
+        internal fun eventWhitelisted(name:String):Boolean=name.startsWith("DEADZONE_")||name in setOf(
+            "PATTERN_SIGNAL","PATTERN_CLAIM","PATTERN_ENTRY_RECEIPT","PATTERN_ORDER_BUDGET",
+            "PATTERN_NO_FILL","MISSED_ENTRY_SETTLEMENT","PATTERN_OPEN","PATTERN_EXIT_SENT","PATTERN_EXIT_RECEIPT","PATTERN_EXIT_FILL",
+            "PATTERN_EXIT_RETRY","PATTERN_EXIT_TRIGGER","PATTERN_EXIT_REMAINING","PATTERN_SETTLED","PATTERN_STREAM_START","PATTERN_STREAM_END",
+            "PATTERN_MINUTE_RANGE","PATTERN_LIVE","STOP_STREAM_CLOSED","STOP_POSITION_LEFT_OPEN","SETTLEMENT_QTY_MISMATCH_FLAT",
+            "SESSION_REAUTH_REQUIRED","STAKE_TOO_SMALL","SERVER_CLOCK_SYNC","STREAM_TIMESTAMP_DIAGNOSTIC","FAST_STREAM_VERIFY","FAST_STREAM_VERIFY_WAIT","FAST_STREAM_RESUMED","FAST_ARM_RETRY","BRTI_TIMESTAMP_REJECTED","BRTI_CONNECTED","BRTI_GAP","RECORDER_START","DAILY_LOSS_CUTOFF","DAILY_PROFIT_CUTOFF","DAILY_RESET","SETTLEMENT_RESULT","SETTLEMENT_VERIFIED","PATTERN_HEARTBEAT","PATTERN_AUDIT","PATTERN_WORKER_ERROR","PATTERN_WATCH","PATTERN_PREFETCH","PATTERN_LIVE_SCAN","POSITION_WARNING","PATTERN_SKIP","PATTERN_BUDGET_BLOCK","PATTERN_FILL_READ","FORCE_STOP","STOP","LIVE_BALANCE")
     }
-    private data class Row(val line:String,val frame:KalshiPatternStream.Frame?=null,val close:Long=0L,val expectedTicker:String?=null,val btc:Brti?=null)
+    // at = server-clock row time, used for BTC freshness so a queued row is
+    // judged as of the event, not as of whenever the writer drains it.
+    private data class Row(val line:String,val frame:KalshiPatternStream.Frame?=null,val close:Long=0L,val expectedTicker:String?=null,val btc:Brti?=null,val at:Long=0L)
     private val file=File(directory,"Kalshi-live-"+System.currentTimeMillis()+"-"+UUID.randomUUID().toString().take(8)+".csv")
     private val queue=ArrayBlockingQueue<Row>(32768)
     private val dropped=AtomicLong(0)
@@ -60,8 +79,10 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
     fun brtiDisconnected(){lastBrti=null}
     fun brti(price:BigDecimal,source:Long,received:Long){
         lastBrti=Brti(price,source,received)
-        // Source timestamp is preserved even for subsecond publications.
-        offer(Row(csv("BRTI",received,null,null,null,null,null,null,null,null,null,null,null,null,null,null,"INDEX_UPDATE",null),btc=lastBrti))
+        // time_ms is server-clock on every row (phone is ~55s behind, which
+        // put BRTI/EVENT rows 55s before the SAMPLE rows around them);
+        // source and phone-receive timestamps keep their own columns.
+        offer(Row(csv("BRTI",KalshiServerClock.nowMs(),null,null,null,null,null,null,null,null,null,null,null,null,null,null,"INDEX_UPDATE",null),btc=lastBrti))
     }
     private fun btcColumns(value:Brti?,now:Long):String = if(value==null)csv(null,null,null,"MISSING") else
         csv(value.price.toPlainString(),value.source,value.received,if(now-value.source in -2000L..3000L)"FRESH" else "STALE")
@@ -69,47 +90,55 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
         val m=currentMarket;val p=policy;val frame=lastQuote?.takeIf{it.ticker==m.ticker}
         val q=frame?.sample?.quote
         val left=m.close?.minus(now)
-        val match=q?.let{left!=null&&left in 1L..900_000L&&(it.ask("YES").compareTo(BigDecimal(85))==0||it.ask("NO").compareTo(BigDecimal(85))==0)}==true
         val age=frame?.let{now-it.at}
-        val status=when{m.ticker==null->"NO_MARKET";q==null->"NO_QUOTE";age==null||age !in 0L..6000L->"STALE_QUOTE";left==null||left !in 1L..900_000L->"OUTSIDE_ENTRY_WINDOW";match->"85C_PRICE_SNAPSHOT";else->"NO_85C_MATCH"}
+        // Dead-zone era: no 85c match / 87c required price any more.
+        val status=when{m.ticker==null->"NO_MARKET";q==null->"NO_QUOTE";age==null||age !in 0L..6000L->"STALE_QUOTE";left==null||left !in 1L..900_000L->"OUTSIDE_ENTRY_WINDOW";else->"QUOTE_OK"}
         return csv(type,now,m.ticker,m.close,frame?.connection,frame?.seq,frame?.exchangeAt,frame?.receivedAt,
-            price(q?.ask("YES")),price(q?.ask("NO")),price(q?.bid("YES")),price(q?.bid("NO")),null,null,p.stake,87,status,p.reason)+","+btcColumns(lastBrti,now)
+            price(q?.ask("YES")),price(q?.ask("NO")),price(q?.bid("YES")),price(q?.bid("NO")),null,null,p.stake,null,status,p.reason)+","+btcColumns(lastBrti,now)
     }
     private fun offer(row:Row){
         if(!running||failed)return
-        if(!queue.offer(row))dropped.incrementAndGet()
+        // Capture BTC as of the row: EVENT/DECISION/SNAPSHOT rows used to
+        // always read btc_state=MISSING even with a fresh index.
+        val stamped=row.copy(btc=row.btc?:lastBrti,at=if(row.at!=0L)row.at else KalshiServerClock.nowMs())
+        if(!queue.offer(stamped))dropped.incrementAndGet()
     }
     fun snapshot(ticker:String,close:Long,yes:BigDecimal?,no:BigDecimal?,reason:String,observed:Long?=null){
-        offer(Row(csv("SNAPSHOT",System.currentTimeMillis(),ticker,close,null,null,observed,null,
-            price(yes),price(no),price(no?.let{BigDecimal(100)-it}),price(yes?.let{BigDecimal(100)-it}),
+        val (yesC,noC)=asksCents(yes,no)
+        offer(Row(csv("SNAPSHOT",KalshiServerClock.nowMs(),ticker,close,null,null,observed,null,
+            price(yesC),price(noC),price(noC?.let{BigDecimal(100)-it}),price(yesC?.let{BigDecimal(100)-it}),
             null,null,null,null,reason,null)))
     }
     fun window(ticker:String,close:Long){
-        offer(Row(csv("WINDOW",System.currentTimeMillis(),ticker,close,null,null,null,null,null,null,null,null,null,null,null,null,"SUBSCRIBE",null),close=close,expectedTicker=ticker))
+        offer(Row(csv("WINDOW",KalshiServerClock.nowMs(),ticker,close,null,null,null,null,null,null,null,null,null,null,null,null,"SUBSCRIBE",null),close=close,expectedTicker=ticker))
     }
     fun quote(frame:KalshiPatternStream.Frame,close:Long){
         // No raw QUOTE row per orderbook update: that was ~945 rows/sec,
         // 743MB in an hour. The 250ms SAMPLE_250MS + 1s SECOND rows (from
         // lastQuote) and EVENT/BRTI/WINDOW rows are the audit trail; the
         // final-minute price-path summary is aggregated in memory here.
-        lastQuote=frame
-        if(frame.at in close-60_000L until close){
+        // A delayed frame from a replaced stream must not overwrite a
+        // newer quote (rotation race); a new market always replaces.
+        val previous=lastQuote
+        if(previous==null||previous.ticker!=frame.ticker||frame.at>=previous.at)lastQuote=frame
+        // Frames arriving >3s after close would recreate a finished
+        // minute summary as a duplicate fragment; aggregation is over.
+        if(frame.at in close-60_000L until close&&KalshiServerClock.nowMs()<=close+3000L){
             val start=close-60_000L
             synchronized(minuteLock){minutes.getOrPut(frame.ticker to start){Minute(frame.ticker,close,start)}.add(frame)}
         }
     }
     fun decision(frame:KalshiPatternStream.Frame,side:String?,anchor:BigDecimal?,stake:Long?,cost:Long?,reason:String){
-        offer(Row(csv("DECISION",System.currentTimeMillis(),frame.ticker,null,frame.connection,frame.seq,null,null,
+        offer(Row(csv("DECISION",KalshiServerClock.nowMs(),frame.ticker,null,frame.connection,frame.seq,null,null,
             null,null,null,null,side,anchor,stake,cost,reason,null)))
     }
     fun event(at:Long,name:String,detail:String){
         // Only whitelisted trading events; avoid generic network messages.
-        if(name !in setOf("PATTERN_SIGNAL","PATTERN_CLAIM","PATTERN_ENTRY_RECEIPT","PATTERN_ORDER_BUDGET",
-                "PATTERN_NO_FILL","MISSED_ENTRY_SETTLEMENT","PATTERN_OPEN","PATTERN_EXIT_SENT","PATTERN_EXIT_RECEIPT","PATTERN_EXIT_FILL",
-                "PATTERN_EXIT_RETRY","PATTERN_EXIT_TRIGGER","PATTERN_SETTLED","PATTERN_STREAM_START","PATTERN_STREAM_END",
-                "DEADZONE_HIT20","DEADZONE_BUY_ATTEMPT","DEADZONE_BUY","DEADZONE_BUY_REJECTED","DEADZONE_NO_FILL","DEADZONE_SELL","DEADZONE_SKIP","DEADZONE_STANDDOWN","STAKE_TOO_SMALL","SERVER_CLOCK_SYNC","STREAM_TIMESTAMP_DIAGNOSTIC","FAST_STREAM_VERIFY","FAST_STREAM_VERIFY_WAIT","FAST_STREAM_RESUMED","FAST_ARM_RETRY","BRTI_TIMESTAMP_REJECTED","BRTI_CONNECTED","BRTI_GAP","RECORDER_START","DAILY_LOSS_CUTOFF","DAILY_PROFIT_CUTOFF","DAILY_RESET","SETTLEMENT_RESULT","SETTLEMENT_VERIFIED","PATTERN_HEARTBEAT","PATTERN_AUDIT","PATTERN_WORKER_ERROR","PATTERN_WATCH","PATTERN_PREFETCH","PATTERN_LIVE_SCAN","POSITION_WARNING","PATTERN_SKIP","PATTERN_BUDGET_BLOCK","PATTERN_FILL_READ","FORCE_STOP","STOP","LIVE_BALANCE"))return
-        val ticker=Regex("market=([A-Za-z0-9-]+)").find(detail)?.groupValues?.get(1)
-        offer(Row(csv("EVENT",at,ticker,null,null,null,null,null,null,null,null,null,null,null,null,null,name,detail)))
+        if(!eventWhitelisted(name))return
+        val ticker=Regex("markets?=([A-Za-z0-9-]+)").find(detail)?.groupValues?.get(1)
+        // at is the phone-clock ledger time; row time_ms is server-clock
+        // (falls back to at before any sync, when nowMs() is phone time).
+        offer(Row(csv("EVENT",KalshiServerClock.nowMs(),ticker,null,null,null,null,null,null,null,null,null,null,null,null,null,name,detail)))
     }
     private class Path{
         private val tail=ArrayDeque<String>()
@@ -158,8 +187,8 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
                     if(first!=null){batch.add(first);queue.drainTo(batch,511)}
                     val lost=dropped.getAndSet(0)
                     synchronized(fileLock){
-                        if(lost>0)writer.appendLine(csv("GAP",System.currentTimeMillis(),null,null,null,null,null,null,null,null,null,null,null,null,null,null,"TRACE_QUEUE_OVERFLOW","dropped=$lost")+",,,,")
-                        for(row in batch)writer.appendLine(row.line+","+btcColumns(row.btc,row.frame?.at?:KalshiServerClock.nowMs()))
+                        if(lost>0)writer.appendLine(csv("GAP",KalshiServerClock.nowMs(),null,null,null,null,null,null,null,null,null,null,null,null,null,null,"TRACE_QUEUE_OVERFLOW","dropped=$lost")+","+btcColumns(lastBrti,KalshiServerClock.nowMs()))
+                        for(row in batch)writer.appendLine(row.line+","+btcColumns(row.btc,if(row.at!=0L)row.at else KalshiServerClock.nowMs()))
                         val now=KalshiServerClock.nowMs()
                         if(running&&now/1000L!=lastSecond){lastSecond=now/1000L;writer.appendLine(second(now))}
                         val m=currentMarket
@@ -168,7 +197,7 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
                             val left=m.close?.minus(now)
                             if(m.ticker!=null&&left!=null&&left in 1L..900_000L){
                                 if(lastSlot>=0L&&lastSlotTicker==m.ticker&&slot>lastSlot+1L){
-                                    writer.appendLine(csv("GAP",now,m.ticker,m.close,null,null,null,null,null,null,null,null,null,null,null,null,"SAMPLE_250MS_GAP","missedSlots=${slot-lastSlot-1L}")+",,,,")
+                                    writer.appendLine(csv("GAP",now,m.ticker,m.close,null,null,null,null,null,null,null,null,null,null,null,null,"SAMPLE_250MS_GAP","missedSlots=${slot-lastSlot-1L}")+","+btcColumns(lastBrti,now))
                                 }
                                 // Timestamp the real sample, not an invented historical tick.
                                 writer.appendLine(second(now,"SAMPLE_250MS"))
@@ -185,9 +214,9 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
                             synchronized(minuteLock){minutes.getOrPut(ticker to start){Minute(ticker,row.close,start)}}
                         }
                     }
-                    if(queue.isEmpty())finishMinutes(KalshiServerClock.nowMs())
+                    finishMinutes(KalshiServerClock.nowMs())
                 }
-                finishMinutes(System.currentTimeMillis(),true)
+                finishMinutes(KalshiServerClock.nowMs(),true)
             }
         }catch(e:Exception){
             failed=true

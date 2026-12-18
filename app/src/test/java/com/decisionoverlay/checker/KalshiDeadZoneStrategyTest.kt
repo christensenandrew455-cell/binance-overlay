@@ -44,6 +44,51 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(4L,KalshiDeadZoneStrategy.stake(46,10))
         assertEquals(0L,KalshiDeadZoneStrategy.stake(47,1)) // no rounding up to 47c
     }
+    private fun holdingAfterGuard():KalshiDeadZoneStrategy.State{
+        val s=KalshiDeadZoneStrategy.State()
+        s.observe(q(24,25));s.observe(q(19,20));s.observe(q(38,39))
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(39,40)))
+        s.onBuyFilled();s.observe(q(45,46)) // guard passes
+        return s
+    }
+    @Test fun guardSellRetriesWhileBidStaysAtOrBelow40(){
+        // Rejected/no-fill/partial guard sell: bid stays 40 then 39, 38.
+        // The sell must re-emit without a fresh cross down through 40.
+        val s=holdingAfterGuard()
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL_GUARD,s.observe(q(40,41)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL_GUARD,s.observe(q(40,41)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL_GUARD,s.observe(q(39,40)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL_GUARD,s.observe(q(38,39)))
+        s.onSold(KalshiDeadZoneStrategy.Signal.SELL_GUARD)
+        assertEquals(45,s.buyMark)
+    }
+    @Test fun gapThroughGuardSellToLowerIsGuardSell(){
+        // Guard passed, then one quote gaps 46 -> 34: it crossed 40 on the
+        // way down after passing the guard, so next buy mark is 45, and a
+        // flat dip at/below 35 then resets it to 40.
+        val s=holdingAfterGuard()
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL_GUARD,s.observe(q(34,35)))
+        s.onSold(KalshiDeadZoneStrategy.Signal.SELL_GUARD)
+        assertEquals(45,s.buyMark)
+        s.observe(q(34,35));assertEquals(40,s.buyMark)
+    }
+    @Test fun onBuyFilledIdempotentKeepsGuard(){
+        val s=holdingAfterGuard()
+        s.onBuyFilled() // late/duplicate accounting callback
+        assertTrue(s.holding);assertTrue(s.guardPassed)
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL_GUARD,s.observe(q(40,41)))
+    }
+    @Test fun stakeNonPositiveBalanceIsZeroNotThrow(){
+        assertEquals(0L,KalshiDeadZoneStrategy.stake(0,2))
+        assertEquals(0L,KalshiDeadZoneStrategy.stake(-500,2))
+        assertEquals(4700L,KalshiDeadZoneStrategy.stake(Long.MAX_VALUE,10))
+    }
+    @Test fun sellRetryPacing(){
+        assertFalse(KalshiDeadZoneStrategy.sellRetryDue(10_000L,9_999L))
+        assertTrue(KalshiDeadZoneStrategy.sellRetryDue(10_000L,10_000L))
+        assertTrue(KalshiDeadZoneStrategy.sellRetryDue(0L,123L))
+        assertEquals(1000,KalshiDeadZoneStrategy.MAX_SELL_ATTEMPTS)
+    }
     @Test fun chop37to44OneBuyPerFreshCross(){
         // Live 2026-12-17 NO-side chop: crosses 38->41, 39->43, 39->44,
         // 39->41, 38->40. Jumps past mark+2 do not trigger; staying above

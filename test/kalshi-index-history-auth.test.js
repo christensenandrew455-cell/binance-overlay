@@ -3,6 +3,7 @@ const handler=require("../api/kalshi");const {startSession,startHistorySession}=
 async function call(body,token){let status,data;const res={setHeader(){},status(n){status=n;return this},json(x){data=x;return this}};await handler({method:"POST",headers:token?{authorization:"Bearer "+token}:{},body},res);return{status,data}}
 test("index history requires dedicated password-protected read-only scope",async()=>{
  process.env.PASSWORD="test-index-history-only";
+ process.env.KALSHI_API_KEY="test-history-key-material";
  const pub=startHistorySession().sessionToken;
  const hour=Math.floor(Date.now()/3600000)*3600-3600;
  assert.equal((await call({action:"index_history_hour",id:"BRTI",hour},pub)).status,403);

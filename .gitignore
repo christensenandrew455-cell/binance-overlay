@@ -10,3 +10,12 @@ captures/
 *.aab
 *.keystore
 output/
+node_modules/
+.vercel/
+.env
+.env.*
+!.env.example
+*.jks
+*.p12
+*.pem
+*.key

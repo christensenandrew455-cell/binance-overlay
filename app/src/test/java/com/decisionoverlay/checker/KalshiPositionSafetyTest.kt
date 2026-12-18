@@ -15,6 +15,8 @@ class KalshiPositionSafetyTest {
         assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_503_POSITIONS_INCOMPLETE"))
         assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_429_KALSHI_RATE_LIMITED"))
         assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_429_KALSHI_ORDER_REJECTED_429_TOO_MANY_REQUESTS"))
+        // Gateway validates sell price before building the order payload.
+        assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_409_DEADZONE_SELL_ABOVE_40"))
         for(code in listOf("HTTP_502_PATTERN_ORDER_UNCERTAIN","HTTP_504_TIMEOUT","HTTP_409_PATTERN_POSITION_NOT_FOUND","HTTP_409_PATTERN_POSITION_MISMATCH"))
             assertFalse(KalshiPositionSafety.exitDefinitelyNotSubmitted(code))
     }

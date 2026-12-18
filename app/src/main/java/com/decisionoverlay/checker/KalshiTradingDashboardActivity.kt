@@ -31,6 +31,24 @@ import java.math.RoundingMode
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
+/** Andrew's rule: stake below 1 contract (47c) = BALANCE TOO LOW on top,
+ * never rounded up, never trading. Only while a session is active. */
+internal fun isBalanceTooLow(active:Boolean, stakeCents:Long):Boolean =
+    active && stakeCents<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
+
+/** START/recovery entry gate. A review lock with nothing unresolved must
+ * still reach the START unlock flow (ledger.unlockVerifiedFastReview
+ * clears it after exchange verification + funding reconciliation);
+ * gating only on FAST_ENTRY_REVIEW / pending targets stranded
+ * DEADZONE_*_REVIEW and other review locks with START disabled forever.
+ * Drawdown/anchor locks never enter here. A pending funding transfer
+ * does not block entry: START reconciles it before any selection/trade. */
+internal fun canStartOrRecover(active:Boolean,locked:Boolean,reason:String,
+                               uncertain:Boolean,hasPendingReview:Boolean,
+                               hasRecoveryTarget:Boolean):Boolean =
+    !active && ((!locked&&!uncertain)||hasPendingReview||hasRecoveryTarget||
+        (locked&&KalshiLedgerRules.unlockableReviewReason(reason)&&!uncertain))
+
 /** Fingerprint-locked controls; the Kalshi private key stays in Vercel. */
 class KalshiTradingDashboardActivity:AppCompatActivity() {
     private val bg=Color.rgb(5,7,12)
@@ -58,7 +76,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private lateinit var stopButton:Button
     private var checkingBalance=false
     private var authorizingStart=false
-    private var startRequestId=0
+    @Volatile private var startRequestId=0
+    @Volatile private var stopGeneration=0
     private val ledger by lazy {KalshiPhoneLedger(this)}
     private val permission=registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
     private val csvSavePicker=registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
@@ -115,6 +134,11 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             setPadding(dp(20),dp(12),dp(20),dp(12))
         }
         setContentView(root)
+        // Arm the 7 PM ET daily summary and catch up a missed one
+        // (once per ET day, deduped in the ledger).
+        TradingNotifications.scheduleDailySummary(this)
+        Thread({runCatching{TradingNotifications.maybeShowDailySummary(this,ledger)}},
+            "KalshiDailySummaryCatchUp").start()
         locked()
         handler.postDelayed({if(!isFinishing) unlock()},350)
     }
@@ -129,6 +153,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun locked(message:String="Unlock Kalshi Trader with your fingerprint") {
         unlocked=false
         handler.removeCallbacks(refreshTimer)
+        handler.removeCallbacks(runtimeTimer)
         root.removeAllViews()
         root.gravity=Gravity.CENTER
         root.addView(label("KALSHI",28f))
@@ -141,22 +166,31 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     private fun unlock(){
         if(unlocked||prompting||isFinishing)return
+        authenticate(
+            onSuccess={unlocked=true;dashboard()},
+            onUnavailable={locked("Enroll a strong fingerprint in Android Settings.")},
+            onError={if(!unlocked)locked("Fingerprint required. Tap UNLOCK.")})
+    }
+    /** Fresh strong fingerprint. Required to open the dashboard AND again
+     * for every START, so an already-unlocked screen left open cannot
+     * start trading on password alone. */
+    private fun authenticate(onSuccess:()->Unit,onUnavailable:()->Unit,onError:()->Unit){
+        if(prompting||isFinishing||isDestroyed)return
         if(BiometricManager.from(this).canAuthenticate(
             BiometricManager.Authenticators.BIOMETRIC_STRONG)!=BiometricManager.BIOMETRIC_SUCCESS){
-            locked("Enroll a strong fingerprint in Android Settings.")
-            return
+            onUnavailable();return
         }
         prompting=true
         BiometricPrompt(this,ContextCompat.getMainExecutor(this),
             object:BiometricPrompt.AuthenticationCallback(){
                 override fun onAuthenticationSucceeded(result:BiometricPrompt.AuthenticationResult){
                     super.onAuthenticationSucceeded(result)
-                    prompting=false;unlocked=true;dashboard()
+                    prompting=false
+                    if(!isFinishing&&!isDestroyed)onSuccess()
                 }
                 override fun onAuthenticationError(code:Int,message:CharSequence){
                     super.onAuthenticationError(code,message)
-                    prompting=false
-                    if(!unlocked)locked("Fingerprint required. Tap UNLOCK.")
+                    prompting=false;onError()
                 }
             }).authenticate(BiometricPrompt.PromptInfo.Builder()
                 .setTitle("Kalshi Trader")
@@ -182,13 +216,20 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     private fun canStartOrRecover():Boolean {
         val s=ledger.status()
-        return !s.active && ((!s.locked&&!ledger.hasUncertainOrders())||
-            ledger.pendingFastReviews().isNotEmpty()||ledger.recoveryTargets().isNotEmpty()||
-            (s.locked&&s.reason.startsWith("FAST_ENTRY_REVIEW")))
+        return canStartOrRecover(s.active,s.locked,s.reason,ledger.hasUncertainOrders(),
+            ledger.pendingFastReviews().isNotEmpty(),ledger.recoveryTargets().isNotEmpty())
     }
     private fun startDirect(){
         if(!unlocked||isFinishing||authorizingStart||checkingBalance||KalshiPhoneTradingService.isWorkerRunning()||
             !canStartOrRecover())return
+        // Fingerprint + password for every START, in that order.
+        authenticate(
+            onSuccess={if(unlocked&&!authorizingStart&&
+                !KalshiPhoneTradingService.isWorkerRunning()&&canStartOrRecover())passwordDialog()},
+            onUnavailable={Toast.makeText(this,"Enroll a strong fingerprint in Android Settings.",Toast.LENGTH_LONG).show()},
+            onError={Toast.makeText(this,"Fingerprint required to start.",Toast.LENGTH_LONG).show()})
+    }
+    private fun passwordDialog(){
         val field=EditText(this).apply{
             inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             hint="Trading password";isSingleLine=true
@@ -204,9 +245,13 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                     val api=KalshiPhoneApi(this)
                     val attempt=runCatching{
                         api.authorizeStart(password)
+                        // STOP/cancel during authorization aborts before any
+                        // further API call or ledger write.
+                        check(request==startRequestId){"TRADING_SESSION_CLEARED"}
                         // Only reconcile if an earlier attempt actually needs it, before any new session.
                         // Normal starts do not call the recovery endpoints.
                         for(ticker in ledger.pendingFastReviews()){
+                            check(request==startRequestId){"TRADING_SESSION_CLEARED"}
                             val review=api.reviewFastClaim(ticker)
                             when(review.getString("state")){
                                 "NO_FILL"->ledger.confirmFastNoOrder(ticker)
@@ -215,9 +260,42 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                             }
                         }
                         for(t in ledger.recoveryTargets()){
-                            ledger.recordRecovered(t,api.recoverSettledEntry(t.ticker,t.orderId,t.side))
+                            check(request==startRequestId){"TRADING_SESSION_CLEARED"}
+                            val recovered=api.recoverSettledEntry(t.ticker,t.orderId,t.side)
+                            check(request==startRequestId){"TRADING_SESSION_CLEARED"}
+                            ledger.recordRecovered(t,recovered)
+                            // Market finalized late (e.g. left open at STOP):
+                            // its one net notification, labeled recovered.
+                            // settledAt is the server settlement time.
+                            TradingNotifications.showMarketNet(this,ledger,t.ticker,
+                                recovered.settledAt,recovered=true)
                         }
+                        // Funding left pending by STOP reconciles here,
+                        // before balance/selection and before any trade:
+                        // complete/failed clears the journal, unknown/
+                        // pending blocks START (retry later; the transfer
+                        // is never repeated). Worker/claim gates also
+                        // refuse buys while funding is pending.
+                        ledger.fundingPending()?.let{pending->
+                            check(request==startRequestId){"TRADING_SESSION_CLEARED"}
+                            val status=api.patternFundingStatus(pending.clientId)
+                            check(request==startRequestId){"TRADING_SESSION_CLEARED"}
+                            require(status.getString("clientId")==pending.clientId)
+                            when(val state=status.getString("state")){
+                                "complete","failed"->{
+                                    require(status.getInt("source")==pending.source&&
+                                        status.getInt("destination")==pending.destination&&
+                                        status.getLong("amountCents")==pending.amountCents)
+                                    ledger.clearFundingPending(pending,state)
+                                    ledger.log("FUNDING_RECONCILED_AT_START",
+                                        "clientId=${pending.clientId} state=$state amountCents=${pending.amountCents}")
+                                }
+                                else->error("HTTP_409_FUNDING_PENDING_RECONCILE")
+                            }
+                        }
+                        check(request==startRequestId){"TRADING_SESSION_CLEARED"}
                         val funds=api.balance()
+                        check(request==startRequestId){"TRADING_SESSION_CLEARED"}
                         ledger.connectionVerified(funds)
                         ledger.unlockVerifiedFastReview()
                         if(ledger.hasUncertainOrders()||ledger.status().locked||ledger.fundingPending()!=null)
@@ -225,14 +303,13 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                         funds
                     }
                     runOnUiThread{
-                        if(request!=startRequestId||isFinishing||!unlocked){
+                        if(request!=startRequestId||isFinishing||isDestroyed||!unlocked){
                             if(!KalshiPhoneTradingService.isWorkerRunning())api.clearSession()
                             return@runOnUiThread
                         }
                         if(attempt.isSuccess)chooseBudget(attempt.getOrThrow(),request)
                         else{
-                            val error=attempt.exceptionOrNull()?.message.orEmpty()
-                            val safe=error.takeIf{Regex("^HTTP_[0-9]{3}_[A-Z0-9_]{1,120}$").matches(it)}?:"AUTH_OR_BALANCE_FAILED"
+                            val safe=KalshiApiErrors.safeCode(attempt.exceptionOrNull()?.message)
                             ledger.log("START_AUTH_FAILED",safe)
                             cancelStart()
                             Toast.makeText(this,"Start blocked: $safe",Toast.LENGTH_LONG).show()
@@ -245,7 +322,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val maximum=minOf(funds.cashCents,funds.equityCents)
         if(maximum<=0L){ledger.log("START_REJECTED","NO_AVAILABLE_FUNDS");cancelStart();return}
         fun startWith(cents:Long,percent:Int){
-            if(request!=startRequestId||!authorizingStart||isFinishing)return
+            if(request!=startRequestId||!authorizingStart||isFinishing||isDestroyed)return
             val saved=runCatching{require(cents in 1L..maximum);ledger.saveLiveSettings(cents,percent)}
             if(saved.isFailure){
                 ledger.log("START_REJECTED","INVALID_BUDGET_OR_UNRESOLVED_POSITION")
@@ -294,14 +371,22 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     private fun refreshKalshi(showToast:Boolean=true) {
         if(!unlocked || checkingBalance || authorizingStart) return
+        // Balance is authenticated: before START (or after STOP/expiry)
+        // there is no session, so do not call it — show last known equity
+        // labelled as such instead of failing/overwriting the status.
+        if(!KalshiPhoneApi(this).hasSession()){refresh();return}
         checkingBalance=true
+        val generation=stopGeneration
         refresh()
         Thread {
             val result=runCatching {
                 val network=KalshiPhoneApi(this)
-                ledger.connectionVerified(network.balance())
+                val funds=network.balance()
+                // A refresh landing after STOP must not overwrite the
+                // user's stop status with CONNECTED/failed.
+                if(generation==stopGeneration)ledger.connectionVerified(funds)
             }
-            if(result.isFailure) {
+            if(result.isFailure&&generation==stopGeneration) {
                 val detail=result.exceptionOrNull()?.message.orEmpty()
                     .replace(Regex("[^A-Za-z0-9_]"),"_").take(100).ifBlank{"UNKNOWN_ERROR"}
                 if(ledger.status().active) ledger.log("REFRESH_FAILED",detail)
@@ -318,7 +403,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }.start()
     }
 
-    private fun balanceTooLow():Boolean=ledger.status().active&&ledger.dailyStake()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
+    private fun balanceTooLow():Boolean=isBalanceTooLow(ledger.status().active,ledger.dailyStake())
     private fun copyLogs(){
         val summary="Kalshi Trader\nStatus: "+(if(balanceTooLow())"BALANCE TOO LOW" else ledger.status().reason)+"\n"+runtime.text+"\nTrading balance: "+money(ledger.liveBalance())+"\n\n"+ledger.recentEvents(true).take(180_000)
         val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -404,6 +489,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         startButton=button("START"){startDirect()}
         stopButton=button("STOP"){
             startRequestId++
+            stopGeneration++
             authorizingStart=false
             // STOP is complete and immediate: discard session + reset
             // selection now, even with a position left open (record kept).
@@ -431,16 +517,22 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun refresh(){
         if(!unlocked||!::balance.isInitialized)return
         val worker=KalshiPhoneTradingService.isWorkerRunning()
-        if(!worker&&ledger.status().active)ledger.stop("TRADING_PROCESS_INTERRUPTED")
+        if(!worker&&ledger.status().active){
+            // Worker vanished while ledger says active: complete-stop
+            // semantics, session and selection forgotten.
+            ledger.stop("TRADING_PROCESS_INTERRUPTED")
+            KalshiPhoneApi(this).clearSession()
+            ledger.resetSessionSelectionIfFlat()
+        }
         val s=ledger.status()
-        val balanceTooLow=s.active&&ledger.dailyStake()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
+        val balanceTooLow=isBalanceTooLow(s.active,ledger.dailyStake())
         val cutoff=ledger.dailyCutoffReason()
         val reason=when{
             authorizingStart->"AUTHORIZING / SELECTING BALANCE"
             s.locked->"SAFETY LOCK · ${s.reason}"
             !s.active&&worker->"STOPPING"
-            s.active&&cutoff!=null->"PAUSED · $cutoff · RESETS MIDNIGHT ET"
             balanceTooLow->"STAKE TOO SMALL · "+money(ledger.dailyStake())+" < "+money(KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)+" MIN · RAISE % OR AMOUNT · NOT TRADING"
+            s.active&&cutoff!=null->"PAUSED · $cutoff · RESETS MIDNIGHT ET"
             s.active&&KalshiPhoneApi.inRateLimitCooldown()->"API COOLDOWN"
             s.active&&!worker->"WORKER NOT RUNNING"
             s.active&&s.reason!="TRADING_ACTIVE"->s.reason
@@ -453,7 +545,12 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state.text=(if(balanceTooLow)"BALANCE TOO LOW" else if(on)"TRADING ON" else "TRADING OFF")+(if(reason.isBlank())"" else "\n$reason")
         state.setTextColor(if(on)green else if(s.locked||balanceTooLow)red else muted)
         val selected=ledger.liveBalance()
-        balanceTitle.text=if(selected>0L)"TRADING BALANCE" else "ACCOUNT BALANCE"
+        balanceTitle.text=when{
+            selected>0L->"TRADING BALANCE"
+            KalshiPhoneApi(this).hasSession()->"ACCOUNT BALANCE"
+            s.equity!=null->"ACCOUNT BALANCE (LAST KNOWN · START TO REFRESH)"
+            else->"ACCOUNT BALANCE (START TO LOAD)"
+        }
         balance.text=if(selected>0L)money(selected) else s.equity?.let{money(it)}?:"—"
         startButton.isEnabled=!worker&&!authorizingStart&&!checkingBalance&&canStartOrRecover()
         stopButton.isEnabled=true

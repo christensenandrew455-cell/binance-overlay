@@ -128,7 +128,7 @@ class KalshiOvernightBacktestService:Service(){
         try{
             wake=getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"Kalshi:OvernightBacktest")
-                .apply{setReferenceCounted(false);acquire()}
+                .apply{setReferenceCounted(false);acquire(12*60*60*1000L)} // bounded: never hold forever if the worker wedges
         }catch(_:Exception){wake=null}
         Thread({
             var phase="initialization"

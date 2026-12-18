@@ -10,9 +10,8 @@ copy your logs first.
 The Kalshi connection needs `KALSHI_API_ID` and `KALSHI_API_KEY` in Vercel.
 To authorize **live trading**, set a third Production environment variable named
 exactly `PASSWORD` (UPPERCASE). Its value may be any nonempty length; choose
-a hard-to-guess value. There is no old owner access code. For the separate
-100-night Binance backtest, configure a read-only Binance.US key as
-`BINANCE_API_KEY` in Vercel Production; never put it in the APK.
+a hard-to-guess value. There is no old owner access code. No Binance API
+key is used by the current app or bridge; do not configure one.
 After deployment, tapping **START** on Android prompts for this password **every
 time**, then requests a signed, expiring 8-hour trading session from the server.
 Wrong passwords never start trading. The Android app keeps fingerprint unlock;
@@ -31,10 +30,16 @@ before selling at 40c on the way down; never passes it, sell at 35c.
 After a 40c guard sell the buy mark is 45c; dipping past 35c while flat
 resets it to 40c; after buying at 45c the sell point resets to 40c.
 START asks full/custom balance, then percent per trade (1/2/5/10, 2%
-pre-selected). STOP forgets the custom selection. Requires
-`KALSHI_DAILY_BTC_ENABLED=true` in Vercel Production plus matching APK.
+pre-selected). STOP forgets the custom selection. Requires both
+`KALSHI_DAILY_BTC_ENABLED=true` and `KALSHI_PATTERN_LIVE_ENABLED=true`
+in Vercel Production plus matching APK.
 
 ---
+
+> **Historical sections below.** The current APK has no BACKTEST or ALERTS
+> button (dashboard is START/STOP/COPY LOGS only) and the backtest/alert
+> code paths are unreachable. The sections below describe removed UI and
+> are kept as research history, not current instructions.
 
 ## Full-day Binance quarter-minute chart backtest
 

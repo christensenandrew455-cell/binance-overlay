@@ -60,8 +60,12 @@ internal object KalshiPatternCatalog {
         init { require(yesBid>=BigDecimal.ZERO && yesBid<=yesAsk && yesAsk<=BigDecimal(100)) }
         fun band():Int= yesBid.add(yesAsk).divide(BigDecimal(2)).add(BigDecimal(5))
             .divide(BigDecimal(10),0,RoundingMode.FLOOR).toInt()*10
-        fun bid(side:String)=if(side=="YES") yesBid else HUNDRED.subtract(yesAsk)
-        fun ask(side:String)=if(side=="YES") yesAsk else HUNDRED.subtract(yesBid)
+        // NO bid = 100 - YES ask; NO ask = 100 - YES bid. An unknown side
+        // must fail loudly, never silently invert to NO.
+        fun bid(side:String):BigDecimal{require(side=="YES"||side=="NO"){"INVALID_SIDE $side"}
+            return if(side=="YES") yesBid else HUNDRED.subtract(yesAsk)}
+        fun ask(side:String):BigDecimal{require(side=="YES"||side=="NO"){"INVALID_SIDE $side"}
+            return if(side=="YES") yesAsk else HUNDRED.subtract(yesBid)}
     }
     /** Only samples observed at the minute boundary (up to 2s later), no backfill,
      * no mixing market tickers, no future observations. Missing samples skip the rule.

@@ -54,3 +54,14 @@ test("missing timestamps never produce signed evidence",()=>{
  const close=1000000,c={ticker:btc,closeTime:new Date(close).toISOString(),exchangeIndex:0};
  assert.throws(()=>sampleFor(c,{yes:null,no:"0.20"},close-50000,undefined,"id",1),/MISSING_EXCHANGE_TIMESTAMP/);
 });
+test("crossed, locked and out-of-range books are never signed",()=>{
+ const close=Date.parse("2026-12-05T00:15:00Z");
+ const c={ticker:btc,closeTime:new Date(close).toISOString(),exchangeIndex:0};
+ const at=close-50000;
+ assert.equal(sampleFor(c,{yes:"0.4000",no:"0.6000"},at,at,"id",1),null); // locked
+ assert.equal(sampleFor(c,{yes:"0.4000",no:"0.5000"},at,at,"id",2),null); // crossed
+ assert.equal(sampleFor(c,{yes:"1.0000",no:null},at,at,"id",3),null);
+ assert.equal(sampleFor(c,{yes:null,no:"1.0000"},at,at,"id",4),null);
+ assert.equal(sampleFor(c,{yes:"0.0000",no:null},at,at,"id",5),null);
+ assert.ok(sampleFor(c,{yes:"0.4100",no:"0.6000"},at,at,"id",6));
+});

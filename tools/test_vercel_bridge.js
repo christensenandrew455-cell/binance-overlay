@@ -14,6 +14,11 @@ async function call(body = {}, method = "POST", headers = {}, query = {}) {
   return out;
 }
 
+async function authHeaders() {
+  const login=await call({action:"start_session",password:process.env.PASSWORD});
+  assert.equal(login.statusCode,200);
+  return {authorization:"Bearer "+login.body.sessionToken};
+}
 function withCreds(fn) {
   const orig={id:process.env.KALSHI_API_ID,key:process.env.KALSHI_API_KEY,
     owner:process.env.KALSHI_OWNER_ACCESS_CODE,
@@ -28,7 +33,7 @@ function withCreds(fn) {
   });
 }
 
-test("Only Kalshi ID and key are required for live balance",()=>withCreds(async()=>{
+test("Live balance requires a password session; only Kalshi ID and key are required upstream",()=>withCreds(async()=>{
   const {privateKey}=crypto.generateKeyPairSync("rsa",{modulusLength:2048});
   delete process.env.KALSHI_OWNER_ACCESS_CODE;
   delete process.env.BINANCE_API_KEY;
@@ -39,11 +44,16 @@ test("Only Kalshi ID and key are required for live balance",()=>withCreds(async(
     assert.equal(request.headers["KALSHI-ACCESS-KEY"],"test-id");
     return {ok:true,json:async()=>({balance:15300,portfolio_value:1000})};
   };
-  const response=await call({action:"balance"});
+  process.env.PASSWORD="balance-test-password";
+  const unauthenticated=await call({action:"balance"});
+  assert.equal(unauthenticated.statusCode,403);
+  assert.equal(unauthenticated.body.error,"TRADING_PASSWORD_REQUIRED");
+  const auth=await authHeaders();
+  const response=await call({action:"balance"},"POST",auth);
   assert.equal(response.statusCode,200);
   assert.deepEqual(response.body,{equityCents:16300,cashCents:15300});
   delete process.env.KALSHI_API_KEY;
-  const missing=await call({action:"balance"});
+  const missing=await call({action:"balance"},"POST",auth);
   assert.equal(missing.statusCode,503);
   assert.equal(missing.body.error,"KALSHI_NOT_CONFIGURED");
 }));
@@ -54,14 +64,16 @@ test("Kalshi key formats and invalid key error",()=>withCreds(async()=>{
   const der=privateKey.export({format:"der",type:"pkcs8"}).toString("base64");
   process.env.KALSHI_API_ID="test-key";
   global.fetch=async()=>({ok:true,json:async()=>({balance:12000,portfolio_value:0})});
+  process.env.PASSWORD="balance-test-password";
+  const auth=await authHeaders();
   for(const variant of [pem,JSON.stringify(pem),pem.replace(/\n/g,"\\n"),der, "\'"+pem+"\'", Buffer.from(pem).toString("base64"), der.match(/.{1,64}/g).join("\n"), Buffer.from(der,"base64").toString("base64url")]){
     process.env.KALSHI_API_KEY=variant;
-    const r=await call({action:"balance"});
+    const r=await call({action:"balance"},"POST",auth);
     assert.equal(r.statusCode,200);
     assert.equal(r.body.equityCents,12000);
   }
   process.env.KALSHI_API_KEY="not a private key";
-  const failed=await call({action:"balance"});
+  const failed=await call({action:"balance"},"POST",auth);
   assert.equal(failed.statusCode,503);
   assert.equal(failed.body.error,"KALSHI_PRIVATE_KEY_FORMAT_INVALID");
 }));
@@ -74,11 +86,14 @@ test("Missing password leaves Kalshi read access working and blocks all live ord
   assert.equal(caps.statusCode,200);
   assert.equal(caps.body.tradingEnabled,false);
   assert.equal(caps.body.reason,"PASSWORD_NOT_CONFIGURED");
+  // authenticate() no longer probes PASSWORD config first (that leaked
+  // server configuration to unauthenticated callers): a missing session
+  // is a plain 403, and no order/fill request reaches Kalshi either way.
   const order=await call({action:"order",ticker:"KXBTC15M-26NOV281200-00",outcome:"YES",count:3});
-  assert.equal(order.statusCode,503);
-  assert.equal(order.body.error,"PASSWORD_NOT_CONFIGURED");
+  assert.equal(order.statusCode,403);
+  assert.equal(order.body.error,"TRADING_PASSWORD_REQUIRED");
   const fills=await call({action:"fills",orderId:"some-order-id"});
-  assert.equal(fills.statusCode,503);
+  assert.equal(fills.statusCode,403);
   assert.equal(requests,0);
 }));
 
@@ -192,7 +207,8 @@ test("Kalshi 429 returns a rate-limit error",()=>withCreds(async()=>{
   process.env.KALSHI_API_ID="test-id";
   process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
   global.fetch=async()=>({ok:false,status:429,headers:{get:name=>name==="X-RateLimit-Reset"?"2.35":null}});
-  const r=await call({action:"balance"});
+  process.env.PASSWORD="balance-test-password";
+  const r=await call({action:"balance"},"POST",await authHeaders());
   assert.equal(r.statusCode,429);
   assert.equal(r.body.error,"KALSHI_RATE_LIMITED");
   assert.equal(r.headers["Retry-After"],"3");
@@ -218,7 +234,7 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
       if(url.endsWith("/portfolio/balance")||url.endsWith("/portfolio/balance?exchange_index=2"))
         return {ok:true,json:async()=>({balance:21000,portfolio_value:0})};
       if(url.endsWith("/portfolio/events/orders")&&opts.method==="POST")
-        return {ok:false,status:upstream.status,json:async()=>upstream.body};
+        return {ok:false,status:upstream.status,headers:{get:name=>name==="Retry-After"?"7":null},json:async()=>upstream.body};
       throw Error("unexpected API call");
     };
     const auth={authorization:"Bearer "+login.body.sessionToken};
@@ -234,6 +250,11 @@ test("Order rejection codes are preserved, duplicate and uncertain responses are
     const unknown=await call(order,"POST",auth);
     assert.equal(unknown.statusCode,502);
     assert.equal(unknown.body.error,"KALSHI_ORDER_UNKNOWN_503_SERVICE_UNAVAILABLE");
+    upstream={status:429,body:{error:{code:"rate_limited"}}};
+    const limited=await call(order,"POST",auth);
+    assert.equal(limited.statusCode,429);
+    assert.equal(limited.body.error,"KALSHI_ORDER_REJECTED_429_RATE_LIMITED");
+    assert.equal(limited.headers["Retry-After"],"7");
     const noAuth=await call({action:"stream",ticker:order.ticker});
     assert.equal(noAuth.statusCode,403);
     assert.equal(noAuth.body.error,"TRADING_PASSWORD_REQUIRED");
@@ -318,7 +339,7 @@ test("Credential diagnostic reports only fixed categories in private runtime log
     process.env.KALSHI_API_KEY="-----BEGIN PRIVATE KEY-----\ninvalid\n";
     await call({},"GET",{}, {diagnostic:"1"});
     assert.match(logs[1],/MISSING_PEM_END/);
-    const b=await call({action:"balance"});
+    const b=await call({action:"balance"},"POST",await authHeaders());
     assert.equal(b.body.error,"KALSHI_PRIVATE_KEY_FORMAT_INVALID");
     assert.match(logs[2],/MISSING_PEM_END/);
     const bad=await call({action:"start_session",password:"test secret"});
@@ -341,7 +362,8 @@ test("Ed25519 balance requests use correct Kalshi signing algorithm and path",()
       Buffer.from(opts.headers["KALSHI-ACCESS-SIGNATURE"],"base64")));
     return {ok:true,json:async()=>({balance:12000,portfolio_value:0})};
   };
-  assert.equal((await call({action:"balance"})).statusCode,200);
+  process.env.PASSWORD="balance-test-password";
+  assert.equal((await call({action:"balance"},"POST",await authHeaders())).statusCode,200);
 }));
 
 test("Market shard cash, not aggregate cash, limits prepared and direct orders",()=>withCreds(async()=>{
@@ -402,4 +424,26 @@ test("Market shard cash, not aggregate cash, limits prepared and direct orders",
     assert.equal((await call(request,"POST",auth)).body.error,"KALSHI_MARKET_EXCHANGE_UNKNOWN");
     assert.equal(posts,1);
   }finally{global.Date=RealDate;}
+}));
+
+test("Epoch X-RateLimit-Reset does not impose an hour-long cooldown",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("ed25519");
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  process.env.PASSWORD="balance-test-password";
+  const reset=String(Math.floor(Date.now()/1000)+3);
+  global.fetch=async()=>({ok:false,status:429,headers:{get:name=>name==="X-RateLimit-Reset"?reset:null}});
+  const r=await call({action:"balance"},"POST",await authHeaders());
+  assert.equal(r.statusCode,429);
+  assert.ok(Number(r.headers["Retry-After"])<=5,r.headers["Retry-After"]);
+}));
+test("Network failure on a read is a specific 502, not a generic 500",()=>withCreds(async()=>{
+  const {privateKey}=crypto.generateKeyPairSync("ed25519");
+  process.env.KALSHI_API_ID="test-id";
+  process.env.KALSHI_API_KEY=privateKey.export({format:"pem",type:"pkcs8"});
+  process.env.PASSWORD="balance-test-password";
+  global.fetch=async()=>{throw Error("socket hang up");};
+  const r=await call({action:"balance"},"POST",await authHeaders());
+  assert.equal(r.statusCode,502);
+  assert.equal(r.body.error,"KALSHI_UPSTREAM_UNAVAILABLE");
 }));

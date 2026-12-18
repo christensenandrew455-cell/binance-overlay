@@ -5,6 +5,7 @@ const {startSession,startHistorySession,authenticate}=require("../api/device-aut
 const handler=require("../api/kalshi");
 test("passwordless history session cannot authorize trading, and trading scope cannot authorize history",async()=>{
   process.env.PASSWORD="unit-test-only";
+  process.env.KALSHI_API_KEY="test-history-key-material";
   let payload;
   const res={setHeader(){},status(code){assert.equal(code,200);return this},json(value){payload=value}};
   await handler({method:"POST",headers:{},body:{action:"history_session"}},res);
@@ -25,4 +26,24 @@ test("history bridge refuses unsafe paths and unapproved series before making up
     await handler({method:"POST",headers:{authorization:"Bearer "+token},body:{action:"history_get",path}},res);
     assert.equal(status,400,path);assert.equal(payload.error,"INVALID_HISTORY_PATH");
   }
+});
+
+test("history token is not a password oracle and orders session lasts 8h",()=>{
+  process.env.PASSWORD="correct horse battery staple";
+  process.env.KALSHI_API_KEY="test-history-key-material";
+  const crypto=require("node:crypto");
+  const history=startHistorySession();
+  const [data,mac]=history.sessionToken.split(".");
+  // Recompute the MAC an attacker would test password guesses against if the
+  // history token were password-keyed; it must not match.
+  const guessKey=crypto.createHash("sha256")
+    .update("kalshi-start-session-v1\0").update(process.env.PASSWORD,"utf8").digest();
+  const guessMac=crypto.createHmac("sha256",guessKey).update(data).digest("base64url");
+  assert.notEqual(mac,guessMac);
+  const trade=startSession({password:process.env.PASSWORD});
+  const hours=(trade.expiresAt-Date.now())/3600000;
+  assert.ok(hours>7.9&&hours<=8,"orders session must expire within 8h, got "+hours);
+  // History scope fails closed without server key material.
+  delete process.env.KALSHI_API_KEY;
+  assert.throws(()=>startHistorySession(),/HISTORY_NOT_CONFIGURED/);
 });

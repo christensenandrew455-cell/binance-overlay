@@ -30,8 +30,11 @@ internal object KalshiDeadZoneStrategy {
     private val zone = ZoneId.of("America/New_York")
     fun day(now: Instant = Instant.now()) = now.atZone(zone).toLocalDate().toString()
     fun percentStake(balance: Long, percent: Int = DEFAULT_PERCENT): Long {
-        require(balance in 0L..9_007_199_254_740_991L && percent in PERCENTS)
-        val cents = balance.coerceAtLeast(0L)
+        require(percent in PERCENTS)
+        // A non-positive balance stakes 0 (cannot trade); never throw inside
+        // settlement/heartbeat accounting and strand a settled position.
+        if (balance <= 0L) return 0L
+        val cents = balance.coerceAtMost(9_007_199_254_740_991L)
         return (cents / 100L * percent + (cents % 100L) * percent / 100L)
             .coerceAtMost(MIN_BUDGET_CENTS * MAX_CONTRACTS)
     }
@@ -54,6 +57,14 @@ internal object KalshiDeadZoneStrategy {
     }
 
     enum class Signal { NONE, BUY, SELL_GUARD, SELL_LOWER }
+
+    // Sell retries are level-triggered (see State.observe) so pace actual
+    // order attempts: at most one per second, and never past the server's
+    // attempt bound (attempt>1000 is rejected as an invalid exit, which the
+    // worker would otherwise treat as an uncertain exit and force-stop).
+    const val SELL_RETRY_MS = 1000L
+    const val MAX_SELL_ATTEMPTS = 1000
+    fun sellRetryDue(nextAttemptAt: Long, now: Long): Boolean = now >= nextAttemptAt
 
     /** Pure per-market state machine. Prices are executable ask (buy/hit)
      * and bid (guard/sell) for the traded side, in cents. */
@@ -80,12 +91,18 @@ internal object KalshiDeadZoneStrategy {
             }
             val ask = q.ask(s); val bid = q.bid(s)
             val pAsk = if (s == "YES") prevAskYes else prevAskNo
-            val pBid = prevBid
             prevAskYes = askYes; prevAskNo = askNo; prevBid = bid
             if (holding) {
                 if (bid >= GUARD) guardPassed = true
+                // Level-triggered, not edge-triggered: if a guard sell is
+                // rejected, no-fills, or only partially fills while the bid
+                // stays at/below 40, the sell must be retried on the next
+                // quote instead of waiting for a fresh cross down through
+                // 40 (or a fall to 35). A gap straight through 40 to <=35
+                // after passing the guard is still a guard sell, so the
+                // next buy mark is 45 (a flat dip to <=35 then resets it).
+                if (guardPassed && bid <= BUY) return Signal.SELL_GUARD
                 if (bid <= LOWER) return Signal.SELL_LOWER
-                if (guardPassed && pBid != null && pBid > BUY && bid <= BUY) return Signal.SELL_GUARD
                 return Signal.NONE
             }
             if (bid <= LOWER) buyMark = 40
@@ -93,7 +110,13 @@ internal object KalshiDeadZoneStrategy {
             return if (pAsk != null && pAsk < mark && ask >= mark && ask <= mark + BigDecimal(2))
                 Signal.BUY else Signal.NONE
         }
-        fun onBuyFilled() { holding = true; guardPassed = buyMark == 45 }
+        fun onBuyFilled() {
+            // Idempotent: the worker calls this from fill accounting, which
+            // may complete after the buy call returns. A repeat call must
+            // not clear a guard that already passed.
+            if (holding) return
+            holding = true; guardPassed = buyMark == 45
+        }
         fun onBuyNoFill() { /* stay flat; prev prices already advanced, needs a fresh cross */ }
         fun onSold(reason: Signal) {
             holding = false; guardPassed = false

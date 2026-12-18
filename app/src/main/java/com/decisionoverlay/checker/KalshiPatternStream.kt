@@ -29,11 +29,19 @@ internal class KalshiPatternStream(
         private set
     @Volatile var ready=0
         private set
+    // Explicit close (STOP/cancel) discards queued frames; a natural end
+    // (285s rotation, market close) must not discard frames already
+    // received but not yet consumed by the worker.
+    @Volatile private var discard=false
     private val reader=Thread({
         try{
             call.execute().use{response->
                 if(!response.isSuccessful){
                     val remote=runCatching{JSONObject(response.peekBody(4096).string()).optString("error")}.getOrNull()
+                    // A stream 429 seals the shared cooldown: REST and
+                    // urgent order paths pause too, not just this stream.
+                    if(KalshiApiErrors.isRateLimited(response.code,remote))
+                        KalshiPhoneApi.noteRateLimited(response.header("Retry-After"))
                     val code=remote?.takeIf{Regex("^[A-Z0-9_]{1,80}$").matches(it)}?:"NON_JSON_RESPONSE"
                     error("STREAM_HTTP_${response.code}_$code")
                 }
@@ -46,7 +54,8 @@ internal class KalshiPatternStream(
                     val last=lastDiagnostic
                     if(last==null||elapsed-last>=30_000L){
                         lastDiagnostic=elapsed
-                        onDiagnostic("kind=$kind serverAt=$at exchangeAt=$exchangeAt phoneAt=${System.currentTimeMillis()} relayAgeMs=${KalshiServerClock.nowMs()-at} ${KalshiServerClock.diagnostic()}")
+                        // A logging/recorder failure must never kill the quote stream.
+                        runCatching{onDiagnostic("kind=$kind serverAt=$at exchangeAt=$exchangeAt phoneAt=${System.currentTimeMillis()} relayAgeMs=${KalshiServerClock.nowMs()-at} ${KalshiServerClock.diagnostic()}")}
                     }
                 }
                 while(!closed&&!source.exhausted()){
@@ -61,7 +70,12 @@ internal class KalshiPatternStream(
                         "fast_result","fast_idle","fast_unknown","fast_cycle"->synchronized(evaluationLock){
                             if(!closed)onFastEvent(frame)
                         }
-                        "end"->error(frame.optString("reason","STREAM_END"))
+                        "end"->{
+                            val reason=frame.optString("reason","STREAM_END")
+                            if(KalshiApiErrors.isRateLimitedMessage(reason))
+                                KalshiPhoneApi.noteRateLimited()
+                            error(reason)
+                        }
                         "quote","unavailable"->{
                             val seq=frame.getLong("seq")
                             require(seq==lastSeq+1){"RELAY_SEQUENCE_GAP"}
@@ -88,8 +102,9 @@ internal class KalshiPatternStream(
                             }
                             synchronized(evaluationLock){
                                 if(closed)return@use
-                                val received=Frame(ticker,sample,at,connection,seq,j?.optLong("exchangeAt"),System.currentTimeMillis(),evaluating)
-                                onFrame(received,market.close.toEpochMilli())
+                                val received=Frame(ticker,sample,at,connection,seq,j?.takeIf{it.has("exchangeAt")}?.getLong("exchangeAt"),System.currentTimeMillis(),evaluating)
+                                // Recorder (trace) failure must not interrupt trading quotes.
+                                runCatching{onFrame(received,market.close.toEpochMilli())}
                                 // Repeated best prices are audit observations, not new phone entry decisions.
                                 if(evaluating&&!frame.optBoolean("auditOnly",false)&&!queue.offer(received))error("STREAM_OVERFLOW")
                             }
@@ -100,15 +115,18 @@ internal class KalshiPatternStream(
             }
         }catch(e:Exception){
             if(!closed)failure=e.message?.takeIf{Regex("^[A-Z0-9_]{1,120}$").matches(it)}?:"STREAM_DISCONNECTED"
-        }finally{close()}
+        }finally{synchronized(evaluationLock){closed=true}}
     },"KalshiPatternStreamReader").apply{isDaemon=true;start()}
     fun next(waitMs:Long):Frame?{
-        if(closed)return null
-        val frame=queue.poll(waitMs,TimeUnit.MILLISECONDS)
-        return if(closed)null else frame
+        if(discard)return null
+        // Drain frames received before a natural end/rotation; only an
+        // explicit close discards them. Callers replacing a closed stream
+        // should drain it first or those frames are still lost.
+        val frame=queue.poll(if(closed)0L else waitMs,TimeUnit.MILLISECONDS)
+        return if(discard)null else frame
     }
     override fun close(){
-        synchronized(evaluationLock){closed=true;queue.clear()}
+        synchronized(evaluationLock){discard=true;closed=true;queue.clear()}
         call.cancel()
     }
 }

@@ -21,3 +21,29 @@ test("positive fills or incomplete history never clear the lock",async()=>{
  await assert.rejects(reviewFastClaim(fake([],"next"),ticker,now),/HISTORY_INCOMPLETE/);
  await assert.rejects(reviewFastClaim(fake([],"",[{position_fp:"1.00"}]),ticker,now),/OPEN_POSITION/);
 });
+const dzId=cycle=>crypto.createHash("sha256").update(`deadzone-entry:${ticker}:${cycle}`).digest("hex").slice(0,32);
+const dzOrder=(cycle,fill,side="ask")=>({ticker,client_order_id:dzId(cycle),status:"executed",
+ remaining_count_fp:"0.00",fill_count_fp:fill,order_id:"dz-order-"+cycle,book_side:side});
+test("filled dead-zone buy lost before receipt is ORDER_EXISTS, never NO_FILL",async()=>{
+ // ask = NO side. A rule-95 claim routes here; searching only
+ // pattern-entry:<ticker> used to declare this NO_FILL.
+ assert.deepEqual(await reviewFastClaim(fake([dzOrder(1,"2.00")]),ticker,now),
+  {ticker,state:"ORDER_EXISTS",orderId:"dz-order-1",side:"NO"});
+ assert.deepEqual(await reviewFastClaim(fake([dzOrder(3,"1.00","bid")]),ticker,now),
+  {ticker,state:"ORDER_EXISTS",orderId:"dz-order-3",side:"YES"});
+});
+test("dead-zone zero fills clear, earliest filled cycle is attached",async()=>{
+ assert.equal((await reviewFastClaim(fake([dzOrder(1,"0.00"),dzOrder(2,"0.00")]),ticker,now)).state,"NO_FILL");
+ // Later cycles filled too: attach the earliest filled cycle as the
+ // recovery anchor (recovery aggregates all cycles by client id).
+ const r=await reviewFastClaim(fake([dzOrder(2,"1.00"),dzOrder(1,"0.00"),dzOrder(5,"1.00")]),ticker,now);
+ assert.equal(r.state,"ORDER_EXISTS");assert.equal(r.orderId,"dz-order-2");assert.equal(r.side,"NO");
+});
+test("dead-zone review rejects unresolved, duplicate, and mixed-side orders",async()=>{
+ await assert.rejects(reviewFastClaim(fake([{...dzOrder(1,"1.00"),status:"resting"}]),ticker,now),/ORDER_UNRESOLVED/);
+ await assert.rejects(reviewFastClaim(fake([dzOrder(1,"1.00"),dzOrder(1,"1.00")]),ticker,now),/HISTORY_INCOMPLETE/);
+ await assert.rejects(reviewFastClaim(fake([dzOrder(1,"1.00","bid"),dzOrder(2,"1.00","ask")]),ticker,now),/HISTORY_MISMATCH/);
+ // Unrelated orders on the ticker do not block a clean NO_FILL.
+ const other={ticker,client_order_id:"f".repeat(32),status:"executed",remaining_count_fp:"0.00",fill_count_fp:"1.00",order_id:"other-123",book_side:"bid"};
+ assert.equal((await reviewFastClaim(fake([other]),ticker,now)).state,"NO_FILL");
+});

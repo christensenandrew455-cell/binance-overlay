@@ -1,6 +1,6 @@
 // Kalshi-only Vercel bridge. Private API credentials remain server-side.
-// Public compatibility bridge: read-only actions are available without a password.
-// Real-money orders and fill history require a password-authorized Start session.
+// Public compatibility bridge: public market reads need no password.
+// Balance, real-money orders and fill history require a password-authorized Start session.
 const crypto = require("node:crypto");
 const {validEntryWindow}=require("../lib/kalshi-range-schedule");
 const {startSession,startHistorySession,authenticate} = require("./device-auth");
@@ -162,17 +162,26 @@ async function kalshi(method,path,body,history=false) {
       padding:crypto.constants.RSA_PKCS1_PSS_PADDING,saltLength:32
     }:{})
   }).toString("base64");
-  const response=await fetch(ORIGIN+path,{
-    method,
-    headers:{
-      "KALSHI-ACCESS-KEY":id,
-      "KALSHI-ACCESS-TIMESTAMP":ts,
-      "KALSHI-ACCESS-SIGNATURE":signature,
-      "content-type":"application/json"
-    },
-    body:body?JSON.stringify(body):undefined,
-    signal:AbortSignal.timeout(history?25000:6500)
-  });
+  let response;
+  try{
+    response=await fetch(ORIGIN+path,{
+      method,
+      headers:{
+        "KALSHI-ACCESS-KEY":id,
+        "KALSHI-ACCESS-TIMESTAMP":ts,
+        "KALSHI-ACCESS-SIGNATURE":signature,
+        "content-type":"application/json"
+      },
+      body:body?JSON.stringify(body):undefined,
+      signal:AbortSignal.timeout(history?25000:6500)
+    });
+  }catch{
+    // Timeout/network failure: an order POST may or may not have landed,
+    // so it is unknown, never a generic 500. Reads are simply unavailable.
+    if(method==="POST" && path==="/portfolio/events/orders")
+      throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_NETWORK"),{status:502});
+    throw Object.assign(new Error("KALSHI_UPSTREAM_UNAVAILABLE"),{status:502});
+  }
   if (!response.ok) {
     // For the order POST only, expose a bounded machine-readable rejection code.
     // Never relay arbitrary upstream bodies, credentials, or headers.
@@ -193,7 +202,14 @@ async function kalshi(method,path,body,history=false) {
       } catch {}
       const definite=[400,403,404,409,410,429].includes(response.status) &&
         code!=="ORDER_ALREADY_EXISTS" && !(response.status===409 && code==="UNKNOWN");
-      if(definite) throw Object.assign(new Error("KALSHI_ORDER_REJECTED_"+response.status+"_"+code+hint),{status:response.status});
+      if(definite){
+        const rejected=Object.assign(new Error("KALSHI_ORDER_REJECTED_"+response.status+"_"+code+hint),{status:response.status});
+        if(response.status===429){
+          const retryAfter=Number(response.headers?.get?.("Retry-After"));
+          rejected.retryAfter=Math.max(2,Math.min(3600,Math.ceil(Number.isFinite(retryAfter)?retryAfter:0)));
+        }
+        throw rejected;
+      }
       throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_"+response.status+"_"+code+hint),{status:502});
     }
     if(response.status===429) {
@@ -202,12 +218,21 @@ async function kalshi(method,path,body,history=false) {
       console.warn("KALSHI_RATE_LIMIT",bucket);
       const reset=Number(response.headers?.get?.("X-RateLimit-Reset"));
       const retryAfter=Number(response.headers?.get?.("Retry-After"));
-      const delay=Math.max(Number.isFinite(reset)?reset:0,Number.isFinite(retryAfter)?retryAfter:0);
+      // X-RateLimit-Reset may be epoch seconds rather than a duration;
+      // a duration above 1e9 seconds is impossible, so convert epochs
+      // instead of imposing a capped one-hour cooldown.
+      const resetDelay=Number.isFinite(reset)?(reset>1e9?reset-Date.now()/1000:reset):0;
+      const delay=Math.max(resetDelay,Number.isFinite(retryAfter)?retryAfter:0);
       throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429,retryAfter:Math.max(2,Math.min(3600,Math.ceil(delay)))});
     }
     throw Object.assign(new Error("KALSHI_UPSTREAM_HTTP_"+response.status),{status:history?response.status:502});
   }
-  return response.json();
+  try{return await response.json();}
+  catch{
+    if(method==="POST" && path==="/portfolio/events/orders")
+      throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_INVALID_RESPONSE"),{status:502});
+    throw Object.assign(new Error("KALSHI_UPSTREAM_INVALID_RESPONSE"),{status:502});
+  }
 }
 function validateTicker(s) {
   return typeof s==="string" && /^KXBTC15M-[A-Za-z0-9-]+$/.test(s);
@@ -309,7 +334,7 @@ module.exports=async function handler(req,res){
       patternRiskVersion:"fresh-balance-v1",
       patternDiscoveryVersion:"next-market-v1",
       patternStreamVersion:"btc-full-window-recording-v2",
-      patternManagedCycleVersion:require("../lib/kalshi-deadzone").VERSION,
+      patternManagedCycleVersion:require("../lib/kalshi-deadzone").enabled()?require("../lib/kalshi-deadzone").VERSION:"deadzone-disabled",
       patternFastPreviewVersion:"server-prepared-read-only-v1",
       tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
@@ -335,7 +360,7 @@ module.exports=async function handler(req,res){
       if(!path)return reject(res,400,"INVALID_HISTORY_PATH");
       return res.status(200).json(await kalshi("GET",path,undefined,true));
     }
-    if(action==="balance") return res.status(200).json(await funds());
+    if(action==="balance"){authenticate(req);return res.status(200).json(await funds());}
     // New strategy feed, not an order permission. Existing installed clients remain compatible.
     if(action==="pattern_current_market") {
       authenticate(req);
@@ -490,6 +515,7 @@ module.exports=async function handler(req,res){
         if(body.ruleId!==dz.RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED_RULE");
         const hitPrior=readPatternProof(req,body.hitPrior,"quote"),hit=readPatternProof(req,body.hit,"quote"),
           prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
+        if(!hitPrior||!hit||!prior||!entry)return reject(res,409,"PATTERN_NOT_MATCHED_PROOF");
         const started=Date.now();
         const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});
         const record=await gateway.enter({kalshi,marketFunds:readFastFunds,hitPrior,hit,prior,entry,id:body.ruleId,mirrored:body.mirrored,markUnits:body.markUnits,cycle:body.cycle,percent:body.percent,

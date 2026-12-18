@@ -41,3 +41,29 @@ test("live 2026-12-17 regression: NO hit/cross pairs in same millisecond",()=>{
    {id:95,mirrored:true,markUnits:4000,cycle:1,percent:2}),
   {reason:"BUY_CROSS"});
 });
+test("sentinel ask, out-of-window hit and first-buy 45c mark are rejected",()=>{
+ const hitPrior=q(2400,2500,close-800000),hit=q(1900,2000,close-799000),
+  prior=q(3800,3900,close-700000),entry=q(3900,4000,close-699000);
+ const opts={id:95,mirrored:false,markUnits:4000,cycle:1,percent:2};
+ // yesAsk 10000 = no opposite bid, not an executable ask above 20c.
+ assert.deepEqual(s.evidenceWithReason(q(0,10000,close-800000),hit,prior,entry,opts),
+  {reason:"HIT_CROSS"});
+ // NO side sentinel: yesBid 0 means NO ask 10000.
+ assert.deepEqual(s.evidenceWithReason(
+  {...q(0,100,close-800000)},q(8100,8300,close-799000),
+  q(6200,6400,close-700000),q(5900,6100,close-699000),
+  {...opts,mirrored:true}),{reason:"HIT_CROSS"});
+ // Hit before the market opened / prior after close: not this market's cross.
+ assert.deepEqual(s.evidenceWithReason(q(2400,2500,close-900001),hit,prior,entry,opts),
+  {reason:"ENTRY_WINDOW"});
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,q(3800,3900,close),entry,opts),
+  {reason:"ENTRY_WINDOW"});
+ // 45c mark only after a guard sell: never cycle 1, allowed from cycle 2.
+ const p45=q(4300,4400,close-700000),e45=q(4400,4500,close-699000);
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,p45,e45,{...opts,markUnits:4500}),
+  {reason:"MARK_CYCLE"});
+ assert.ok(s.evidence(hitPrior,hit,p45,e45,{...opts,markUnits:4500,cycle:2}));
+ // Old rule ids stay rejected with a specific reason.
+ for(const id of [91,94,1,0])assert.deepEqual(
+  s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,id}),{reason:"RULE"});
+});

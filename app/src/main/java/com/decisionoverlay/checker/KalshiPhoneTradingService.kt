@@ -64,6 +64,9 @@ class KalshiPhoneTradingService : Service() {
     }
 
     private val stopped = AtomicBoolean(false)
+    // Run generation: a winding-down worker must never tear down (session,
+    // wake lock, foreground, service) a newer run that started after it.
+    private val runGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var patternWorker:KalshiPatternLiveWorker?=null
     @Volatile private var workerThread:Thread?=null
     @Volatile private var cpuLock:PowerManager.WakeLock?=null
@@ -135,6 +138,10 @@ class KalshiPhoneTradingService : Service() {
         super.onCreate()
         ledger = KalshiPhoneLedger(this)
         api = KalshiPhoneApi(this)
+        // Arm the 7 PM ET daily summary; also catch up a missed summary
+        // (e.g. app was force-stopped at 19:05) once per ET day.
+        TradingNotifications.scheduleDailySummary(this)
+        runCatching { TradingNotifications.maybeShowDailySummary(this,ledger) }
     }
 
     private fun preparingNotification(): Notification {
@@ -146,6 +153,8 @@ class KalshiPhoneTradingService : Service() {
             .setContentTitle("Kalshi connection check")
             .setContentText("Checking the signed account balance")
             .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOnlyAlertOnce(true).build()
     }
 
@@ -160,7 +169,17 @@ class KalshiPhoneTradingService : Service() {
             null -> {
                 // Never resume trading after OS/process restart without user pressing Start.
                 stopped.set(true)
+                runGeneration.incrementAndGet()
+                patternWorker?.cancelManagedConnection()
+                workerThread?.interrupt()
+                closeStream()
+                readyOrder=null
+                if(::api.isInitialized)api.clearSession()
+                cpuLock?.let{lock->if(lock.isHeld)lock.release()};cpuLock=null
+                endRuntime()
                 ledger.stop("RESTART_REQUIRES_START")
+                ledger.resetSessionSelectionIfFlat()
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -176,18 +195,32 @@ class KalshiPhoneTradingService : Service() {
                 ledger.log("STOP_REQUESTED","Complete stop: worker, streams, recorder, wake lock and session ending now; no further orders or retries.")
                 workerThread?.interrupt()
                 closeStream()
+                readyOrder=null
                 api.clearSession()
                 cpuLock?.let{lock->if(lock.isHeld)lock.release()};cpuLock=null
+                endRuntime()
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                TradingNotifications.showStopped(this,"Stopped by you")
+                // No "Stopped by you" notification: Andrew pressed STOP, he
+                // knows. Only the critical left-open-position warning stays.
                 if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
                     "Trader stopped completely with a position left open. It settles on Kalshi on its own; check it there.")
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_CONNECT, ACTION_START -> {
-                if (workerAlive.getAndSet(true)) return START_NOT_STICKY
+                if (workerAlive.getAndSet(true)) {
+                    // Already running (or still stopping): never spawn a
+                    // second worker, but startForegroundService still
+                    // requires foreground() promptly or Android kills us.
+                    foreground(if(ledger.status().active)
+                        TradingNotifications.activeNotification(this)
+                        else preparingNotification())
+                    ledger.log("START_IGNORED","worker already running or stopping; press START again once it has fully stopped")
+                    return START_NOT_STICKY
+                }
                 stopped.set(false)
+                readyOrder=null
+                val generation=runGeneration.incrementAndGet()
                 foreground(preparingNotification())
                 val command = intent?.action
                 workerThread=Thread({
@@ -195,17 +228,24 @@ class KalshiPhoneTradingService : Service() {
                     var cpuLock:PowerManager.WakeLock?=null
                     try {
                         // Validate real Kalshi connectivity before activating trading.
+                        // STOP during any of these calls ends startup at the
+                        // next check: no further API calls, no status writes
+                        // overwriting the user's stop.
                         val funds = api.balance()
+                        if(stopped.get())return@Thread
                         lastBalance=SystemClock.elapsedRealtime()
                         lastReconcile=lastBalance
                         ledger.connectionVerified(funds)
                         if(command==ACTION_CONNECT) return@Thread
                         if(command==ACTION_START) {
+                            if(stopped.get())return@Thread
                             if(!api.hasSession()) {
                                 ledger.connectionFailed("TRADING_PASSWORD_REQUIRED")
                                 return@Thread
                             }
-                            if(!api.patternLiveEnabled()) {
+                            val liveEnabled=api.patternLiveEnabled()
+                            if(stopped.get())return@Thread
+                            if(!liveEnabled) {
                                 ledger.connectionFailed("LIVE_PATTERN_EXECUTION_NOT_READY")
                                 return@Thread
                             }
@@ -233,17 +273,19 @@ class KalshiPhoneTradingService : Service() {
                         val lock=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"KalshiTrader:LiveMonitor")
                         lock.setReferenceCounted(false)
                         cpuLock=lock;this.cpuLock=lock
-                        lock.acquire()
+                        // Timeout is a leak backstop only (session is 8h);
+                        // STOP/finally release it long before this.
+                        lock.acquire(9L*3600_000L)
                         ledger.log("WAKE_LOCK","CPU monitoring lock acquired")
                         if(stopped.get())return@Thread
                         foreground(TradingNotifications.activeNotification(this))
                         ledger.log("WORKER","Dead-zone BTC worker started; percent=${ledger.selectedPercent()}% per trade; ET daily cutoffs")
                         beginRuntime()
                         val liveWorker=KalshiPatternLiveWorker(api,ledger,{stopped.get()},
-                            {reason->TradingNotifications.showPositionWarning(this,reason)}) { ticker,pnl ->
-                            val amount=BigDecimal(kotlin.math.abs(pnl)).movePointLeft(2)
-                                .setScale(2,RoundingMode.UNNECESSARY).toPlainString()
-                            TradingNotifications.showSettlement(this,(if(pnl>=0) "+" else "-")+amount,ticker.hashCode())
+                            {reason->TradingNotifications.showPositionWarning(this,reason)}) { ticker,_,closeMs ->
+                            // One notification per market at market end:
+                            // aggregate net (all cycles/fees), zero = silent.
+                            TradingNotifications.showMarketNet(this,ledger,ticker,closeMs)
                         }
                         patternWorker=liveWorker
                         if(!stopped.get())liveWorker.run()
@@ -263,8 +305,8 @@ class KalshiPhoneTradingService : Service() {
                                 "KALSHI_API_KEY_REJECTED"
                             "HTTP_502_KALSHI_UPSTREAM_HTTP_403" in message ->
                                 "KALSHI_ACCOUNT_ACCESS_DENIED"
-                            "HTTP_429_KALSHI_RATE_LIMITED" in message ||
-                                "HTTP_502_KALSHI_UPSTREAM_HTTP_429" in message ->
+                            "RATE_LIMITED" in message ||
+                                "UPSTREAM_HTTP_429" in message ->
                                 "KALSHI_RATE_LIMITED"
                             "HTTP_503_KALSHI_BALANCE_RESPONSE_INVALID" in message ->
                                 "KALSHI_BALANCE_RESPONSE_INVALID"
@@ -279,25 +321,43 @@ class KalshiPhoneTradingService : Service() {
                             else -> connectionStage+"_ERROR_"+ex.javaClass.simpleName.uppercase()
                                 .take(40)
                         }
-                        ledger.connectionFailed(reason)
+                        // A failure surfacing after STOP must not overwrite
+                        // the user's stop status.
+                        if(!stopped.get())ledger.connectionFailed(reason)
+                        else ledger.log("WORKER_ERROR_AFTER_STOP",reason)
                     } finally {
                         cpuLock?.let { lock -> if(lock.isHeld)lock.release() }
-                        this.cpuLock=null;workerThread=null
-                        patternWorker=null
+                        // Own-run resources always end here; a newer run
+                        // cannot exist yet because workerAlive only clears
+                        // below. Shared-state teardown is generation-guarded
+                        // so a superseded worker cannot clear a newer
+                        // session/selection or remove its notification.
                         endRuntime()
                         closeStream()
-                        if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
-                            "Worker ended with unresolved exposure. Check and manage it directly in Kalshi.")
-                        if(stopped.get())ledger.resetSessionSelectionIfFlat() // STOP: forget custom, ask fresh next START
-                        api.clearSession()
-                        if (ledger.status().active) {
-                            ledger.connectionFailed("TRADING_WORKER_STOPPED")
+                        readyOrder=null
+                        if(generation==runGeneration.get()){
+                            if(this.cpuLock===cpuLock)this.cpuLock=null
+                            workerThread=null
+                            patternWorker=null
+                            if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
+                                "Worker ended with unresolved exposure. Check and manage it directly in Kalshi.")
+                            // Every worker end (STOP, error, expiry) forgets
+                            // custom/percent: next START asks fresh, 2%
+                            // pre-selected. Unresolved position record and
+                            // its balance are kept by the reset itself.
+                            if(command==ACTION_START||stopped.get()){
+                                ledger.resetSessionSelectionIfFlat()
+                                api.clearSession()
+                            }
+                            if (ledger.status().active) {
+                                ledger.connectionFailed("TRADING_WORKER_STOPPED")
+                            }
+                            stopForeground(STOP_FOREGROUND_REMOVE)
                         }
                         workerAlive.set(false)
-                        // A fully active user session is sticky while worker runs;
-                        // on normal termination remove the status notification.
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
+                        // stopSelf(startId) is a no-op if a newer start
+                        // command has superseded this run.
+                        stopSelf(startId)
                     }
                 },"KalshiForegroundTrader").also{it.start()}
                 return START_NOT_STICKY
@@ -483,7 +543,7 @@ class KalshiPhoneTradingService : Service() {
             ledger.acknowledge(m.ticker,receipt.orderId)
         } catch(ex: Exception) {
             val confirmed=ex is IllegalStateException &&
-                (Regex("^HTTP_4[0-9]{2}_KALSHI_ORDER_REJECTED_[0-9]{3}_[A-Z0-9_]{1,90}$").matches(ex.message.orEmpty()) ||
+                (Regex("^HTTP_4[0-9]{2}_KALSHI_ORDER_REJECTED_[0-9]{3}_[A-Z0-9_]{1,90}( (reason|detail)=[A-Za-z0-9_.:=-]{1,120}){0,2}$").matches(ex.message.orEmpty()) ||
                     ex.message.orEmpty() in setOf("HTTP_409_OUTSIDE_TRADE_WINDOW","HTTP_409_BELOW_100_MINIMUM",
                         "HTTP_409_BUDGET_EXCEEDED","HTTP_409_PREPARED_ORDER_INVALID","HTTP_400_INVALID_ORDER","HTTP_403_TRADING_PASSWORD_REQUIRED",
                         "HTTP_403_TRADING_SESSION_INVALID","HTTP_403_TRADING_SESSION_EXPIRED"))
@@ -496,7 +556,7 @@ class KalshiPhoneTradingService : Service() {
             }
             ledger.forceStop("ORDER_UNCERTAIN: review before restarting")
             val detail=if(ex is IllegalStateException) ex.message.orEmpty().takeIf {
-                Regex("^(HTTP_[0-9]{3}_[A-Z0-9_]{1,120}|SERVER_JSON_INVALID_[0-9]{3}|TRADING_PASSWORD_REQUIRED|Unknown order status from Kalshi|Stopped after durable order claim)$").matches(it)
+                Regex("^(HTTP_[0-9]{3}_[A-Z0-9_]{1,120}( (reason|detail)=[A-Za-z0-9_.:=-]{1,120}){0,2}|SERVER_JSON_INVALID_[0-9]{3}|TRADING_PASSWORD_REQUIRED|Unknown order status from Kalshi|Stopped after durable order claim)$").matches(it)
             } else null
             ledger.log("ORDER_ERROR",ex.javaClass.simpleName + (detail?.let { ": $it" } ?: ""))
             TradingNotifications.showStopped(this,"Order uncertain. Check logs and Kalshi.")
@@ -539,11 +599,10 @@ class KalshiPhoneTradingService : Service() {
                     fee=fee.add(ffee)
                 }
                 val returned=if(result==outcome.lowercase()) count else BigDecimal.ZERO
-                val pnl=ledger.settle(ticker,cents(paid),cents(fee),cents(returned))
-                val abs=BigDecimal(kotlin.math.abs(pnl)).movePointLeft(2)
-                    .setScale(2,RoundingMode.UNNECESSARY).toPlainString()
-                TradingNotifications.showSettlement(this,(if(pnl>=0) "+" else "-")+abs,
-                    ticker.hashCode())
+                ledger.settle(ticker,cents(paid),cents(fee),cents(returned))
+                val closeMs=runCatching{Instant.parse(market.optString("close_time")).toEpochMilli()}
+                    .getOrDefault(System.currentTimeMillis())
+                TradingNotifications.showMarketNet(this,ledger,ticker,closeMs)
             } catch(ex: Exception) {
                 if(ex.message.orEmpty().contains("HTTP_429_KALSHI_RATE_LIMITED")) throw ex
                 ledger.forceStop("SETTLEMENT_REVIEW: incomplete P&L data")
@@ -556,11 +615,21 @@ class KalshiPhoneTradingService : Service() {
 
     override fun onDestroy() {
         stopped.set(true)
+        runGeneration.incrementAndGet()
         patternWorker?.cancelManagedConnection()
         workerThread?.interrupt()
         closeStream()
+        readyOrder=null
         if(::api.isInitialized)api.clearSession()
         cpuLock?.let{lock->if(lock.isHeld)lock.release()};cpuLock=null
+        endRuntime()
+        // If Android destroyed us mid-session, deactivate so an orphaned
+        // worker thread cannot keep trading; a normal STOP already set
+        // active=0 and its status reason is left untouched.
+        if(::ledger.isInitialized&&ledger.status().active){
+            ledger.stop("SERVICE_DESTROYED")
+            ledger.resetSessionSelectionIfFlat()
+        }
         super.onDestroy()
     }
 }

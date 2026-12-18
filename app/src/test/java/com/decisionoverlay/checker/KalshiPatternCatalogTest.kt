@@ -48,6 +48,15 @@ class KalshiPatternCatalogTest {
         assertFalse(has("KXZEC15M-TEST",close))
         assertFalse(has("KXBTC15M-TEST",close.plusSeconds(4*3600L)))
     }
+    @Test fun noSideInversionAndInvalidSide(){
+        val quote=q("KXBTC15M-TEST",Instant.EPOCH,"39","41")
+        assertEquals(BigDecimal(39),quote.bid("YES"))
+        assertEquals(BigDecimal(41),quote.ask("YES"))
+        assertEquals(BigDecimal(59),quote.bid("NO")) // 100 - YES ask
+        assertEquals(BigDecimal(61),quote.ask("NO")) // 100 - YES bid
+        assertThrows(IllegalArgumentException::class.java){quote.bid("yes")}
+        assertThrows(IllegalArgumentException::class.java){quote.ask("")}
+    }
     @Test fun exitUsesHeldSideAndPeak(){
         val m="KXBTC15M-TEST";val t=Instant.EPOCH
         val r=catalog.rules.single{it.id==1&&!it.mirrored}

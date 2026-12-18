@@ -13,12 +13,68 @@ import java.time.Instant
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+/** Pure helpers for API error/rate-limit/session decisions (unit-tested). */
+internal object KalshiApiErrors {
+    /** A 429 seals the cooldown; so does an upstream-429 wrapped in a
+     * 502/503 by the bridge — otherwise the phone retries straight into
+     * the exchange rate limit it was just told about. */
+    fun isRateLimited(status:Int, remoteError:String?):Boolean =
+        status==429 || remoteError?.contains("RATE_LIMITED")==true ||
+            remoteError?.contains("UPSTREAM_HTTP_429")==true
+    /** Stream failure/end-reason strings that mean the exchange (or the
+     * bridge relaying it) rate-limited us: STREAM_HTTP_429_..., BRTI_HTTP_429,
+     * HTTP_429_..., *_RATE_LIMITED. Stream readers seal the shared cooldown
+     * on these; the worker waits the full 60s before reconnecting. */
+    fun isRateLimitedMessage(message:String?):Boolean =
+        message!=null && ("429" in message || "RATE_LIMITED" in message)
+    /** Retry-After is either delta-seconds or an HTTP-date. Returns ms to
+     * wait from [nowMs], clamped to [0, 1h]; null if unparseable. */
+    fun retryAfterMs(header:String?, nowMs:Long):Long? {
+        val value=header?.trim()?.takeIf{it.isNotEmpty()} ?: return null
+        value.toLongOrNull()?.let { return it.coerceIn(0L,3600L)*1000L }
+        val at=runCatching {
+            java.time.ZonedDateTime.parse(value,
+                java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                .toInstant().toEpochMilli()
+        }.getOrNull() ?: return null
+        return (at-nowMs).coerceIn(0L,3600_000L)
+    }
+    /** Specific, log-safe error code from an exception message: keeps the
+     * HTTP code plus sanitized reason/detail suffix, drops anything else
+     * (HTML, headers, secrets) to a generic code. */
+    fun safeCode(message:String?, fallback:String="AUTH_OR_BALANCE_FAILED"):String {
+        val text=message.orEmpty()
+        if(Regex("^HTTP_[0-9]{3}_[A-Z0-9_]{1,120}( (reason|detail)=[A-Za-z0-9_.:=-]{1,120}){0,2}$").matches(text))
+            return text
+        if(text in setOf("TRADING_PASSWORD_REQUIRED","TRADING_SESSION_INVALID",
+                "TRADING_SESSION_EXPIRED","TRADING_SESSION_CLEARED",
+                "SERVER_CLOCK_SYNC_UNAVAILABLE","VERCEL_SERVER_UPDATE_PENDING",
+                "HTTP_429_KALSHI_RATE_LIMITED")) return text
+        return fallback
+    }
+    /** Server sessions last 8h; accept only a plausible expiry window so a
+     * broken/absurd expiresAt cannot silently extend authorization. */
+    fun sessionExpiryValid(expiresAt:Long, nowMs:Long):Boolean =
+        expiresAt>nowMs && expiresAt-nowMs<=8L*3600_000L+600_000L
+}
+
+/** Generation gate: clearing the session (STOP/cancel) invalidates an
+ * authorize call still in flight, so its token is discarded on return
+ * instead of being installed after the user already stopped. */
+internal class KalshiSessionGate {
+    @Volatile private var generation=0
+    fun capture():Int=generation
+    fun invalidate(){generation++}
+    fun isCurrent(captured:Int):Boolean=captured==generation
+}
+
 /** The Kalshi private key remains in Vercel; the phone sends no Kalshi credentials. */
 internal class KalshiPhoneApi(private val context: Context) {
     companion object {
         private const val API_URL = "https://binance-overlay.vercel.app/api/kalshi"
         @Volatile private var activeSession: String? = null
         @Volatile private var activeSessionExpiresAt:Long = 0L
+        private val sessionGate = KalshiSessionGate()
         // Shared by dashboard and service instances within this app process.
         private val requestLock = Any()
         private const val REQUEST_GAP_MS = 1000L
@@ -27,11 +83,23 @@ internal class KalshiPhoneApi(private val context: Context) {
         private var nextRequestAt = 0L
         @Volatile private var cooldownUntil = 0L
         fun inRateLimitCooldown(): Boolean = SystemClock.elapsedRealtime() < cooldownUntil
+        /** Seal the shared cooldown. Stream readers (pattern/BRTI/quote)
+         * must call this on a 429 frame/response so REST and urgent order
+         * paths pause too, not just the stream that saw it. */
+        internal fun noteRateLimited(retryAfterHeader:String?=null) {
+            val wait=maxOf(RATE_LIMIT_BACKOFF_MS,
+                KalshiApiErrors.retryAfterMs(retryAfterHeader,System.currentTimeMillis()) ?: 0L)
+            cooldownUntil=maxOf(cooldownUntil,SystemClock.elapsedRealtime()+wait)
+        }
     }
+    // No OkHttp-internal retries: a retry after STOP (or after a 429) must
+    // never leave the phone. App-level retries re-check stopped/cooldown.
     private val http = OkHttpClient.Builder()
         .connectTimeout(5,TimeUnit.SECONDS)
+        .writeTimeout(10,TimeUnit.SECONDS)
         .readTimeout(12,TimeUnit.SECONDS)
         .callTimeout(18,TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .followRedirects(false)
         .build()
 
@@ -61,7 +129,9 @@ internal class KalshiPhoneApi(private val context: Context) {
         val builder=Request.Builder().url(API_URL)
             .header("Accept","application/json")
             .post(raw.toRequestBody("text/plain; charset=utf-8".toMediaType()))
-        if(payload.optString("action") in setOf("order","fills","prepare_order") || payload.optString("action").startsWith("pattern_")) {
+        // balance is authenticated server-side: equity/cash must never be
+        // readable by anyone who merely knows the API URL.
+        if(payload.optString("action") in setOf("balance","order","fills","prepare_order") || payload.optString("action").startsWith("pattern_")) {
             val session=activeSession ?: error("TRADING_PASSWORD_REQUIRED")
             builder.header("Authorization","Bearer $session")
         }
@@ -70,12 +140,10 @@ internal class KalshiPhoneApi(private val context: Context) {
         return (if(urgent) orderHttp else http).newCall(request).execute().use { res ->
             val text=res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                if(res.code==429) {
-                    val retrySeconds=res.header("Retry-After")?.toLongOrNull()?.coerceIn(0L,3600L) ?: 0L
-                    cooldownUntil=maxOf(cooldownUntil,SystemClock.elapsedRealtime()+maxOf(RATE_LIMIT_BACKOFF_MS,retrySeconds*1000L))
-                }
                 val remote=runCatching {JSONObject(text)}.getOrNull()
                 val remoteError=remote?.optString("error")
+                if(KalshiApiErrors.isRateLimited(res.code,remoteError))
+                    noteRateLimited(res.header("Retry-After"))
                 // Never put remote HTML, request headers or secret values into local logs.
                 // Server reason/detail fields are fixed-category codes; log them
                 // (sanitized) so a rejection is diagnosable from phone logs alone.
@@ -89,14 +157,18 @@ internal class KalshiPhoneApi(private val context: Context) {
             }
             val result=runCatching {JSONObject(text)}
                 .getOrElse {error("SERVER_JSON_INVALID_${res.code}")}
-            if(payload.optString("action") in setOf("start_session","capabilities")&&result.has("serverTimeMs")){
-                KalshiServerClock.update(result.getLong("serverTimeMs"),clockStarted,SystemClock.elapsedRealtime())
-            }
+            // Resync the server clock from any response that carries it:
+            // the phone clock can be ~55s behind, and a long session must
+            // not ride on one anchor taken at START.
+            val serverMs=result.optLong("serverTimeMs",0L)
+            if(serverMs>0L)
+                KalshiServerClock.update(serverMs,clockStarted,SystemClock.elapsedRealtime())
             result
         }
     }
     fun quoteStream(ticker:String):KalshiQuoteStream {
         require(Regex("^KXBTC15M-[A-Za-z0-9-]+$").matches(ticker))
+        if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val token=activeSession ?: error("TRADING_PASSWORD_REQUIRED")
         // Separate long-lived response from serialized REST account requests.
         val request=Request.Builder().url(API_URL)
@@ -121,6 +193,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternLiveStream(markets:List<PatternMarket>,fastArm:String?=null,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->}):KalshiPatternStream {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker)=="BTC"})
+        if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
         val body=JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
         require(fastArm==null){"FAST_ENTRY_DISABLED"} // dead-zone: phone-side state, no server arm
@@ -135,22 +208,34 @@ internal class KalshiPhoneApi(private val context: Context) {
     data class Funds(val equityCents:Long,val cashCents:Long) {
         val dollars:String get()=BigDecimal(equityCents).movePointLeft(2).toPlainString()
     }
-    /** A new password is required for every press of START. Never save it. */
+    /** A new password is required for every press of START. Never save it.
+     * If STOP/cancel clears the session while this call is in flight, the
+     * returned token is discarded, never installed. */
     fun authorizeStart(password: String) {
         clearSession()
+        val captured=sessionGate.capture()
         val j=call(JSONObject().put("action","start_session").put("password",password))
+        if(!sessionGate.isCurrent(captured)) error("TRADING_SESSION_CLEARED")
         val token=j.getString("sessionToken")
         require(token.length in 60..2048) {"TRADING_SESSION_INVALID"}
         val expires=j.getLong("expiresAt")
-        require(expires>KalshiServerClock.nowMs()){"TRADING_SESSION_EXPIRED"}
+        val now=KalshiServerClock.nowMs()
+        if(expires<=now) error("TRADING_SESSION_EXPIRED")
+        require(KalshiApiErrors.sessionExpiryValid(expires,now)){"TRADING_SESSION_INVALID"}
+        if(!sessionGate.isCurrent(captured)) error("TRADING_SESSION_CLEARED")
         activeSessionExpiresAt=expires
         activeSession=token
     }
-    fun clearSession() { activeSession=null;activeSessionExpiresAt=0L }
+    fun clearSession() {
+        sessionGate.invalidate()
+        activeSession=null;activeSessionExpiresAt=0L
+    }
     // Never knowingly open a fresh position close to authorization expiry.
     fun canOpenNewPosition(now:Long=KalshiServerClock.nowMs()) =
         hasSession()&&activeSessionExpiresAt-now>20*60_000L
-    fun hasSession(): Boolean = !activeSession.isNullOrBlank()
+    /** An expired session is no session (server clock, not phone clock). */
+    fun hasSession(): Boolean =
+        !activeSession.isNullOrBlank()&&activeSessionExpiresAt>KalshiServerClock.nowMs()
 
     fun tradingEnabled():Boolean {
         val result=call(JSONObject().put("action","capabilities"))
@@ -158,6 +243,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         return result.optBoolean("tradingEnabled",false)
     }
     fun balance():Funds {
+        if(!hasSession()) error("TRADING_PASSWORD_REQUIRED")
         val j=call(JSONObject().put("action","balance"))
         val equity=j.getLong("equityCents")
         val cash=j.getLong("cashCents")

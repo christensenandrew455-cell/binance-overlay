@@ -54,4 +54,25 @@ class KalshiSettlementQtyTest {
         assertEquals(KalshiSettlementQty.SettlementDecision.ESCALATE,
             KalshiSettlementQty.settlementDecision(bd("4"),bd("2"),bd("2")))
     }
+
+    /** Partial sell leaves the rest; sell-to-zero is flat. */
+    @Test fun afterSellPartialAndFull(){
+        assertEquals(0,bd("1.5").compareTo(KalshiSettlementQty.afterSell(bd("2"),bd("0.5"))))
+        assertEquals(0,bd("0").compareTo(KalshiSettlementQty.afterSell(bd("2"),bd("2"))))
+        assertEquals(0,bd("2").compareTo(KalshiSettlementQty.afterSell(bd("2"),bd("0"))))
+    }
+
+    /** Oversell is an identity mismatch, never silently clamped. */
+    @Test(expected=IllegalArgumentException::class)
+    fun afterSellOversellThrows(){
+        KalshiSettlementQty.afterSell(bd("2"),bd("2.01"))
+    }
+
+    /** Corrupt remaining / empty verified aggregate escalate, not reconcile. */
+    @Test fun corruptQuantitiesEscalate(){
+        assertEquals(KalshiSettlementQty.SettlementDecision.ESCALATE,
+            KalshiSettlementQty.settlementDecision(bd("2"),bd("2"),bd("-1")))
+        assertEquals(KalshiSettlementQty.SettlementDecision.ESCALATE,
+            KalshiSettlementQty.settlementDecision(bd("2"),bd("0"),bd("0")))
+    }
 }
