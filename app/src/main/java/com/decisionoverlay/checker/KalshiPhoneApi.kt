@@ -54,6 +54,9 @@ internal class KalshiPhoneApi(private val context: Context) {
     // Orders bypass the ordinary polling lock, never the exchange rate-limit cooldown.
     private val orderHttp = http.newBuilder().retryOnConnectionFailure(false).build()
     private fun callSerial(payload: JSONObject, urgent: Boolean = false): JSONObject {
+        // Cooldown pauses ALL API calls, urgent order paths included; a 429
+        // must not be answered by immediately hammering the API again.
+        if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val raw=payload.toString()
         val builder=Request.Builder().url(API_URL)
             .header("Accept","application/json")
@@ -69,7 +72,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             if (!res.isSuccessful) {
                 if(res.code==429) {
                     val retrySeconds=res.header("Retry-After")?.toLongOrNull()?.coerceIn(0L,3600L) ?: 0L
-                    cooldownUntil=SystemClock.elapsedRealtime()+maxOf(RATE_LIMIT_BACKOFF_MS,retrySeconds*1000L)
+                    cooldownUntil=maxOf(cooldownUntil,SystemClock.elapsedRealtime()+maxOf(RATE_LIMIT_BACKOFF_MS,retrySeconds*1000L))
                 }
                 val remote=runCatching {JSONObject(text)}.getOrNull()
                 val remoteError=remote?.optString("error")
@@ -107,6 +110,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         return KalshiQuoteStream(ticker,client.newCall(request))
     }
     fun brtiCall():okhttp3.Call {
+        if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")

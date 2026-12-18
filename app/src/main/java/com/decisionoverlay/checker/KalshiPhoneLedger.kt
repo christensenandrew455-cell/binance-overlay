@@ -382,7 +382,9 @@ internal class KalshiPhoneLedger(context: Context) :
         try{
             db.rawQuery("SELECT buy_order,quantity FROM pattern_orders WHERE ticker=? AND rule_id=? AND status='OPEN'",
                 arrayOf(ticker,KalshiDeadZoneStrategy.RULE_ID.toString())).use{
-                check(it.moveToFirst()&&it.getString(1).toBigDecimal().compareTo(r.fill.quantity)==0) // aggregate qty; buy_order is latest cycle
+                check(it.moveToFirst()){"SETTLEMENT_LEDGER_ROW_MISSING ticker=$ticker"}
+                check(it.getString(1).toBigDecimal().compareTo(r.fill.quantity)==0){
+                    "SETTLEMENT_LEDGER_QTY_MISMATCH ticker=$ticker ledgerQty=${it.getString(1)} verifiedQty=${r.fill.quantity}"} // aggregate qty; buy_order is latest cycle
             }
             db.execSQL("""UPDATE pattern_orders SET status='SETTLED',remaining='0',paid_micros=?,fees_micros=?,
                 returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND rule_id=? AND status='OPEN'""",

@@ -47,6 +47,7 @@ internal class KalshiBrtiRecorder(private val api:KalshiPhoneApi,private val tra
                     }
                 }
             }catch(e:Exception){
+                if(e.message=="HTTP_429_KALSHI_RATE_LIMITED")delay=60_000L
                 if(running)ledger.log("BRTI_GAP",e.message?.takeIf{Regex("^[A-Z0-9_]{1,100}$").matches(it)}?:e.javaClass.simpleName)
             }finally{call=null;trace.brtiDisconnected()}
             if(running)try{Thread.sleep(delay)}catch(_:InterruptedException){break}

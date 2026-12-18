@@ -179,7 +179,11 @@ internal class KalshiPatternLiveWorker(
             runCatching{warning(reason)}
         }
     }
-    private fun temporaryRead(e:Exception)=KalshiPositionSafety.mayRetryRead(errorCode(e),e is java.io.IOException)
+    private fun temporaryRead(e:Exception)=KalshiPositionSafety.mayRetryRead(e.message.orEmpty(),e is java.io.IOException) ||
+        // Ledger invariant check() during settlement/accounting (e.g. aggregate
+        // quantity not yet matching verified fills) is retryable: settlement
+        // data can lag, and force-stopping with exposure strands the position.
+        e is IllegalStateException
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
     private fun entryAllowed()=active()&&reviewMarket==null&&!ledger.dailyProfitReached()&&api.canOpenNewPosition()
     private fun reviewLostStream(now:Long){
@@ -322,6 +326,15 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun errorCode(ex:Exception)=ex.message.orEmpty().take(120)
+    // For logs only: exception class + message + first own frame, so a bare
+    // Kotlin check() ("Check failed.") is diagnosable from the log file.
+    private fun errorDetail(ex:Exception):String{
+        val frame=ex.stackTrace.firstOrNull{it.className.startsWith("com.decisionoverlay")}
+        val where=if(frame!=null)" at ${frame.fileName}:${frame.lineNumber}" else ""
+        return (ex.javaClass.simpleName+": "+ex.message.orEmpty()+where).take(240)
+    }
+    private var workerErrorStreak=0
+    private var workerErrorSince=0L
     // Entry lock is not permission to abandon known exposure.
     private fun force(reason:String){
         val s=ledger.status()
@@ -476,7 +489,8 @@ internal class KalshiPatternLiveWorker(
         val wait=60_000L
         if(now<p.market.close.toEpochMilli()+wait||now-lastSettlement<20_000L)return
         lastSettlement=now
-        val market=api.patternStatus(p.market.ticker)
+        val market=try{api.patternStatus(p.market.ticker)}
+            catch(ex:Exception){ledger.log("SETTLEMENT_CONFIRMATION_PENDING","market=${p.market.ticker} reason=${errorDetail(ex)}");return}
         val status=market.optString("status").lowercase()
         val result=market.optString("result").lowercase()
         if(status !in setOf("settled","finalized")){
@@ -718,13 +732,20 @@ internal class KalshiPatternLiveWorker(
                     else -> {reviewMissedEntries(now);sleep(KalshiDeadZoneStrategy.MONITOR_MS)}
                 }
             }catch(ex:Exception){
-                ledger.log("PATTERN_WORKER_ERROR",errorCode(ex))
+                val nowMs=KalshiServerClock.nowMs()
+                if(workerErrorStreak==0)workerErrorSince=nowMs
+                workerErrorStreak++
+                ledger.log("PATTERN_WORKER_ERROR","attempt=$workerErrorStreak exposure=${exposure()} "+errorDetail(ex))
                 if(exposure()){
                     wager=null
                     if(temporaryRead(ex)){
-                        alert("Temporary read failure with open position; retrying. Check Kalshi if exits are urgent.")
+                        // Retry with backoff (3s -> 30s cap); never force-stop
+                        // the trader for a transient settlement/accounting
+                        // check while a position/settlement is pending.
+                        alert("Temporary failure with open position; retrying. Check Kalshi if exits are urgent.")
+                        sleep(minOf(30_000L,3000L*workerErrorStreak));continue
                     }else{
-                        force("PATTERN_WORKER_REVIEW: "+errorCode(ex))
+                        force("PATTERN_WORKER_REVIEW: "+errorDetail(ex))
                     }
                     sleep(3000);continue
                 }
@@ -732,6 +753,7 @@ internal class KalshiPatternLiveWorker(
                     errorCode(ex).contains("TRADING_PASSWORD_REQUIRED")){force("PATTERN_WORKER_REVIEW");break}
                 sleep(1000)
             }
+            workerErrorStreak=0
             // While receiving events, the blocking FIFO wakes immediately on a quote.
             if(exposure()||liveStream==null) sleep(50)
         }
