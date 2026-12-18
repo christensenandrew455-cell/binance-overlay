@@ -70,6 +70,23 @@ class KalshiRearmPolicyTest {
         assertEquals("WAITING",feedLabel(false,Long.MAX_VALUE))
         assertEquals("WAITING",feedLabel(false,121_000L))
     }
+    @Test fun serverOnlyStreamAlwaysWantedRegularGated(){
+        // Server Only: armed from market start, before any hit-20, and
+        // stays on below 34 (no phone-watch gating at all).
+        assertTrue(streamWanted(true,false,false,false,false,false))
+        assertTrue(streamWanted(true,false,false,false,true,false))
+        // Regular unchanged: off until hit-20 locked + phone latch on,
+        // or exposure/pending/review.
+        assertFalse(streamWanted(false,false,false,false,false,false))
+        assertFalse(streamWanted(false,false,false,false,true,false))
+        assertFalse(streamWanted(false,false,false,false,false,true))
+        assertTrue(streamWanted(false,false,false,false,true,true))
+        assertTrue(streamWanted(false,true,false,false,false,false))
+        assertTrue(streamWanted(false,false,true,false,false,false))
+        assertTrue(streamWanted(false,false,false,true,false,false))
+        assertEquals("SERVER_ONLY",feedLabel(false,Long.MAX_VALUE,true))
+        assertEquals("CONNECTED",feedLabel(true,Long.MAX_VALUE,true))
+    }
     @Test fun balanceAlertNotFiredDuringReviewExposure(){
         assertFalse(balanceTooLowAlert(true,true,false,50L)) // disconnect review
         assertFalse(balanceTooLowAlert(true,false,false,50L))

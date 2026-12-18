@@ -64,6 +64,11 @@ internal class KalshiPhoneLedger(context: Context) :
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
     @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
     @Synchronized fun selectedPercent():Int=readableDatabase.rawQuery("SELECT percent FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)}
+    /** Manual watch-mode switch (Andrew 2026-12-18): false=Regular
+     * (phone watches, server on at 35), true=Server Only (server stream
+     * armed all market, detects hit-20 itself). Persisted preference,
+     * default Regular, survives STOP so the switch stays where he left it. */
+    fun serverOnly():Boolean=livePrefs.getBoolean("serverOnly",false)
     /** STOP reset, always: percent/anchor/wager forgotten; next START asks
      * full/custom + percent fresh (2% pre-selected). If a position is still
      * unresolved its pattern_orders record AND balance_cents are kept so
@@ -92,7 +97,7 @@ internal class KalshiPhoneLedger(context: Context) :
             log("STOP_POSITION_LEFT_OPEN","market=${t.ticker} side=${t.side} status=${t.status} remaining=${t.remaining} paidMicros=${t.paidMicros} feesMicros=${t.feeMicros} returnedMicros=${t.returnedMicros}; no further orders; settles on Kalshi on its own; reconcile at next START")
         if(fundingPending()!=null)log("STOP_FUNDING_LEFT_PENDING","funding transfer record kept; reconcile at next START; no new orders")
     }
-    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiDeadZoneStrategy.DEFAULT_PERCENT){
+    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiDeadZoneStrategy.DEFAULT_PERCENT,serverOnly:Boolean=serverOnly()){
         require(percent in KalshiDeadZoneStrategy.PERCENTS)
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
         require(balance in 1L..9_007_199_254_740_991L)
@@ -112,7 +117,8 @@ internal class KalshiPhoneLedger(context: Context) :
             db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(balance,percent)))
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
-        log("SESSION_BUDGET","selectedCents=$balance percent=$percent nextStakeCents=${KalshiDeadZoneStrategy.stake(balance,percent)}")
+        livePrefs.edit().putBoolean("serverOnly",serverOnly).apply()
+        log("SESSION_BUDGET","selectedCents=$balance percent=$percent mode=${if(serverOnly)"SERVER_ONLY" else "REGULAR"} nextStakeCents=${KalshiDeadZoneStrategy.stake(balance,percent)}")
     }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (

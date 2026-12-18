@@ -321,9 +321,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun chooseBudget(funds:KalshiPhoneApi.Funds,request:Int){
         val maximum=minOf(funds.cashCents,funds.equityCents)
         if(maximum<=0L){ledger.log("START_REJECTED","NO_AVAILABLE_FUNDS");cancelStart();return}
-        fun startWith(cents:Long,percent:Int){
+        fun startWith(cents:Long,percent:Int,serverOnly:Boolean){
             if(request!=startRequestId||!authorizingStart||isFinishing||isDestroyed)return
-            val saved=runCatching{require(cents in 1L..maximum);ledger.saveLiveSettings(cents,percent)}
+            val saved=runCatching{require(cents in 1L..maximum);ledger.saveLiveSettings(cents,percent,serverOnly)}
             if(saved.isFailure){
                 ledger.log("START_REJECTED","INVALID_BUDGET_OR_UNRESOLVED_POSITION")
                 cancelStart()
@@ -334,6 +334,21 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             command(KalshiPhoneTradingService.ACTION_START)
             refresh()
         }
+        fun chooseMode(cents:Long,percent:Int){
+            // Manual switch: Regular = phone watches for hit-20, server
+            // turns on at 35 (cheap usage). Server Only = server stream
+            // armed all market, detects hit-20 itself (more Vercel usage).
+            val labels=arrayOf(
+                "Regular — phone watch + server at 35 (less server usage)",
+                "Server Only — just server watches everything (more server usage)")
+            var chosenMode=if(ledger.serverOnly())1 else 0
+            AlertDialog.Builder(this).setTitle("Watch mode")
+                .setSingleChoiceItems(labels,chosenMode){_,which->chosenMode=which}
+                .setNegativeButton("Cancel"){_,_->cancelStart()}
+                .setOnCancelListener{cancelStart()}
+                .setPositiveButton("Start"){_,_->startWith(cents,percent,chosenMode==1)}
+                .show()
+        }
         fun launchBudget(cents:Long){
             // Every START asks percent, full or custom; 2% pre-selected.
             val labels=KalshiDeadZoneStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
@@ -342,7 +357,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 .setSingleChoiceItems(labels,chosen){_,which->chosen=which}
                 .setNegativeButton("Cancel"){_,_->cancelStart()}
                 .setOnCancelListener{cancelStart()}
-                .setPositiveButton("Start"){_,_->startWith(cents,KalshiDeadZoneStrategy.PERCENTS[chosen])}
+                .setPositiveButton("Next"){_,_->chooseMode(cents,KalshiDeadZoneStrategy.PERCENTS[chosen])}
                 .show()
         }
         AlertDialog.Builder(this).setTitle("Trading balance")

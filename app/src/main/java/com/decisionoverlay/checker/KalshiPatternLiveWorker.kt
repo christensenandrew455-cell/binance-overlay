@@ -48,8 +48,17 @@ internal fun settlementRetryDelayMs(failures:Int):Long=when{
 internal fun balanceTooLowAlert(active:Boolean,exposure:Boolean,entryAllowed:Boolean,stakeCents:Long):Boolean=
     active&&!exposure&&entryAllowed&&stakeCents<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
 
-internal fun feedLabel(streamOpen:Boolean,lastPollOkAgeMs:Long):String=when{
+/** Manual switch: Server Only keeps the server stream armed the whole
+ * market (server detects first hit-20 itself, no phone-watch gating,
+ * no below-34 shutoff). Regular: stream only after hit-20 + recovery
+ * to 35, or while exposure/pending/review needs the sell trigger. */
+internal fun streamWanted(serverOnly:Boolean,exposure:Boolean,pending:Boolean,
+    review:Boolean,sideLocked:Boolean,phoneWatchOn:Boolean):Boolean=
+    serverOnly||exposure||pending||review||(sideLocked&&phoneWatchOn)
+
+internal fun feedLabel(streamOpen:Boolean,lastPollOkAgeMs:Long,serverOnly:Boolean=false):String=when{
     streamOpen->"CONNECTED"
+    serverOnly->"SERVER_ONLY"
     lastPollOkAgeMs in 0L..5_000L->"PHONE_WATCH"
     lastPollOkAgeMs in 5_001L..120_000L->"PHONE_WATCH_STALE"
     else->"WAITING"}
@@ -123,6 +132,7 @@ internal class KalshiPatternLiveWorker(
     private var lastPhonePollError:String?=null
     private var phonePollSeq=0L
     private var phoneWatchServerOn=false
+    private val serverOnly=ledger.serverOnly()
     private var rearmNotBeforeMs=0L
     private var streamRetryAt=0L
     private var streamBackoff=1000L
@@ -198,7 +208,7 @@ internal class KalshiPatternLiveWorker(
         if(rearmPendingTicker!=null&&liveStream!=null&&!liveStreamArmed&&
             !KalshiPhoneApi.inRateLimitCooldown()&&position==null&&pendingEntry==null&&pendingExit==null&&
             eligible.singleOrNull()?.ticker==rearmPendingTicker&&rearmPendingTicker!=armSuppressedTicker&&
-            now>=rearmNotBeforeMs&&(phoneWatchServerOn||exposure())){
+            now>=rearmNotBeforeMs&&(serverOnly||phoneWatchServerOn||exposure())){
             val ticker=rearmPendingTicker;rearmPendingTicker=null
             ledger.log("DEADZONE_FAST_REARM_ROTATE","market=$ticker rotating stream to re-arm server trigger")
             drainQueuedQuotes(liveStream!!)
@@ -233,8 +243,9 @@ internal class KalshiPatternLiveWorker(
         // Holding/pending/review always keeps the server on for the sell.
         val gateDz=eligible.singleOrNull()?.let{dzMarkets[it.ticker]}
         val gateAsk=gateDz?.watchAsk
-        val wantStream=exposure()||pendingEntry!=null||pendingExit!=null||reviewMarket!=null||
-            (gateDz?.state?.side!=null&&phoneWatchServerOn)
+        val wantStream=streamWanted(serverOnly,exposure(),
+            pendingEntry!=null||pendingExit!=null,reviewMarket!=null,
+            gateDz?.state?.side!=null,phoneWatchServerOn)
         if(liveStream!=null&&!wantStream&&position==null&&pendingEntry==null&&pendingExit==null){
             ledger.log("PHONE_WATCH_STREAM_OFF","market=${eligible.singleOrNull()?.ticker} sideAsk=$gateAsk server off below 34, phone watching")
             drainQueuedQuotes(liveStream!!)
@@ -250,9 +261,9 @@ internal class KalshiPatternLiveWorker(
         // clears (live 2026-12-18 17:45 cross missed).
         if(liveStream!=null&&wantStream&&!liveStreamArmed&&!sellStreamArmed&&
             position==null&&pendingEntry==null&&pendingExit==null&&
-            gateDz?.state?.side!=null&&eligible.singleOrNull()?.ticker!=armSuppressedTicker&&
+            (serverOnly||gateDz?.state?.side!=null)&&eligible.singleOrNull()?.ticker!=armSuppressedTicker&&
             entryAllowed()&&desiredBudget()>0L&&ledger.dailyCutoffReason()==null&&
-            (gateDz.claimed||ledger.canClaimFastMarket(eligible.single().ticker))&&
+            (gateDz?.claimed==true||ledger.canClaimFastMarket(eligible.single().ticker))&&
             now>=rearmNotBeforeMs){
             rearmNotBeforeMs=now+5_000L
             ledger.log("DEADZONE_FAST_REARM_ROTATE","market=${eligible.single().ticker} unarmed stream rotating to arm server trigger")
@@ -1263,7 +1274,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("NO_TRADES_ALERT","reason=$reason")
             runCatching{noTradeAlert(reason)}
         }
-        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget()} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} entryWindowStart=${m?.close?.minusSeconds(240)} feed=${feedLabel(liveStream?.closed==false,if(lastPhonePollOkMs==0L)Long.MAX_VALUE else now-lastPhonePollOkMs)} pollFailures=$phonePollFailures")
+        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget()} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} entryWindowStart=${m?.close?.minusSeconds(240)} feed=${feedLabel(liveStream?.closed==false,if(lastPhonePollOkMs==0L)Long.MAX_VALUE else now-lastPhonePollOkMs,serverOnly)} mode=${if(serverOnly)"SERVER_ONLY" else "REGULAR"} pollFailures=$phonePollFailures")
     }
     private fun auditQuote(now:Long){
         if(!auditHours(now)||exposure()||now-lastAuditQuote<15000L)return
@@ -1284,7 +1295,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","PURE40 BTC only; first side to 20c; buy cross up 40c; sell cross down 40c; rebuy every cross; no guard/lower/cutoffs; percent=${ledger.selectedPercent()}% per trade; 100 contracts maximum; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","PURE40 BTC only; first side to 20c; buy cross up 40c; sell cross down 40c; rebuy every cross; no guard/lower/cutoffs; percent=${ledger.selectedPercent()}% per trade; mode=${if(serverOnly)"SERVER_ONLY server watches all market incl hit-20" else "REGULAR phone watch, server at 35"}; 100 contracts maximum; -10%/+25% daily cutoffs")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         // BRTI recorder DISABLED 2026-12-18: it held a second long-lived
@@ -1356,7 +1367,7 @@ internal class KalshiPatternLiveWorker(
                     // network calls (up to 18s timeouts) starved it for
                     // minutes live 2026-12-18. Other branches run on
                     // iterations where the poll is not due.
-                    active() && liveStream==null && markets.isNotEmpty() &&
+                    !serverOnly && active() && liveStream==null && markets.isNotEmpty() &&
                         now-lastPhonePollMs>=400L -> phoneWatchPoll(now)
                     !exposure() && balanceRefreshNeeded && now-lastBalanceAttempt>=15000L -> {
                         lastBalanceAttempt=now
@@ -1372,7 +1383,7 @@ internal class KalshiPatternLiveWorker(
                          markets.values.any{needsFunding(it)}) -> prepareFunding(now)
                     // Capture while a position is open even if entries are
                     // locked/paused, or the guard/lower exit is never seen.
-                    active() && liveStream==null && markets.isNotEmpty() -> phoneWatchPoll(now)
+                    !serverOnly && active() && liveStream==null && markets.isNotEmpty() -> phoneWatchPoll(now)
                     (active()||position!=null) && liveStream!=null && markets.isNotEmpty() -> captureDeadZone()
                     !exposure() && now-lastDiscoveryCheck>=15000L -> {
                         lastDiscoveryCheck=now
