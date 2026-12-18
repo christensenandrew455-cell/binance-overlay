@@ -10,15 +10,14 @@ import java.time.ZoneId
  * Buy back at 40c. The 45c upper line is a GUARD, not a buy/sell line:
  * price must pass it before selling at 40c on the way down; if it never
  * passes the guard it sells at the 35c lower line instead.
- * After a 40c guard sell the new buy mark is 45c; dipping past 35c while
- * flat resets the buy mark to 40c. After buying at 45c the sell point
- * resets to 40c and the guard does not move.
+ * No re-entry mark: after any sell, if price comes back up through 40c
+ * it buys at 40c again. It never buys at 45c (Andrew, 2026-12-18).
  */
 internal object KalshiDeadZoneStrategy {
-    const val VERSION = "btc-deadzone-20-40-guard45-lower35-v2"
+    const val VERSION = "btc-deadzone-20-40-guard45-lower35-v3"
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
-    const val MIN_BUDGET_CENTS = 47L // 45c buy mark + 2c fee reserve, 1 contract
+    const val MIN_BUDGET_CENTS = 42L // 40c buy mark + 2c limit cushion, 1 contract
     const val MAX_CONTRACTS = 100
     val PERCENTS = listOf(1, 2, 5, 10)
     const val DEFAULT_PERCENT = 2
@@ -36,11 +35,11 @@ internal object KalshiDeadZoneStrategy {
         if (balance <= 0L) return 0L
         val cents = balance.coerceAtMost(9_007_199_254_740_991L)
         return (cents / 100L * percent + (cents % 100L) * percent / 100L)
-            .coerceAtMost(MIN_BUDGET_CENTS * MAX_CONTRACTS)
+            .coerceAtMost((MIN_BUDGET_CENTS + 2L) * MAX_CONTRACTS) // +2c fee reserve/contract
     }
     /** Exactly percent of balance, no rounding up. If that is below
      * MIN_BUDGET_CENTS (1 contract) the stake cannot trade: Andrew's rule
-     * is it should not trade at all, not bump up to 47c. START logs
+     * is it should not trade at all, not bump up to 42c. START logs
      * STAKE_TOO_SMALL so this is never silent. */
     fun stake(balance: Long, percent: Int = DEFAULT_PERCENT): Long =
         percentStake(balance, percent)
@@ -70,7 +69,7 @@ internal object KalshiDeadZoneStrategy {
      * and bid (guard/sell) for the traded side, in cents. */
     class State {
         var side: String? = null; private set
-        var buyMark: Int = 40; private set
+        val buyMark: Int = 40 // always 40; never 45
         var holding: Boolean = false; private set
         var guardPassed: Boolean = false; private set
         private var prevAskYes: BigDecimal? = null
@@ -100,13 +99,12 @@ internal object KalshiDeadZoneStrategy {
                 // quote instead of waiting for a fresh cross down through
                 // 40 (or a fall to 35). A gap straight through 40 to <=35
                 // after passing the guard is still a guard sell, so the
-                // next buy mark is 45 (a flat dip to <=35 then resets it).
+                // buy mark stays 40 either way.
                 if (guardPassed && bid <= BUY) return Signal.SELL_GUARD
                 if (bid <= LOWER) return Signal.SELL_LOWER
                 return Signal.NONE
             }
-            if (bid <= LOWER) buyMark = 40
-            val mark = BigDecimal(buyMark)
+            val mark = BUY
             return if (pAsk != null && pAsk < mark && ask >= mark && ask <= mark + BigDecimal(2))
                 Signal.BUY else Signal.NONE
         }
@@ -115,12 +113,12 @@ internal object KalshiDeadZoneStrategy {
             // may complete after the buy call returns. A repeat call must
             // not clear a guard that already passed.
             if (holding) return
-            holding = true; guardPassed = buyMark == 45
+            holding = true; guardPassed = false
         }
         fun onBuyNoFill() { /* stay flat; prev prices already advanced, needs a fresh cross */ }
         fun onSold(reason: Signal) {
             holding = false; guardPassed = false
-            buyMark = if (reason == Signal.SELL_GUARD) 45 else 40
+            // buyMark stays 40 always: no 45c re-entry.
         }
         fun rule(): KalshiPatternCatalog.Rule? = side?.let {
             KalshiPatternCatalog.Rule(RULE_ID, it == "NO", 20, buyMark, 0, 15, it, 0, 24, 0, 0, 0, coins)

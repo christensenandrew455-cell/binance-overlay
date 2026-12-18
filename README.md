@@ -27,8 +27,8 @@ the matching updated APK; the variable by itself does not update old code.
 Only live strategy. First side to cross down to 20c is traded that market.
 Buy back at 40c. 45c is a guard, not a buy/sell line: price must pass it
 before selling at 40c on the way down; never passes it, sell at 35c.
-After a 40c guard sell the buy mark is 45c; dipping past 35c while flat
-resets it to 40c; after buying at 45c the sell point resets to 40c.
+No re-entry mark: after any sell, if price comes back up through 40c it
+buys at 40c again. It never buys at 45c.
 START asks full/custom balance, then percent per trade (1/2/5/10, 2%
 pre-selected). STOP forgets the custom selection. Requires both
 `KALSHI_DAILY_BTC_ENABLED=true` and `KALSHI_PATTERN_LIVE_ENABLED=true`

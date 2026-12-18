@@ -65,8 +65,8 @@ class KalshiPhoneApiTest {
         // Andrew's cases: $10 at 2% = 20c stake, too low; $50 at 2% = $1, fine.
         assertTrue(isBalanceTooLow(true, KalshiDeadZoneStrategy.stake(1000L, 2)))
         assertFalse(isBalanceTooLow(true, KalshiDeadZoneStrategy.stake(5000L, 2)))
-        assertTrue(isBalanceTooLow(true, 46L))
-        assertFalse(isBalanceTooLow(true, 47L))
+        assertTrue(isBalanceTooLow(true, 41L))
+        assertFalse(isBalanceTooLow(true, 42L)) // 40c mark + 2c cushion
         assertFalse(isBalanceTooLow(false, 0L))
         assertFalse(isBalanceTooLow(false, 20L))
     }

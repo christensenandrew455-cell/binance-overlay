@@ -784,7 +784,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","DEAD-ZONE BTC only; first side to 20c; buy back 40c; guard 45c arms sell at 40c; lower 35c sell; after guard sell buy mark 45c, dip past 35c resets 40c; percent=${ledger.selectedPercent()}% per trade; 100 contracts maximum; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","DEAD-ZONE BTC only; first side to 20c; buy back 40c; guard 45c arms sell at 40c; lower 35c sell; after any sell, cross back up through 40c buys again; never buys at 45c; percent=${ledger.selectedPercent()}% per trade; 100 contracts maximum; -10%/+25% daily cutoffs")
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         val brti=KalshiBrtiRecorder(api,checkNotNull(trace),ledger).apply{start()}

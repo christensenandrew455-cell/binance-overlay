@@ -14,7 +14,7 @@ test("hit 20 then cross up 40 evidence, percent stake",()=>{
  assert.equal(s.percentStake(1000,2),20);
  assert.equal(s.stake(1000,5),50); // 5% of $10 fits 1 contract
  assert.equal(s.stake(46,10),4);
- assert.equal(s.stake(47,1),0); // no rounding up to 47c
+ assert.equal(s.stake(47,1),0); // no rounding up to 42c
 });
 test("live 2026-12-17 regression: NO hit/cross pairs in same millisecond",()=>{
  // NO ask = 10000-yesBid. Live: hit NO 21->20, cross NO 38->41, with
@@ -41,7 +41,7 @@ test("live 2026-12-17 regression: NO hit/cross pairs in same millisecond",()=>{
    {id:95,mirrored:true,markUnits:4000,cycle:1,percent:2}),
   {reason:"BUY_CROSS"});
 });
-test("sentinel ask, out-of-window hit and first-buy 45c mark are rejected",()=>{
+test("sentinel ask, out-of-window hit and any 45c mark are rejected",()=>{
  const hitPrior=q(2400,2500,close-800000),hit=q(1900,2000,close-799000),
   prior=q(3800,3900,close-700000),entry=q(3900,4000,close-699000);
  const opts={id:95,mirrored:false,markUnits:4000,cycle:1,percent:2};
@@ -58,11 +58,12 @@ test("sentinel ask, out-of-window hit and first-buy 45c mark are rejected",()=>{
   {reason:"ENTRY_WINDOW"});
  assert.deepEqual(s.evidenceWithReason(hitPrior,hit,q(3800,3900,close),entry,opts),
   {reason:"ENTRY_WINDOW"});
- // 45c mark only after a guard sell: never cycle 1, allowed from cycle 2.
+ // No 45c re-entry: a 45c mark is rejected at every cycle.
  const p45=q(4300,4400,close-700000),e45=q(4400,4500,close-699000);
- assert.deepEqual(s.evidenceWithReason(hitPrior,hit,p45,e45,{...opts,markUnits:4500}),
-  {reason:"MARK_CYCLE"});
- assert.ok(s.evidence(hitPrior,hit,p45,e45,{...opts,markUnits:4500,cycle:2}));
+ for(const cycle of [1,2,3,10])assert.deepEqual(
+  s.evidenceWithReason(hitPrior,hit,p45,e45,{...opts,markUnits:4500,cycle}),
+  {reason:"PARAMS"});
+ assert.equal(s.MIN_BUDGET_CENTS,42);
  // Old rule ids stay rejected with a specific reason.
  for(const id of [91,94,1,0])assert.deepEqual(
   s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,id}),{reason:"RULE"});
