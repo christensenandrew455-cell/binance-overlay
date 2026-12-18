@@ -405,8 +405,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         stopButton=button("STOP"){
             startRequestId++
             authorizingStart=false
-            // Never invalidate the session while a confirmed position is being reconciled.
-            if(!KalshiPhoneTradingService.isWorkerRunning()){KalshiPhoneApi(this).clearSession();ledger.resetSessionSelectionIfFlat()}
+            // STOP is complete and immediate: discard session + reset
+            // selection now, even with a position left open (record kept).
+            KalshiPhoneApi(this).clearSession();ledger.resetSessionSelectionIfFlat()
             command(KalshiPhoneTradingService.ACTION_STOP)
         }
         row.addView(startButton,LinearLayout.LayoutParams(0,dp(54),1f))
@@ -437,7 +438,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         val reason=when{
             authorizingStart->"AUTHORIZING / SELECTING BALANCE"
             s.locked->"SAFETY LOCK · ${s.reason}"
-            !s.active&&worker->"STOPPING · RECONCILING"
+            !s.active&&worker->"STOPPING"
             s.active&&cutoff!=null->"PAUSED · $cutoff · RESETS MIDNIGHT ET"
             balanceTooLow->"STAKE TOO SMALL · "+money(ledger.dailyStake())+" < "+money(KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)+" MIN · RAISE % OR AMOUNT · NOT TRADING"
             s.active&&KalshiPhoneApi.inRateLimitCooldown()->"API COOLDOWN"

@@ -65,6 +65,8 @@ class KalshiPhoneTradingService : Service() {
 
     private val stopped = AtomicBoolean(false)
     @Volatile private var patternWorker:KalshiPatternLiveWorker?=null
+    @Volatile private var workerThread:Thread?=null
+    @Volatile private var cpuLock:PowerManager.WakeLock?=null
     private lateinit var ledger: KalshiPhoneLedger
     private lateinit var api: KalshiPhoneApi
     private var lastError: String = ""
@@ -163,21 +165,23 @@ class KalshiPhoneTradingService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
+                // STOP = complete stop immediately, no matter what: no new
+                // orders, no retries/backoff, worker/stream/recorder/wake
+                // lock/session/service all end. An open position is left
+                // open to settle on Kalshi; its ledger record is kept.
                 stopped.set(true)
                 patternWorker?.cancelManagedConnection()
                 ledger.stop()
-                // Stop means no new buys. Keep the foreground service, session and
-                // wake lock until an in-flight order / known position is reconciled.
-                if(workerAlive.get()){
-                    ledger.log("STOP_REQUESTED","New entries stopped; managing any in-flight order or open position until flat.")
-                    return START_NOT_STICKY
-                }
-                stream?.close()
+                ledger.logStopLeftOpen()
+                ledger.log("STOP_REQUESTED","Complete stop: worker, streams, recorder, wake lock and session ending now; no further orders or retries.")
+                workerThread?.interrupt()
+                closeStream()
                 api.clearSession()
+                cpuLock?.let{lock->if(lock.isHeld)lock.release()};cpuLock=null
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 TradingNotifications.showStopped(this,"Stopped by you")
                 if(ledger.hasUnresolvedPattern())TradingNotifications.showPositionWarning(this,
-                    "Trader stopped with an unresolved position. Check and manage it directly in Kalshi.")
+                    "Trader stopped completely with a position left open. It settles on Kalshi on its own; check it there.")
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -186,7 +190,7 @@ class KalshiPhoneTradingService : Service() {
                 stopped.set(false)
                 foreground(preparingNotification())
                 val command = intent?.action
-                Thread({
+                workerThread=Thread({
                     var connectionStage = "KALSHI_BALANCE"
                     var cpuLock:PowerManager.WakeLock?=null
                     try {
@@ -228,7 +232,7 @@ class KalshiPhoneTradingService : Service() {
                         val power=getSystemService(POWER_SERVICE) as PowerManager
                         val lock=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"KalshiTrader:LiveMonitor")
                         lock.setReferenceCounted(false)
-                        cpuLock=lock
+                        cpuLock=lock;this.cpuLock=lock
                         lock.acquire()
                         ledger.log("WAKE_LOCK","CPU monitoring lock acquired")
                         if(stopped.get())return@Thread
@@ -278,6 +282,7 @@ class KalshiPhoneTradingService : Service() {
                         ledger.connectionFailed(reason)
                     } finally {
                         cpuLock?.let { lock -> if(lock.isHeld)lock.release() }
+                        this.cpuLock=null;workerThread=null
                         patternWorker=null
                         endRuntime()
                         closeStream()
@@ -294,7 +299,7 @@ class KalshiPhoneTradingService : Service() {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }
-                },"KalshiForegroundTrader").start()
+                },"KalshiForegroundTrader").also{it.start()}
                 return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
@@ -552,7 +557,10 @@ class KalshiPhoneTradingService : Service() {
     override fun onDestroy() {
         stopped.set(true)
         patternWorker?.cancelManagedConnection()
-        stream?.close()
+        workerThread?.interrupt()
+        closeStream()
+        if(::api.isInitialized)api.clearSession()
+        cpuLock?.let{lock->if(lock.isHeld)lock.release()};cpuLock=null
         super.onDestroy()
     }
 }

@@ -17,13 +17,29 @@ internal class KalshiPhoneLedger(context: Context) :
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
     @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
     @Synchronized fun selectedPercent():Int=readableDatabase.rawQuery("SELECT percent FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)}
-    /** STOP reset: custom selection forgotten; next START asks full/custom + percent fresh.
-     * Never clears unresolved position accounting. */
+    /** STOP reset, always: percent/anchor/wager forgotten; next START asks
+     * full/custom + percent fresh (2% pre-selected). If a position is still
+     * unresolved its pattern_orders record AND balance_cents are kept so
+     * settlement accounting at next START reconcile is not corrupted; the
+     * kept balance is never traded on without a fresh START selection
+     * (saveLiveSettings refuses while unresolved). */
     @Synchronized fun resetSessionSelectionIfFlat(){
-        if(hasUnresolvedPattern()||pending().isNotEmpty())return
-        writableDatabase.execSQL("UPDATE live_settings SET balance_cents=0,session_anchor=0,percent=${KalshiDeadZoneStrategy.DEFAULT_PERCENT} WHERE id=1")
-        writableDatabase.execSQL("UPDATE state SET wager=0 WHERE id=1")
-        log("SESSION_RESET","custom balance cleared; next start asks full/custom and percent (2% pre-selected)")
+        val unresolved=hasUnresolvedPattern()||pending().isNotEmpty()
+        if(unresolved){
+            writableDatabase.execSQL("UPDATE live_settings SET session_anchor=0,percent=${KalshiDeadZoneStrategy.DEFAULT_PERCENT} WHERE id=1")
+            writableDatabase.execSQL("UPDATE state SET wager=0 WHERE id=1")
+            log("SESSION_RESET","percent/anchor reset; unresolved position record kept, settles on Kalshi; reconcile at next START before any new selection")
+        }else{
+            writableDatabase.execSQL("UPDATE live_settings SET balance_cents=0,session_anchor=0,percent=${KalshiDeadZoneStrategy.DEFAULT_PERCENT} WHERE id=1")
+            writableDatabase.execSQL("UPDATE state SET wager=0 WHERE id=1")
+            log("SESSION_RESET","custom balance cleared; next start asks full/custom and percent (2% pre-selected)")
+        }
+    }
+    /** Log every unresolved trade left open by a hard STOP. */
+    @Synchronized fun logStopLeftOpen(){
+        for(t in activeTrades())
+            log("STOP_POSITION_LEFT_OPEN","market=${t.ticker} side=${t.side} status=${t.status} remaining=${t.remaining} paidMicros=${t.paidMicros} feesMicros=${t.feeMicros} returnedMicros=${t.returnedMicros}; no further orders; settles on Kalshi on its own; reconcile at next START")
+        if(fundingPending()!=null)log("STOP_FUNDING_LEFT_PENDING","funding transfer record kept; reconcile at next START; no new orders")
     }
     @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiDeadZoneStrategy.DEFAULT_PERCENT){
         require(percent in KalshiDeadZoneStrategy.PERCENTS)

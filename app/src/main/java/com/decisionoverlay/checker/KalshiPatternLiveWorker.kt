@@ -55,7 +55,9 @@ internal class KalshiPatternLiveWorker(
                     }
                 }
                 else->{
-                    if(active()){
+                    if(stopped()){
+                        ledger.log("STOP_STREAM_CLOSED","market=${m.ticker} stream closed by STOP; claim/position record kept for next START reconcile")
+                    }else if(active()){
                         // Silence is not proof of no order. Preserve the claim
                         // and block all entries until a closed-market review.
                         reviewMarket=m;nextReviewAt=0L
@@ -187,6 +189,7 @@ internal class KalshiPatternLiveWorker(
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
     private fun entryAllowed()=active()&&reviewMarket==null&&!ledger.dailyProfitReached()&&api.canOpenNewPosition()
     private fun reviewLostStream(now:Long){
+        if(stopped())return
         val m=reviewMarket?:return
         val close=m.close.toEpochMilli()
         if(!api.hasSession()||now>close+900_000L){
@@ -307,6 +310,7 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun dzSell(m:KalshiPhoneApi.PatternMarket,dz:Dz,sample:KalshiPhoneApi.PatternSample,signal:KalshiDeadZoneStrategy.Signal){
+        if(stopped())return // STOP: no sell orders, position settles on Kalshi
         val p=position?:return
         if(p.market.ticker!=m.ticker||pendingExit!=null||pendingEntry!=null||uncertainExit)return
         dz.pendingSell=signal;dz.attempt++
@@ -398,6 +402,7 @@ internal class KalshiPatternLiveWorker(
         return api.patternFills(receipt)
     }
     private fun recoverAccounting(now:Long){
+        if(stopped())return
         if(now-lastFillRead<(if(ledger.status().locked)10_000L else 3000L))return
         lastFillRead=now
         val e=pendingEntry
@@ -472,6 +477,7 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun checkSettlement(now:Long){
+        if(stopped())return
         val flat=dzMarkets.values.firstOrNull{it.claimed&&position==null&&pendingEntry==null&&pendingExit==null&&now>=it.market.close.toEpochMilli()+60_000L}
         if(position==null&&flat!=null){
             if(now-lastSettlement<20_000L)return;lastSettlement=now
@@ -528,6 +534,7 @@ internal class KalshiPatternLiveWorker(
         handleDzSample(p.market,q)
     }
     private fun pollPosition(now:Long){
+        if(stopped())return
         val p=position?:return
         if(pendingEntry!=null||pendingExit!=null||uncertainExit||now>=p.market.close.toEpochMilli())return
         // Pace reads; after an accounted partial exit immediately request a fresh bid.
@@ -675,7 +682,7 @@ internal class KalshiPatternLiveWorker(
         ledger.log("SERVER_CLOCK_SYNC",KalshiServerClock.diagnostic())
         ledger.log("RECORDER_START","contract quotes full 15m plus BRTI; 250ms snapshots and one-second samples (no raw quote rows); missed entries checked against official settlement; missing values are blank")
         try {
-        while(active()||exposure()||dzMarkets.values.any{it.claimed}){
+        while(!stopped()&&(active()||exposure()||dzMarkets.values.any{it.claimed})){ // STOP ends worker no matter what; open position left to settle on Kalshi
             try{
                 if(!exposure()&&!api.canOpenNewPosition()){
                     ledger.stop("TRADING_SESSION_REAUTH_REQUIRED")
@@ -732,6 +739,7 @@ internal class KalshiPatternLiveWorker(
                     else -> {reviewMissedEntries(now);sleep(KalshiDeadZoneStrategy.MONITOR_MS)}
                 }
             }catch(ex:Exception){
+                if(stopped())break // STOP during backoff/API wait: no retries
                 val nowMs=KalshiServerClock.nowMs()
                 if(workerErrorStreak==0)workerErrorSince=nowMs
                 workerErrorStreak++
