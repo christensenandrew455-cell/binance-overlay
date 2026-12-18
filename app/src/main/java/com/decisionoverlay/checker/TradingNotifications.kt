@@ -100,6 +100,19 @@ internal object TradingNotifications {
                 .build())
     }
 
+    fun showAlert(context: Context, title: String, text: String) {
+        setup(context)
+        manager(context).notify((title + text).hashCode() and 0x3fffffff,
+            NotificationCompat.Builder(context, PNL_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle(title.take(80))
+                .setContentText(text.take(160))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setContentIntent(openApp(context))
+                .setAutoCancel(true)
+                .build())
+    }
+
     /** Critical only: unresolved/open exposure needing Andrew's attention. */
     fun showPositionWarning(context: Context, reason: String) {
         setup(context)

@@ -45,6 +45,7 @@ internal class KalshiPatternLiveWorker(
     private val stopped:()->Boolean,
     private val warning:(String)->Unit = {},
     private val noTradeAlert:(String)->Unit = {},
+    private val plainAlert:(String,String)->Unit = {_,_->},
     // (ticker, pnlCents, marketCloseMs): fired once when a market's
     // settlement accounting finalizes; drives the per-market net notice.
     private val settled:(String,Long,Long)->Unit
@@ -258,6 +259,23 @@ internal class KalshiPatternLiveWorker(
     private var lastFillRead=0L
     private val noTradeTimer=KalshiDeadZoneStrategy.NoTradeAlertTimer(KalshiServerClock.nowMs())
     private var noTradeRejected=0; private var noTradeErrors=0
+    private val alertDeduper=KalshiDeadZoneStrategy.AlertDeduper()
+    private var lastQuoteMs=KalshiServerClock.nowMs(); private var cooldownSinceMs=0L; private var armFailures=0
+    private fun plainNotify(key:String,title:String,text:String){
+        if(!alertDeduper.shouldAlert(key))return
+        val n=alertDeduper.count(key)
+        val body=if(n>=3)"$text (repeated $n times)" else text
+        ledger.log("PLAIN_ALERT","key=$key title=$title text=$body")
+        runCatching{plainAlert(title,body)}
+    }
+    private fun missed(action:String,ticker:String,code:String){
+        if(action=="buy")plainNotify("missed-buy:$ticker","Missed buy",
+            "Price hit 20 then crossed 40 but did not buy — ${KalshiDeadZoneStrategy.plainReason(code)}")
+        else plainNotify("missed-sell:$ticker","Missed sell",
+            "Price crossed down through 40 but did not sell — ${KalshiDeadZoneStrategy.plainReason(code)}")
+    }
+    private fun armFailure(){armFailures++;if(armFailures>=3)plainNotify("arm-fallback","Server trigger failing",
+        "Server buy/sell trigger failed $armFailures times; using slower phone fallback")}
     private fun noteFill(){noTradeTimer.onFill(KalshiServerClock.nowMs());noTradeRejected=0;noTradeErrors=0}
     private var uncertainExit=false
     private var lastWarning=""
@@ -400,7 +418,7 @@ internal class KalshiPatternLiveWorker(
             }
             "fast_rejected"->{
                 val reason=e.optString("reason")
-                ledger.log("DEADZONE_FAST_REJECTED","market=$ticker reason=$reason")
+                ledger.log("DEADZONE_FAST_REJECTED","market=$ticker reason=$reason");missed("buy",ticker,reason);if(reason.startsWith("FAST_DISARMED"))armFailure()
                 liveStreamArmed=false;armedTicker=null
                 if(reason.startsWith("FAST_DISARMED")){armSuppressedTicker=ticker;if(fastMarket?.ticker==ticker)fastMarket=null}
                 val dz=dzMarkets[ticker]
@@ -469,7 +487,7 @@ internal class KalshiPatternLiveWorker(
                 sellStreamArmed=false;sellArmedTicker=null
                 val dz=dzMarkets[ticker]
                 if(dz!=null){dz.attempt=sellArmedAttempt;if(e.optBoolean("guardPassed"))dz.state.markGuardPassed()}
-                ledger.log("DEADZONE_FAST_SELL_REJECTED","market=$ticker reason=$reason attempt=$sellArmedAttempt")
+                ledger.log("DEADZONE_FAST_SELL_REJECTED","market=$ticker reason=$reason attempt=$sellArmedAttempt");missed("sell",ticker,reason);if(reason.startsWith("FAST_DISARMED"))armFailure()
                 if(reason.startsWith("FAST_DISARMED"))sellArmSuppressedTicker=ticker
                 else if(position!=null&&!stopped())rotateStreamForRearm()
             }
@@ -528,6 +546,7 @@ internal class KalshiPatternLiveWorker(
             "frames=$drained reason=${stream.failure?:"MARKET_ROLL"} queued quotes processed before stream replacement")
     }
     private fun handleDzSample(m:KalshiPhoneApi.PatternMarket,sample:KalshiPhoneApi.PatternSample){
+        lastQuoteMs=KalshiServerClock.nowMs()
         if(!sample.quote.observedAt.isBefore(m.close))return
         val dz=dzMarkets.getOrPut(m.ticker){Dz(m)}
         val prior=dz.prev
@@ -551,7 +570,8 @@ internal class KalshiPatternLiveWorker(
         val hitPrior=dz.hitPrior?:return;val hit=dz.hit?:return
         // A BUY signal consumes the cross (a fresh cross is required to
         // retry), so every skip must log its reason; never fail silently.
-        fun skip(reason:String){ledger.log("DEADZONE_SKIP","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} reason=$reason")}
+        fun skip(reason:String){ledger.log("DEADZONE_SKIP","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} reason=$reason")
+            if(reason!="EXPOSURE_OPEN"&&!reason.startsWith("MARKET_CLOSED"))missed("buy",m.ticker,reason)}
         if(prior==null){skip("NO_PRIOR_QUOTE");return}
         if(position!=null||pendingEntry!=null||pendingExit!=null){skip("EXPOSURE_OPEN");return}
         if(!entryAllowed()){skip("ENTRY_NOT_ALLOWED active=${active()} review=${reviewMarket!=null} dailyProfit=${ledger.dailyProfitReached()} canOpen=${api.canOpenNewPosition()}");return}
@@ -577,7 +597,7 @@ internal class KalshiPatternLiveWorker(
             return
         }
         val budget=desiredBudget();val anchor=ledger.status().anchor
-        if(budget<=0L||anchor<=0L){ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=BUDGET_NOT_READY");return}
+        if(budget<=0L||anchor<=0L){ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=BUDGET_NOT_READY");missed("buy",m.ticker,"BUDGET_NOT_READY");return}
         if(!dz.claimed){
             if(!ledger.claimPattern(m.ticker,rule)){skip("CLAIM_BLOCKED unresolved=${ledger.hasUnresolvedPattern()}");return}
             dz.claimed=true
@@ -593,7 +613,7 @@ internal class KalshiPatternLiveWorker(
             val receipt=api.patternBuy(rule,hitPrior,hit,prior,entry,dz.state.buyMark*100,dz.cycle,ledger.selectedPercent(),anchor,budget)
             ledger.log("DEADZONE_BUY","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){
-                dz.state.onBuyNoFill()
+                dz.state.onBuyNoFill();missed("buy",m.ticker,"FILLED_0")
                 if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(m.ticker);dz.claimed=false}
                 return
             }
@@ -625,7 +645,7 @@ internal class KalshiPatternLiveWorker(
                 if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(m.ticker);dz.claimed=false}
                 if("PATTERN_NOT_MATCHED" in code)dz.rejectedAttempts++;noTradeRejected++
                 if(code=="HTTP_409_PATTERN_FUNDING_REQUIRED"){fundedShards.remove(m.exchangeIndex);unavailableShards.remove(m.exchangeIndex)}
-                if(buyRejectionRearms(code))rearmPendingTicker=m.ticker
+                if(buyRejectionRearms(code))rearmPendingTicker=m.ticker;missed("buy",m.ticker,code)
             }else force("DEADZONE_ENTRY_REVIEW: "+code)
         }
     }
@@ -642,6 +662,7 @@ internal class KalshiPatternLiveWorker(
         fun skip(reason:String){
             dz.nextSellAt=nowMs+KalshiDeadZoneStrategy.SELL_RETRY_MS
             ledger.log("DEADZONE_SELL_SKIP","market=${m.ticker} signal=$signal reason=$reason")
+            missed("sell",m.ticker,reason)
         }
         if(KalshiPhoneApi.inRateLimitCooldown())return // level-triggered; retry after cooldown, no attempt burned
         val p=position
@@ -664,14 +685,14 @@ internal class KalshiPatternLiveWorker(
         ledger.patternExitPending(m.ticker,reason)
         try{
             val receipt=api.patternSell(p.receipt,sample,dz.attempt)
-            if(receipt.filled.signum()>0)noteFill()
+            if(receipt.filled.signum()>0)noteFill() else missed("sell",m.ticker,"FILLED_0")
             ledger.patternReceiptRecorded(m.ticker,receipt,exit=true)
             pendingExit=receipt;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
             recoverAccounting(KalshiServerClock.nowMs())
         }catch(ex:Exception){
             val code=errorCode(ex)
             if(KalshiPositionSafety.exitDefinitelyNotSubmitted(code)){
-                ledger.patternExitRejected(m.ticker,code);dz.pendingSell=null
+                ledger.patternExitRejected(m.ticker,code);dz.pendingSell=null;missed("sell",m.ticker,code)
             }else{uncertainExit=true;force("DEADZONE_EXIT_REVIEW: "+code)}
         }
     }
@@ -690,6 +711,8 @@ internal class KalshiPatternLiveWorker(
         val s=ledger.status()
         if(!s.locked || s.reason!=reason.take(100))ledger.forceStop(reason)
         wager=null
+        plainNotify("force:$reason","Trading stopped / locked",
+            "Trading stopped: ${KalshiDeadZoneStrategy.plainReason(reason)}. Check the app.")
         if(exposure()||ledger.hasUnresolvedPattern())alert(reason)
     }
     private fun sleep(ms:Long){try{Thread.sleep(ms)}catch(_:InterruptedException){throw IllegalStateException("WORKER_INTERRUPTED")}}
@@ -1050,6 +1073,21 @@ internal class KalshiPatternLiveWorker(
         if(now/60000L==lastAuditMinute)return
         lastAuditMinute=now/60000L
         val m=markets.values.firstOrNull()
+        if(active()&&now-lastQuoteMs>120_000L)
+            plainNotify("no-quotes:${now/3_600_000L}","No price quotes",
+                "No price quotes for over 2 minutes while trading is active")
+        if(KalshiPhoneApi.inRateLimitCooldown()){
+            if(cooldownSinceMs==0L)cooldownSinceMs=now
+            else if(now-cooldownSinceMs>300_000L)
+                plainNotify("cooldown:${cooldownSinceMs/3_600_000L}","Rate limit cooldown",
+                    "Kalshi rate limit cooldown has lasted over 5 minutes")
+        }else cooldownSinceMs=0L
+        if(active()&&desiredBudget()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
+            plainNotify("balance-low:${KalshiDeadZoneStrategy.day()}","Balance too low",
+                "Balance too low to trade; stake is under one contract")
+        ledger.dailyCutoffReason()?.let{
+            plainNotify("cutoff:${KalshiDeadZoneStrategy.day()}:$it","Daily cutoff hit",
+                KalshiDeadZoneStrategy.plainReason(it).replaceFirstChar{c->c.uppercase()}+"; no new trades today")}
         if(noTradeTimer.due(now,active())){
             val reason=KalshiDeadZoneStrategy.noTradeReason(
                 desiredBudget()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS,noTradeRejected,noTradeErrors)

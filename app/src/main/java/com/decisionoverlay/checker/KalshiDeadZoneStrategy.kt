@@ -69,6 +69,32 @@ internal object KalshiDeadZoneStrategy {
             lastAlertMs = nowMs; return true
         }
     }
+    /** Dedupe alerts: first per key, one summary at 3rd repeat, then silent. */
+    class AlertDeduper {
+        private val counts = HashMap<String, Int>()
+        fun shouldAlert(key: String): Boolean {
+            val n = (counts[key] ?: 0) + 1; counts[key] = n
+            return n == 1 || n == 3
+        }
+        fun count(key: String) = counts[key] ?: 0
+    }
+    fun plainReason(code: String): String = when {
+        "RATE_LIMIT" in code || "429" in code -> "Kalshi rate limit cooldown"
+        "STALE" in code -> "price quote was stale"
+        "BUDGET" in code || "BALANCE" in code || "INSUFFICIENT" in code -> "balance too low"
+        "DAILY" in code && "LOSS" in code -> "daily loss cutoff hit"
+        "DAILY" in code -> "daily profit cutoff hit"
+        "FUNDING" in code -> "money was not ready in the right account"
+        "NOT_MATCHED" in code || "REJECT" in code -> "server rejected the order"
+        "NO_FILL" in code || "FILLED_0" in code -> "order filled zero contracts"
+        "DISARM" in code || "ARM" in code -> "server trigger failed, using phone fallback"
+        "ENTRY_NOT_ALLOWED" in code -> "trading was paused or locked"
+        "CLAIM" in code -> "an earlier trade still needs review"
+        "SETTLEMENT" in code -> "settlement check failed"
+        "STREAM" in code -> "price stream died"
+        "REVIEW" in code -> "trade needs manual review, trading locked"
+        else -> "an error blocked it"
+    }
     fun noTradeReason(balanceTooLow: Boolean, rejected: Int, errors: Int): String = when {
         balanceTooLow -> "Balance too low to trade"
         rejected > 0 -> "Setups seen but orders were rejected"

@@ -283,7 +283,8 @@ class KalshiPhoneTradingService : Service() {
                         beginRuntime()
                         val liveWorker=KalshiPatternLiveWorker(api,ledger,{stopped.get()},
                             {reason->TradingNotifications.showPositionWarning(this,reason)},
-                            {reason->TradingNotifications.showNoTrades(this,reason)}) { ticker,_,closeMs ->
+                            {reason->TradingNotifications.showNoTrades(this,reason)},
+                            {title,text->TradingNotifications.showAlert(this,title,text)}) { ticker,_,closeMs ->
                             // One notification per market at market end:
                             // aggregate net (all cycles/fees), zero = silent.
                             TradingNotifications.showMarketNet(this,ledger,ticker,closeMs)

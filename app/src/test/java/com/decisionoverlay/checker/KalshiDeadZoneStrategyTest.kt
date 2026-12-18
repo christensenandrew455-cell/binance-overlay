@@ -100,6 +100,17 @@ class KalshiDeadZoneStrategyTest {
         assertEquals("Setups seen but orders were rejected",KalshiDeadZoneStrategy.noTradeReason(false,1,0))
         assertEquals("No 20 to 40 recovery seen",KalshiDeadZoneStrategy.noTradeReason(false,0,0))
     }
+    @Test fun alertDedupeAndPlainReasons(){
+        val d=KalshiDeadZoneStrategy.AlertDeduper()
+        assertTrue(d.shouldAlert("missed-buy:A")) // missed buy alerts once
+        assertFalse(d.shouldAlert("missed-buy:A"))
+        assertTrue(d.shouldAlert("missed-buy:A")) // summary at 3rd
+        assertFalse(d.shouldAlert("missed-buy:A"))
+        assertTrue(d.shouldAlert("missed-sell:A")) // sell separate
+        assertEquals("Kalshi rate limit cooldown",KalshiDeadZoneStrategy.plainReason("RATE_LIMIT_COOLDOWN"))
+        assertEquals("balance too low",KalshiDeadZoneStrategy.plainReason("BUDGET_NOT_READY"))
+        assertEquals("server rejected the order",KalshiDeadZoneStrategy.plainReason("HTTP_409_PATTERN_NOT_MATCHED"))
+    }
     @Test fun sellRetryPacing(){
         assertFalse(KalshiDeadZoneStrategy.sellRetryDue(10_000L,9_999L))
         assertTrue(KalshiDeadZoneStrategy.sellRetryDue(10_000L,10_000L))
