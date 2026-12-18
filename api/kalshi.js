@@ -614,7 +614,7 @@ module.exports=async function handler(req,res){
         try{
           const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
           sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,qty:a.qty,
-            guardPassed:a.guardPassed===true,cycle:a.cycle,attempt:a.attempt,kalshi});
+            guardPassed:a.guardPassed===true,mode:a.mode,cycle:a.cycle,attempt:a.attempt,kalshi});
         }catch{return reject(res,409,"SELL_ARM_INVALID");}
       }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),

@@ -63,3 +63,13 @@ test("invalid arm params rejected definite",()=>{
   assert.throws(()=>arm({attempt:0}),/SELL_ARM_PARAMS/);
   assert.throws(()=>arm({side:"MAYBE"}),/SELL_ARM_PARAMS/);
 });
+test("pure40 opt-in: bid 40 sells with no guard, bid 41 holds; legacy unchanged",async()=>{
+  const{a}=arm({mode:"pure40"});
+  assert.equal(a.observe(q(4100,4200)),null);
+  assert.equal(a.observe(q(4000,4100)).reason,"DEADZONE_PURE_SELL_40");
+  const b=arm({mode:"pure40",side:"NO"}).a; // NO bid inverted: YES ask 6000 => NO bid 4000
+  assert.equal(b.observe(q(5900,6000)).reason,"DEADZONE_PURE_SELL_40");
+  const c=arm().a; // no mode = old dead zone: bid 40 without guard holds
+  assert.equal(c.observe(q(4000,4100)),null);
+  assert.throws(()=>arm({mode:"bogus"}),/SELL_ARM_PARAMS/);
+});

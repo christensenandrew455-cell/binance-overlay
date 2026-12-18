@@ -355,7 +355,7 @@ internal class KalshiPatternLiveWorker(
         sellArmedTicker=m.ticker;sellArmedAttempt=dz.attempt+1
         val arm=org.json.JSONObject().put("position",token)
             .put("side",side).put("qty",qty.toPlainString())
-            .put("guardPassed",dz.state.guardPassed).put("cycle",dz.cycle)
+            .put("guardPassed",dz.state.guardPassed).put("mode","pure40").put("cycle",dz.cycle)
             .put("attempt",sellArmedAttempt)
         ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty guardPassed=${dz.state.guardPassed} attempt=$sellArmedAttempt provisional=${p==null}")
         return arm
@@ -445,8 +445,7 @@ internal class KalshiPatternLiveWorker(
                     val dz=dzMarkets[ticker]
                     if(dz!=null){
                         dz.attempt=sellArmedAttempt
-                        dz.pendingSell=if(reason.contains("GUARD"))KalshiDeadZoneStrategy.Signal.SELL_GUARD
-                            else KalshiDeadZoneStrategy.Signal.SELL_LOWER
+                        dz.pendingSell=KalshiDeadZoneStrategy.Signal.SELL
                         if(result.optBoolean("guardPassed"))dz.state.markGuardPassed()
                     }
                     val timing=result.optJSONObject("timing")
@@ -536,7 +535,7 @@ internal class KalshiPatternLiveWorker(
         dz.prev=sample
         when(signal){
             KalshiDeadZoneStrategy.Signal.BUY->dzBuy(m,dz,prior,sample)
-            KalshiDeadZoneStrategy.Signal.SELL_GUARD,KalshiDeadZoneStrategy.Signal.SELL_LOWER->dzSell(m,dz,sample,signal)
+            KalshiDeadZoneStrategy.Signal.SELL->dzSell(m,dz,sample,signal)
             else->{}
         }
     }
@@ -655,7 +654,7 @@ internal class KalshiPatternLiveWorker(
         }
         dz.nextSellAt=nowMs+KalshiDeadZoneStrategy.SELL_RETRY_MS
         dz.pendingSell=signal;dz.attempt++
-        val reason=if(signal==KalshiDeadZoneStrategy.Signal.SELL_GUARD)"DEADZONE_GUARD_SELL_40" else "DEADZONE_LOWER_SELL_35"
+        val reason="DEADZONE_PURE_SELL_40"
         ledger.log("DEADZONE_SELL","market=${m.ticker} side=${p.rule.side} bid=${sample.quote.bid(p.rule.side)} reason=$reason attempt=${dz.attempt}")
         ledger.patternExitPending(m.ticker,reason)
         try{
@@ -917,7 +916,7 @@ internal class KalshiPatternLiveWorker(
         if(!dz.state.holding||!KalshiDeadZoneStrategy.sellRetryDue(dz.nextSellAt,now))return false
         val last=dz.prev?:return false
         val bid=last.quote.bid(p.rule.side)
-        return if(dz.state.guardPassed)bid<=BigDecimal(40) else bid<=BigDecimal(35)
+        return bid<=BigDecimal(40)
     }
     private fun managePosition(q:KalshiPhoneApi.PatternSample){
         val p=position?:return

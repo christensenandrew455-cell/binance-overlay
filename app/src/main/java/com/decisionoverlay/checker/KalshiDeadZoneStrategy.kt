@@ -5,13 +5,12 @@ import java.time.Instant
 import java.time.ZoneId
 
 /**
- * Andrew's dead-zone method, fixed lines 35/40/45. BTC 15m only.
- * First side to cross down to 20c is the only side traded that market.
- * Buy back at 40c. The 45c upper line is a GUARD, not a buy/sell line:
- * price must pass it before selling at 40c on the way down; if it never
- * passes the guard it sells at the 35c lower line instead.
- * No re-entry mark: after any sell, if price comes back up through 40c
- * it buys at 40c again. It never buys at 45c (Andrew, 2026-12-18).
+ * Andrew's pure 40 line (2026-12-18, replaces 35/40/45 dead zone).
+ * BTC 15m only. First side to cross down to 20c is the only side traded.
+ * Buy cross up through 40c, sell cross down through 40c, rebuy every
+ * fresh cross up. No guard, no lower line, no minute/hour cutoffs.
+ * Winners held to settlement. Wire VERSION stays v4: pure mode is
+ * opt-in via sellArm.mode so older running sessions keep old behavior.
  */
 internal object KalshiDeadZoneStrategy {
     const val VERSION = "btc-deadzone-20-40-guard45-lower35-v4"
@@ -55,7 +54,7 @@ internal object KalshiDeadZoneStrategy {
         }
     }
 
-    enum class Signal { NONE, BUY, SELL_GUARD, SELL_LOWER }
+    enum class Signal { NONE, BUY, SELL }
 
     // Sell retries are level-triggered (see State.observe) so pace actual
     // order attempts: at most one per second, and never past the server's
@@ -92,16 +91,10 @@ internal object KalshiDeadZoneStrategy {
             val pAsk = if (s == "YES") prevAskYes else prevAskNo
             prevAskYes = askYes; prevAskNo = askNo; prevBid = bid
             if (holding) {
-                if (bid >= GUARD) guardPassed = true
-                // Level-triggered, not edge-triggered: if a guard sell is
-                // rejected, no-fills, or only partially fills while the bid
-                // stays at/below 40, the sell must be retried on the next
-                // quote instead of waiting for a fresh cross down through
-                // 40 (or a fall to 35). A gap straight through 40 to <=35
-                // after passing the guard is still a guard sell, so the
-                // buy mark stays 40 either way.
-                if (guardPassed && bid <= BUY) return Signal.SELL_GUARD
-                if (bid <= LOWER) return Signal.SELL_LOWER
+                // Pure 40: sell at/below 40 immediately, no guard needed.
+                // Level-triggered so rejected/no-fill sells retry while
+                // bid stays at/below 40.
+                if (bid <= BUY) return Signal.SELL
                 return Signal.NONE
             }
             val mark = BUY
@@ -116,8 +109,8 @@ internal object KalshiDeadZoneStrategy {
             holding = true; guardPassed = false
         }
         fun onBuyNoFill() { /* stay flat; prev prices already advanced, needs a fresh cross */ }
-        /** Server sell arm saw bid>=45 while phone quotes were queued. */
-        fun markGuardPassed() { if (holding) guardPassed = true }
+        /** Legacy callback; pure 40 has no guard. */
+        fun markGuardPassed() { }
         fun onSold(reason: Signal) {
             holding = false; guardPassed = false
             // buyMark stays 40 always: no 45c re-entry.
