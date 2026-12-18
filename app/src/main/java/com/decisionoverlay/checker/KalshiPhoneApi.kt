@@ -119,6 +119,24 @@ internal class KalshiPhoneApi(private val context: Context) {
         }
     }
 
+    /** Public unauthenticated market quote direct from Kalshi (no Vercel
+     * function time). Phone-watch mode polls this while the server stream
+     * is off; returns yesBid/yesAsk in cents, or null on any failure. */
+    fun publicQuote(ticker:String):Pair<BigDecimal,BigDecimal>?{
+        return try{
+            val req=Request.Builder()
+                .url("https://external-api.kalshi.com/trade-api/v2/markets/$ticker")
+                .header("Accept","application/json").build()
+            http.newBuilder().readTimeout(3,TimeUnit.SECONDS).callTimeout(4,TimeUnit.SECONDS)
+                .build().newCall(req).execute().use{resp->
+                    if(!resp.isSuccessful)return null
+                    val m=JSONObject(resp.body?.string()?:"").optJSONObject("market")?:return null
+                    val bid=BigDecimal(m.getString("yes_bid_dollars")).movePointRight(2)
+                    val ask=BigDecimal(m.getString("yes_ask_dollars")).movePointRight(2)
+                    if(bid.signum()<0||ask<=bid||ask>BigDecimal(100))null else bid to ask
+                }
+        }catch(_:Exception){null}
+    }
     // Orders bypass the ordinary polling lock, never the exchange rate-limit cooldown.
     private val orderHttp = http.newBuilder().retryOnConnectionFailure(false).build()
     private fun callSerial(payload: JSONObject, urgent: Boolean = false): JSONObject {

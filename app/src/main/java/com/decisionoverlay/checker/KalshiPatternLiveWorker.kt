@@ -77,10 +77,12 @@ internal class KalshiPatternLiveWorker(
     private var armedCycle=0
     private val fastEvents=java.util.concurrent.ConcurrentLinkedQueue<org.json.JSONObject>()
     private val fastArms=HashMap<Int,String>()
+    private var plannedStreamClose=false
+    private var lastPhonePollMs=0L
     private var streamRetryAt=0L
     private var streamBackoff=1000L
     private fun closeLiveStream(){
-        val failure=liveStream?.failure
+        val failure=if(plannedStreamClose)"STREAM_ROTATE" else liveStream?.failure
         liveStream?.close()
         liveStream=null
         drainFastEvents()
@@ -177,6 +179,23 @@ internal class KalshiPatternLiveWorker(
             return
         }
         if(!active()&&!exposure())return
+        // Phone-watch (2026-12-18, hosting usage): server stream OFF until
+        // a side first hits 20 (phone public-quote poll) AND that same side
+        // recovers to 35+. Off again below 34 (hysteresis vs flapping).
+        // Holding/pending/review always keeps the server on for the sell.
+        val gateDz=eligible.singleOrNull()?.let{dzMarkets[it.ticker]}
+        val gateAsk=gateDz?.watchAsk
+        val wantStream=exposure()||pendingEntry!=null||pendingExit!=null||reviewMarket!=null||
+            (gateDz?.state?.side!=null&&gateAsk!=null&&
+                gateAsk>=java.math.BigDecimal(if(liveStream!=null)34 else 35))
+        if(liveStream!=null&&!wantStream&&position==null&&pendingEntry==null&&pendingExit==null){
+            ledger.log("PHONE_WATCH_STREAM_OFF","market=${eligible.singleOrNull()?.ticker} sideAsk=$gateAsk server off below 34, phone watching")
+            drainQueuedQuotes(liveStream!!)
+            plannedStreamClose=true;closeLiveStream();plannedStreamClose=false
+            streamRetryAt=0L;streamBackoff=1000L
+            return
+        }
+        if(liveStream==null&&!wantStream)return // phone watches; no server function time
         // Keep queueing quotes while exposure is open even if entries are
         // locked/paused: the exit state machine still needs every quote.
         // dzBuy itself gates new entries on entryAllowed().
@@ -250,6 +269,7 @@ internal class KalshiPatternLiveWorker(
         var hit:KalshiPhoneApi.PatternSample?=null
         var claimed=false; var cycle=0; var attempt=0; var rejectedAttempts=0; var stoodDown=false
         var receipt:KalshiPhoneApi.PatternReceipt?=null
+        var hitAtMs=0L; var watchAsk:java.math.BigDecimal?=null
         var totalBought=BigDecimal.ZERO
         var pendingSell:KalshiDeadZoneStrategy.Signal?=null
         var nextSellAt=0L
@@ -347,8 +367,10 @@ internal class KalshiPatternLiveWorker(
         val arm=org.json.JSONObject().put("anchorCents",anchor).put("wagerCents",budget)
             .put("percent",ledger.selectedPercent()).put("cycle",armedCycle)
         val side=dz.state.side
-        if(side!=null&&dz.hitPrior!=null&&dz.hit!=null)
+        if(side!=null&&dz.hitPrior!=null&&dz.hit!=null&&dz.hit!!.proof!="PHONE_WATCH")
             arm.put("side",side).put("hitPrior",dz.hitPrior!!.proof).put("hit",dz.hit!!.proof)
+        else if(side!=null&&dz.hitAtMs>0L)
+            arm.put("phoneSeed",org.json.JSONObject().put("side",side).put("hitAtMs",dz.hitAtMs))
         ledger.log("DEADZONE_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} stakeCents=$budget")
         return arm
     }
@@ -525,6 +547,20 @@ internal class KalshiPatternLiveWorker(
         streamRetryAt=0L;streamBackoff=1000L
     }
     private var lastEntryDiagnostic=0L
+    /** Phone-watch poll: public Kalshi quote, zero server function time.
+     * Feeds the same state machine; unsigned samples can lock the side and
+     * trigger stream-on at 35, never place orders themselves. */
+    private fun phoneWatchPoll(now:Long){
+        if(now-lastPhonePollMs<400L){sleep(100);return}
+        lastPhonePollMs=now
+        val m=markets.values.filter{now<it.close.toEpochMilli()}
+            .minByOrNull{it.close}?:return
+        val q=api.publicQuote(m.ticker)?:return
+        lastQuoteMs=KalshiServerClock.nowMs()
+        val quote=KalshiPatternCatalog.Quote(m.ticker,java.time.Instant.ofEpochMilli(now),
+            q.first,q.second,"phone-watch",0L)
+        handleDzSample(m,KalshiPhoneApi.PatternSample(quote,"PHONE_WATCH",m.close))
+    }
     private fun captureDeadZone(stream:KalshiPatternStream?=liveStream,
                                  waitMs:Long=KalshiDeadZoneStrategy.MONITOR_MS):Boolean{
         val s=stream?:return false
@@ -554,8 +590,9 @@ internal class KalshiPatternLiveWorker(
         val prior=dz.prev
         val wasSide=dz.state.side
         val signal=dz.state.observe(sample.quote)
+        if(dz.state.side!=null)dz.watchAsk=sample.quote.ask(dz.state.side!!)
         if(wasSide==null&&dz.state.side!=null&&prior!=null){
-            dz.hitPrior=prior;dz.hit=sample
+            dz.hitPrior=prior;dz.hit=sample;dz.hitAtMs=sample.quote.observedAt.toEpochMilli()
             ledger.log("DEADZONE_HIT20","market=${m.ticker} side=${dz.state.side} ask=${sample.quote.ask(dz.state.side!!)}")
         }
         dz.prev=sample
@@ -568,6 +605,9 @@ internal class KalshiPatternLiveWorker(
     private fun dzBuy(m:KalshiPhoneApi.PatternMarket,dz:Dz,prior:KalshiPhoneApi.PatternSample?,entry:KalshiPhoneApi.PatternSample){
         if(liveStreamArmed&&armedTicker==m.ticker){
             ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=SERVER_ARMED");return}
+        if(entry.proof=="PHONE_WATCH"){ // cross beat server startup; alert, never phone-buy unsigned
+            ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=PHONE_WATCH_CROSS_BEFORE_SERVER")
+            missed("buy",m.ticker,"PHONE_WATCH_CROSS_BEFORE_SERVER");return}
         val rule=dz.state.rule()?:return
         val hitPrior=dz.hitPrior?:return;val hit=dz.hit?:return
         // A BUY signal consumes the cross (a fresh cross is required to
@@ -653,6 +693,7 @@ internal class KalshiPatternLiveWorker(
     }
     private fun dzSell(m:KalshiPhoneApi.PatternMarket,dz:Dz,sample:KalshiPhoneApi.PatternSample,signal:KalshiDeadZoneStrategy.Signal){
         if(stopped())return
+        if(sample.proof=="PHONE_WATCH")return // unsigned watch quote; server sell arm owns exit
         if(sellRotationSuppress)return // rotating to (re-)arm server sell; first armed sample is level-triggered
         if(sellStreamArmed&&sellArmedTicker==m.ticker)return // server trigger owns the sell; no double-sell // STOP: no sell orders, position settles on Kalshi
         // Sell signals are level-triggered; pace actual attempts so a
@@ -1194,6 +1235,7 @@ internal class KalshiPatternLiveWorker(
                          markets.values.any{needsFunding(it)}) -> prepareFunding(now)
                     // Capture while a position is open even if entries are
                     // locked/paused, or the guard/lower exit is never seen.
+                    active() && liveStream==null && markets.isNotEmpty() -> phoneWatchPoll(now)
                     (active()||position!=null) && liveStream!=null && markets.isNotEmpty() -> captureDeadZone()
                     !exposure() && now-lastDiscoveryCheck>=15000L -> {
                         lastDiscoveryCheck=now

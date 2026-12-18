@@ -583,7 +583,9 @@ module.exports=async function handler(req,res){
           return reject(res,409,"FAST_ARM_INVALID");
         const a=body.fastArm;
         let seed=null;
-        if(a.side!=null){
+        if(a.phoneSeed!=null){
+          seed={side:a.phoneSeed.side,phoneSeed:true,hitAtMs:a.phoneSeed.hitAtMs};
+        }else if(a.side!=null){
           const hitPrior=readPatternProof(req,a.hitPrior,"quote"),
                 hit=readPatternProof(req,a.hit,"quote");
           if(!hitPrior||!hit)return reject(res,409,"FAST_ARM_SEED");
