@@ -71,6 +71,23 @@ class KalshiPhoneApiTest {
         assertFalse(isBalanceTooLow(false, 20L))
     }
 
+    @Test fun publicQuoteParseDollarsCentsAndLockedBook() {
+        // Live 2026-12-18: silent null poll, zero quotes all run.
+        val d=parsePublicQuote(org.json.JSONObject(
+            "{\"yes_bid_dollars\":\"0.39\",\"yes_ask_dollars\":\"0.40\"}"))!!
+        assertEquals(0,java.math.BigDecimal(39).compareTo(d.first))
+        assertEquals(0,java.math.BigDecimal(40).compareTo(d.second))
+        val c=parsePublicQuote(org.json.JSONObject(
+            "{\"yes_bid\":39,\"yes_ask\":40}"))!!
+        assertEquals(0,java.math.BigDecimal(40).compareTo(c.second))
+        // Locked book bid==ask is valid, was rejected as failure.
+        assertNotNull(parsePublicQuote(org.json.JSONObject(
+            "{\"yes_bid_dollars\":\"0.99\",\"yes_ask_dollars\":\"0.99\"}")))
+        assertNull(parsePublicQuote(org.json.JSONObject("{}")))
+        assertNull(parsePublicQuote(org.json.JSONObject(
+            "{\"yes_bid_dollars\":\"0.41\",\"yes_ask_dollars\":\"0.40\"}")))
+    }
+
     @Test fun percentChoicesDefaultTwoEveryStart() {
         assertEquals(listOf(1, 2, 5, 10), KalshiDeadZoneStrategy.PERCENTS)
         assertEquals(1, KalshiDeadZoneStrategy.PERCENTS

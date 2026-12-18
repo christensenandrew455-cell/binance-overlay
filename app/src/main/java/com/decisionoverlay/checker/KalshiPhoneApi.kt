@@ -69,6 +69,20 @@ internal class KalshiSessionGate {
 }
 
 /** The Kalshi private key remains in Vercel; the phone sends no Kalshi credentials. */
+
+/** Parse public market quote in cents. Dollars fields preferred, legacy
+ * integer-cent fields as fallback; a locked book (bid==ask) is a valid
+ * quote, not a failure (Quote allows bid<=ask). Null = unusable. */
+internal fun parsePublicQuote(m:org.json.JSONObject):Pair<BigDecimal,BigDecimal>?{
+    fun dollars(k:String)=m.optString(k).takeIf{it.isNotBlank()}
+        ?.let{runCatching{BigDecimal(it).movePointRight(2)}.getOrNull()}
+    fun cents(k:String)=if(m.has(k)&&!m.isNull(k))
+        runCatching{BigDecimal(m.get(k).toString())}.getOrNull() else null
+    val bid=dollars("yes_bid_dollars")?:cents("yes_bid")?:return null
+    val ask=dollars("yes_ask_dollars")?:cents("yes_ask")?:return null
+    return if(bid.signum()<0||ask<bid||ask>BigDecimal(100))null else bid to ask
+}
+
 internal class KalshiPhoneApi(private val context: Context) {
     companion object {
         private const val API_URL = "https://binance-overlay.vercel.app/api/kalshi"
@@ -122,20 +136,24 @@ internal class KalshiPhoneApi(private val context: Context) {
     /** Public unauthenticated market quote direct from Kalshi (no Vercel
      * function time). Phone-watch mode polls this while the server stream
      * is off; returns yesBid/yesAsk in cents, or null on any failure. */
-    fun publicQuote(ticker:String):Pair<BigDecimal,BigDecimal>?{
+    /** Result carries the failure reason: a silent null hid a dead
+     * phone-watch poll for 13 minutes live 2026-12-18 (no HIT20, no
+     * quotes in recorder, generic no-quotes alert, no cause logged). */
+    data class PublicQuote(val bidAsk:Pair<BigDecimal,BigDecimal>?,val error:String?)
+    fun publicQuote(ticker:String):PublicQuote{
         return try{
             val req=Request.Builder()
                 .url("https://external-api.kalshi.com/trade-api/v2/markets/$ticker")
                 .header("Accept","application/json").build()
             http.newBuilder().readTimeout(3,TimeUnit.SECONDS).callTimeout(4,TimeUnit.SECONDS)
                 .build().newCall(req).execute().use{resp->
-                    if(!resp.isSuccessful)return null
-                    val m=JSONObject(resp.body?.string()?:"").optJSONObject("market")?:return null
-                    val bid=BigDecimal(m.getString("yes_bid_dollars")).movePointRight(2)
-                    val ask=BigDecimal(m.getString("yes_ask_dollars")).movePointRight(2)
-                    if(bid.signum()<0||ask<=bid||ask>BigDecimal(100))null else bid to ask
+                    if(!resp.isSuccessful)return PublicQuote(null,"HTTP_${resp.code}")
+                    val m=JSONObject(resp.body?.string()?:"").optJSONObject("market")
+                        ?:return PublicQuote(null,"NO_MARKET_OBJECT")
+                    val q=parsePublicQuote(m)?:return PublicQuote(null,"BAD_QUOTE_FIELDS")
+                    PublicQuote(q,null)
                 }
-        }catch(_:Exception){null}
+        }catch(e:Exception){PublicQuote(null,e.javaClass.simpleName+":"+(e.message?:"").take(80))}
     }
     // Orders bypass the ordinary polling lock, never the exchange rate-limit cooldown.
     private val orderHttp = http.newBuilder().retryOnConnectionFailure(false).build()

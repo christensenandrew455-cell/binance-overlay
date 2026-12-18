@@ -40,6 +40,14 @@ internal fun exitRearmsServerSell(remainingSignum:Int,stopped:Boolean):Boolean=
 internal fun settlementRetryDelayMs(failures:Int):Long=when{
     failures<=1->20_000L;failures==2->60_000L;failures==3->180_000L;else->300_000L}
 
+/** Heartbeat feed label: WAITING hid whether phone-watch polling was
+ * alive (live 2026-12-18 17:53-18:06, WAITING + zero quotes all run). */
+internal fun feedLabel(streamOpen:Boolean,lastPollOkAgeMs:Long):String=when{
+    streamOpen->"CONNECTED"
+    lastPollOkAgeMs in 0L..5_000L->"PHONE_WATCH"
+    lastPollOkAgeMs in 5_001L..120_000L->"PHONE_WATCH_STALE"
+    else->"WAITING"}
+
 /** Phone-watch latch (live 2026-12-18 thrash): only a FRESH phone-watch
  * sample at/above 35 may turn the server stream on. Server/drained
  * samples can turn it off (below 34) but never on — stale queued quotes
@@ -103,6 +111,11 @@ internal class KalshiPatternLiveWorker(
     private val fastArms=HashMap<Int,String>()
     private var plannedStreamClose=false
     private var lastPhonePollMs=0L
+    private var lastPhonePollOkMs=0L
+    private var phonePollFailures=0
+    private var lastPhonePollFailLogMs=0L
+    private var lastPhonePollError:String?=null
+    private var phonePollSeq=0L
     private var phoneWatchServerOn=false
     private var rearmNotBeforeMs=0L
     private var streamRetryAt=0L
@@ -627,15 +640,35 @@ internal class KalshiPatternLiveWorker(
      * Feeds the same state machine; unsigned samples can lock the side and
      * trigger stream-on at 35, never place orders themselves. */
     private fun phoneWatchPoll(now:Long){
-        if(now-lastPhonePollMs<400L){sleep(100);return}
+        if(now-lastPhonePollMs<400L)return
         lastPhonePollMs=now
         val m=markets.values.filter{now<it.close.toEpochMilli()}
             .minByOrNull{it.close}?:return
-        val q=api.publicQuote(m.ticker)?:return
-        lastQuoteMs=KalshiServerClock.nowMs()
+        val result=api.publicQuote(m.ticker)
+        val q=result.bidAsk
+        if(q==null){
+            phonePollFailures++;lastPhonePollError=result.error
+            if(now-lastPhonePollFailLogMs>=30_000L){
+                lastPhonePollFailLogMs=now
+                ledger.log("PHONE_WATCH_POLL_FAIL",
+                    "market=${m.ticker} failures=$phonePollFailures reason=${result.error}")
+            }
+            return
+        }
+        if(phonePollFailures>0)ledger.log("PHONE_WATCH_POLL_OK",
+            "market=${m.ticker} recoveredAfterFailures=$phonePollFailures")
+        phonePollFailures=0;lastPhonePollError=null
+        lastPhonePollOkMs=KalshiServerClock.nowMs()
+        lastQuoteMs=lastPhonePollOkMs
         val quote=KalshiPatternCatalog.Quote(m.ticker,java.time.Instant.ofEpochMilli(now),
-            q.first,q.second,"phone-watch",0L)
-        handleDzSample(m,KalshiPhoneApi.PatternSample(quote,"PHONE_WATCH",m.close))
+            q.first,q.second,"phone-watch",++phonePollSeq)
+        val sample=KalshiPhoneApi.PatternSample(quote,"PHONE_WATCH",m.close)
+        // Recorder must see phone-watch quotes too: it only received
+        // server-stream frames, so CSV showed 4041 NO_QUOTE rows while
+        // the phone was (supposed to be) watching (live 2026-12-18).
+        trace?.quote(KalshiPatternStream.Frame(m.ticker,sample,now,
+            "phone-watch",phonePollSeq,null,now,true),m.close.toEpochMilli())
+        handleDzSample(m,sample)
     }
     private fun captureDeadZone(stream:KalshiPatternStream?=liveStream,
                                  waitMs:Long=KalshiDeadZoneStrategy.MONITOR_MS):Boolean{
@@ -1202,7 +1235,8 @@ internal class KalshiPatternLiveWorker(
         val m=markets.values.firstOrNull()
         if(active()&&now-lastQuoteMs>120_000L)
             plainNotify("no-quotes:${now/3_600_000L}","No price quotes",
-                "No price quotes for over 2 minutes while trading is active")
+                "No price quotes for over 2 minutes while trading is active"+
+                (lastPhonePollError?.let{" — phone quote check failing: $it"}?:""))
         if(KalshiPhoneApi.inRateLimitCooldown()){
             if(cooldownSinceMs==0L)cooldownSinceMs=now
             else if(now-cooldownSinceMs>300_000L)
@@ -1221,7 +1255,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("NO_TRADES_ALERT","reason=$reason")
             runCatching{noTradeAlert(reason)}
         }
-        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget()} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} entryWindowStart=${m?.close?.minusSeconds(240)} feed=${if(liveStream?.closed==false)"CONNECTED" else "WAITING"}")
+        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget()} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} entryWindowStart=${m?.close?.minusSeconds(240)} feed=${feedLabel(liveStream?.closed==false,if(lastPhonePollOkMs==0L)Long.MAX_VALUE else now-lastPhonePollOkMs)} pollFailures=$phonePollFailures")
     }
     private fun auditQuote(now:Long){
         if(!auditHours(now)||exposure()||now-lastAuditQuote<15000L)return
@@ -1305,6 +1339,12 @@ internal class KalshiPatternLiveWorker(
                     // An open position must not wait at the minute boundary for an exit.
                     // Preserve minute entry history when possible, but do not pre-wait six seconds.
                     position!=null && (liveStream==null||sellRetryPollDue(now)) && now>=nextExitPoll && !uncertainExit -> pollPosition(now)
+                    // Phone-watch poll first when due: discovery/funding
+                    // network calls (up to 18s timeouts) starved it for
+                    // minutes live 2026-12-18. Other branches run on
+                    // iterations where the poll is not due.
+                    active() && liveStream==null && markets.isNotEmpty() &&
+                        now-lastPhonePollMs>=400L -> phoneWatchPoll(now)
                     !exposure() && balanceRefreshNeeded && now-lastBalanceAttempt>=15000L -> {
                         lastBalanceAttempt=now
                         wager=ledger.checkRisk(api.balance())

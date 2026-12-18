@@ -63,4 +63,12 @@ class KalshiRearmPolicyTest {
         assertEquals(300_000L,settlementRetryDelayMs(4))
         assertEquals(300_000L,settlementRetryDelayMs(100))
     }
+    @Test fun feedLabelShowsPhoneWatchHealth(){
+        assertEquals("CONNECTED",feedLabel(true,Long.MAX_VALUE))
+        assertEquals("PHONE_WATCH",feedLabel(false,400L))
+        assertEquals("PHONE_WATCH_STALE",feedLabel(false,60_000L))
+        assertEquals("WAITING",feedLabel(false,Long.MAX_VALUE))
+        assertEquals("WAITING",feedLabel(false,121_000L))
+    }
 }
+
