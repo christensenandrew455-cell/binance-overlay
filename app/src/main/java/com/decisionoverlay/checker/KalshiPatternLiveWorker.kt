@@ -11,6 +11,22 @@ internal fun streamRetryDelayMs(failure:String?,backoffMs:Long):Long=
     if(KalshiApiErrors.isRateLimitedMessage(failure))60_000L
     else backoffMs.coerceAtMost(8_000L)
 
+/** Planned stream ends (rotation at ~285s, market close) end the server
+ * arm with definite proof no order was sent (fast_idle). Those must
+ * re-arm on the replacement stream, not suppress the fast trigger for
+ * the rest of the market (live 2026-12-18: arm died at first rotation,
+ * every buy that market was phone-side). Fault ends keep the old
+ * phone-side fallback + suppression for that market. */
+internal fun fastIdleRearms(reason:String):Boolean=
+    reason in setOf("STREAM_ROTATE","MARKET_CLOSED","MARKET_ROLL_OR_EXPOSURE")
+
+/** A definite buy rejection (momentum lost / price moved / 429) or a
+ * cooldown-blocked cross should hand the next cross back to the
+ * server trigger instead of retrying phone-side into the same wall. */
+internal fun buyRejectionRearms(code:String):Boolean=
+    "PATTERN_ENTRY_MOMENTUM_LOST" in code||"PATTERN_ENTRY_PRICE_MOVED" in code||
+    KalshiPositionSafety.isRateLimited(code)
+
 /**
  * Real-order foreground worker, never paper fills. One account-wide open position.
  * Exact minute observations from the authenticated bridge; no fabricated/backfilled quotes.
@@ -43,6 +59,7 @@ internal class KalshiPatternLiveWorker(
     private var liveStreamArmed=false
     private var armedTicker:String?=null
     private var armSuppressedTicker:String?=null
+    private var rearmPendingTicker:String?=null
     private var armedCycle=0
     private val fastEvents=java.util.concurrent.ConcurrentLinkedQueue<org.json.JSONObject>()
     private val fastArms=HashMap<Int,String>()
@@ -101,7 +118,21 @@ internal class KalshiPatternLiveWorker(
         val eligible=candidates.filter{it.close==earliest}
         val current=liveStream
         if(fastMarket!=null&&current!=null&&!current.closed&&now>=fastMarket!!.close.toEpochMilli())return
-        val armCandidate=null // dead-zone: no server-armed entry, phone holds state
+        // Pending re-arm (definite rejection / cooldown-blocked cross /
+        // fast_rejected): rotate the unarmed stream so the replacement
+        // stream carries a fresh server arm seeded with locked side,
+        // hit evidence, cycle and stake. Flat only; a phone fill during
+        // the drain cancels the rotation (position blocks arming).
+        if(rearmPendingTicker!=null&&liveStream!=null&&!liveStreamArmed&&
+            !KalshiPhoneApi.inRateLimitCooldown()&&position==null&&pendingEntry==null&&pendingExit==null&&
+            eligible.singleOrNull()?.ticker==rearmPendingTicker&&rearmPendingTicker!=armSuppressedTicker){
+            val ticker=rearmPendingTicker;rearmPendingTicker=null
+            ledger.log("DEADZONE_FAST_REARM_ROTATE","market=$ticker rotating stream to re-arm server trigger")
+            drainQueuedQuotes(liveStream!!)
+            if(position==null&&pendingEntry==null&&pendingExit==null){
+                fastMarket=null;closeLiveStream();streamRetryAt=0L;streamBackoff=1000L
+            }
+        }
         if(current!=null&&(current.closed||current.markets.map{it.ticker}.toSet()!=eligible.map{it.ticker}.toSet())){
             val failed=current.closed&&eligible.isNotEmpty()&&current.failure !in setOf("STREAM_ROTATE","MARKET_CLOSED")
             ledger.log("PATTERN_STREAM_END","reason="+(current.failure?:"MARKET_ROLL_OR_EXPOSURE"))
@@ -265,6 +296,7 @@ internal class KalshiPatternLiveWorker(
             dz.claimed=true
         }
         armedTicker=m.ticker;armedCycle=dz.cycle+1;fastMarket=m
+        if(rearmPendingTicker==m.ticker)rearmPendingTicker=null
         val arm=org.json.JSONObject().put("anchorCents",anchor).put("wagerCents",budget)
             .put("percent",ledger.selectedPercent()).put("cycle",armedCycle)
         val side=dz.state.side
@@ -315,21 +347,37 @@ internal class KalshiPatternLiveWorker(
                 if(dz!=null&&dz.totalBought.signum()==0){ledger.deadZoneNoFill(ticker);dz.claimed=false}
                 if(reason.contains("PATTERN_NOT_MATCHED"))dz?.let{it.rejectedAttempts++}
                 if(reason.contains("PATTERN_FUNDING_REQUIRED"))fastMarket?.let{fundedShards.remove(it.exchangeIndex)}
-                // Phone-side buy resumes on the next fresh cross.
+                // Definite rejection, no order placed: re-arm server-side
+                // for the next fresh cross (same cycle idempotency key if
+                // no buy was recorded). FAST_DISARMED faults suppress.
+                if(!reason.startsWith("FAST_DISARMED"))rearmPendingTicker=ticker
             }
             "fast_unknown"->{liveStreamArmed=false;armedTicker=null;force("DEADZONE_FAST_UNKNOWN")}
             "fast_idle"->{
                 // Server emits fast_idle only when the arm never fired:
-                // definite proof no order was sent. Disarm, release the
-                // claim, fall back to phone-side buys this market. Never
-                // review-lock or force-stop over a no-order stream end.
-                ledger.log("DEADZONE_FAST_IDLE","market=$ticker reason=${e.optString("reason")} no order sent; phone-side fallback")
-                if(fastMarket?.ticker==ticker)fastMarket=null
-                liveStreamArmed=false;armedTicker=null;armSuppressedTicker=ticker
-                val dz=dzMarkets[ticker]
-                if(dz!=null&&dz.totalBought.signum()==0&&dz.receipt==null){
-                    runCatching{ledger.releaseUnsubmittedFastClaim(ticker,"SERVER_CONFIRMED_IDLE")}
-                    dz.claimed=false
+                // definite proof no order was sent. Never review-lock or
+                // force-stop over a no-order stream end.
+                val reason=e.optString("reason")
+                liveStreamArmed=false;armedTicker=null
+                if(fastIdleRearms(reason)){
+                    // Planned rotation/close: keep the claim and locked
+                    // side/hit evidence; buildFastArm re-arms on the
+                    // replacement stream (seeded, same cycle until a buy
+                    // is recorded, so the client-order id is unchanged
+                    // and a double-buy cannot slip through). Phone buys
+                    // stay suppressed only while an arm is live; between
+                    // idle and re-arm a phone cross may still trade, and
+                    // a fill then blocks arming (flat-only gate).
+                    ledger.log("DEADZONE_FAST_DISARM","market=$ticker reason=$reason no order sent; re-arm on next stream")
+                }else{
+                    ledger.log("DEADZONE_FAST_IDLE","market=$ticker reason=$reason no order sent; phone-side fallback")
+                    if(fastMarket?.ticker==ticker)fastMarket=null
+                    armSuppressedTicker=ticker
+                    val dz=dzMarkets[ticker]
+                    if(dz!=null&&dz.totalBought.signum()==0&&dz.receipt==null){
+                        runCatching{ledger.releaseUnsubmittedFastClaim(ticker,"SERVER_CONFIRMED_IDLE")}
+                        dz.claimed=false
+                    }
                 }
             }
             else->ledger.log("FAST_EVENT_IGNORED","type=${e.optString("type")}")
@@ -396,13 +444,18 @@ internal class KalshiPatternLiveWorker(
         if(prior==null){skip("NO_PRIOR_QUOTE");return}
         if(position!=null||pendingEntry!=null||pendingExit!=null){skip("EXPOSURE_OPEN");return}
         if(!entryAllowed()){skip("ENTRY_NOT_ALLOWED active=${active()} review=${reviewMarket!=null} dailyProfit=${ledger.dailyProfitReached()} canOpen=${api.canOpenNewPosition()}");return}
+        if(KalshiPhoneApi.inRateLimitCooldown()){
+            // Do not burn a cycle/claim on a locally-sealed 429 (live
+            // 11:09: momentum rejection, instant phone retry into 429,
+            // then a 59s-stale queued cross). Hand next cross to server.
+            skip("RATE_LIMIT_COOLDOWN");rearmPendingTicker=m.ticker;return}
         if(ledger.fundingPending()!=null){skip("FUNDING_PENDING");return}
         // Drained rotation/market-close frames can arrive after close;
         // they update state but must never claim/buy a closed market.
         if(KalshiServerClock.nowMs()>=m.close.toEpochMilli()){skip("MARKET_CLOSED");return}
         ledger.dailyCutoffReason()?.let{skip(it);return}
         val entryAgeMs=KalshiServerClock.nowMs()-entry.quote.observedAt.toEpochMilli()
-        if(entryAgeMs !in 0L..6000L){skip("STALE_OR_FUTURE_QUOTE ageMs=$entryAgeMs");return}
+        if(entryAgeMs !in 0L..6000L){skip("STALE_OR_FUTURE_QUOTE ageMs=$entryAgeMs");rearmPendingTicker=m.ticker;return}
         if(m.exchangeIndex in unavailableShards){skip("FUNDING_UNAVAILABLE shard=${m.exchangeIndex}");return}
         // Cap server-rejected attempts per market: one attempt per fresh
         // cross, and after 3 PATTERN_NOT_MATCHED rejections stand down this
@@ -460,6 +513,7 @@ internal class KalshiPatternLiveWorker(
                 if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(m.ticker);dz.claimed=false}
                 if("PATTERN_NOT_MATCHED" in code)dz.rejectedAttempts++
                 if(code=="HTTP_409_PATTERN_FUNDING_REQUIRED"){fundedShards.remove(m.exchangeIndex);unavailableShards.remove(m.exchangeIndex)}
+                if(buyRejectionRearms(code))rearmPendingTicker=m.ticker
             }else force("DEADZONE_ENTRY_REVIEW: "+code)
         }
     }
@@ -475,6 +529,7 @@ internal class KalshiPatternLiveWorker(
             dz.nextSellAt=nowMs+KalshiDeadZoneStrategy.SELL_RETRY_MS
             ledger.log("DEADZONE_SELL_SKIP","market=${m.ticker} signal=$signal reason=$reason")
         }
+        if(KalshiPhoneApi.inRateLimitCooldown())return // level-triggered; retry after cooldown, no attempt burned
         val p=position
         if(p==null){skip("NO_POSITION_STATE_DESYNC holding=${dz.state.holding}");return}
         if(p.market.ticker!=m.ticker){skip("POSITION_TICKER_MISMATCH position=${p.market.ticker}");return}
@@ -922,7 +977,14 @@ internal class KalshiPatternLiveWorker(
                         ledger.log("PATTERN_LIVE_SCAN","reason=API_RATE_LIMIT_COOLDOWN")
                         lastCooldownLogAt=cooldownNow
                     }
-                    sleep(1000);continue
+                    // Keep draining quotes during cooldown: sleeping here
+                    // let frames age ~60s in the queue, so the cross was
+                    // stale-skipped after cooldown (live 11:10). Buys/sells
+                    // are gated on cooldown in dzBuy/dzSell; a live server
+                    // arm is unaffected by the phone's local seal.
+                    if(liveStream!=null&&markets.isNotEmpty())captureDeadZone(waitMs=250L)
+                    else sleep(250)
+                    continue
                 }
                 val now=KalshiServerClock.nowMs()
                 rollMarkets(now)
