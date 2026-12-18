@@ -12,6 +12,11 @@ class KalshiRearmPolicyTest {
         assertFalse(fastIdleRearms("UPSTREAM_CLOSED"))
         assertFalse(fastIdleRearms(""))
     }
+    @Test fun zeroFillSellRearmsServerTrigger(){
+        assertTrue(exitRearmsServerSell(1,false)) // remainder incl. zero-fill
+        assertFalse(exitRearmsServerSell(0,false)) // flat: buy arm path instead
+        assertFalse(exitRearmsServerSell(1,true)) // STOP: no new orders
+    }
     @Test fun definiteBuyRejectionsHandNextCrossToServer(){
         assertTrue(buyRejectionRearms("HTTP_409_PATTERN_ENTRY_MOMENTUM_LOST"))
         assertTrue(buyRejectionRearms("HTTP_409_PATTERN_ENTRY_PRICE_MOVED"))

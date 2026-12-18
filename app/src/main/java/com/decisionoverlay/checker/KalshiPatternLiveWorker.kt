@@ -27,6 +27,13 @@ internal fun buyRejectionRearms(code:String):Boolean=
     "PATTERN_ENTRY_MOMENTUM_LOST" in code||"PATTERN_ENTRY_PRICE_MOVED" in code||
     KalshiPositionSafety.isRateLimited(code)
 
+/** Andrew sequence audit 2026-12-18: every transition hands the next
+ * trigger back to the server immediately. A zero-fill sell still holds
+ * the position, so it re-arms the server sell (attempt-bounded) instead
+ * of dropping to phone-side retries for the rest of the market. */
+internal fun exitRearmsServerSell(remainingSignum:Int,stopped:Boolean):Boolean=
+    remainingSignum>0&&!stopped
+
 /**
  * Real-order foreground worker, never paper fills. One account-wide open position.
  * Exact minute observations from the authenticated bridge; no fabricated/backfilled quotes.
@@ -328,17 +335,29 @@ internal class KalshiPatternLiveWorker(
     private fun buildSellArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?{
         val m=eligible.singleOrNull()?:return null
         if(stopped()||m.ticker==sellArmSuppressedTicker)return null
-        val p=position?:return null
-        if(p.market.ticker!=m.ticker||pendingEntry!=null||pendingExit!=null||uncertainExit)return null
-        if(p.remaining.signum()<=0)return null
+        if(pendingExit!=null||uncertainExit)return null
+        // Provisional arm from the signed buy receipt while fill-history
+        // accounting is still pending: sell35 must be server-armed right
+        // after the buy fills, not seconds later when accounting lands.
+        val p=position;val pending=pendingEntry
+        val token:String;val side:String;val qty:java.math.BigDecimal
+        when{
+            p!=null&&p.market.ticker==m.ticker&&pending==null->{
+                if(p.remaining.signum()<=0)return null
+                token=p.receipt.token;side=p.rule.side;qty=p.remaining}
+            p==null&&pending!=null&&pending.market.ticker==m.ticker->{
+                if(pending.receipt.filled.signum()<=0)return null
+                token=pending.receipt.token;side=pending.rule.side;qty=pending.receipt.filled}
+            else->return null
+        }
         val dz=dzMarkets[m.ticker]?:return null
         if(!dz.state.holding||dz.attempt>=KalshiDeadZoneStrategy.MAX_SELL_ATTEMPTS)return null
         sellArmedTicker=m.ticker;sellArmedAttempt=dz.attempt+1
-        val arm=org.json.JSONObject().put("position",p.receipt.token)
-            .put("side",p.rule.side).put("qty",p.remaining.toPlainString())
+        val arm=org.json.JSONObject().put("position",token)
+            .put("side",side).put("qty",qty.toPlainString())
             .put("guardPassed",dz.state.guardPassed).put("cycle",dz.cycle)
             .put("attempt",sellArmedAttempt)
-        ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=${p.rule.side} qty=${p.remaining} guardPassed=${dz.state.guardPassed} attempt=$sellArmedAttempt")
+        ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty guardPassed=${dz.state.guardPassed} attempt=$sellArmedAttempt provisional=${p==null}")
         return arm
     }
     private fun drainFastEvents(){
@@ -370,8 +389,9 @@ internal class KalshiPatternLiveWorker(
                     dz.receipt=receipt;dz.totalBought+=receipt.filled
                     pendingEntry=PendingEntry(m,rule,receipt)
                     ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
+                    dz.state.onBuyFilled() // guard tracking starts at fill, not accounting
                     recoverAccounting(KalshiServerClock.nowMs())
-                    if(position!=null)dz.state.onBuyFilled()
+                    if(pendingEntry!=null)rotateStreamForRearm() // arm sell35 from receipt now
                 }catch(ex:Exception){force("DEADZONE_FAST_RESULT_REVIEW: "+errorCode(ex))}
             }
             "fast_rejected"->{
@@ -474,7 +494,7 @@ internal class KalshiPatternLiveWorker(
         val current=liveStream?:return
         // While holding, drained quotes must not phone-sell ahead of the
         // server arm being installed on the replacement stream.
-        sellRotationSuppress=position!=null
+        sellRotationSuppress=position!=null||pendingEntry!=null
         try{drainQueuedQuotes(current)}finally{sellRotationSuppress=false}
         fastMarket=null // arm already resolved; not a lost-stream review
         closeLiveStream()
@@ -577,8 +597,9 @@ internal class KalshiPatternLiveWorker(
             dz.receipt=receipt;dz.totalBought+=receipt.filled
             pendingEntry=PendingEntry(m,rule,receipt)
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
+            dz.state.onBuyFilled()
             recoverAccounting(KalshiServerClock.nowMs())
-            if(position!=null)dz.state.onBuyFilled()
+            if(pendingEntry!=null)rotateStreamForRearm()
         }catch(ex:Exception){
             val code=errorCode(ex)
             val definite=code.startsWith("HTTP_409_")||code.startsWith("HTTP_429_")||code.startsWith("HTTP_400_")||code.startsWith("HTTP_403_")
@@ -749,7 +770,7 @@ internal class KalshiPatternLiveWorker(
                 pendingEntry=null
                 // Arm the server sell trigger now: rotate the unarmed
                 // stream so its replacement carries the sell arm.
-                if(!stopped()&&position!=null)rotateStreamForRearm()
+                if(!stopped()&&position!=null&&!(sellStreamArmed&&sellArmedTicker==e.market.ticker))rotateStreamForRearm()
                 nextExitPoll=0L
                 wager=null
             }else if(x!=null){
@@ -769,7 +790,7 @@ internal class KalshiPatternLiveWorker(
                 } else {
                     ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
                     nextExitPoll=if(f.quantity.signum()>0)0L else KalshiServerClock.nowMs()+exitPollMs
-                    if(f.quantity.signum()>0&&!stopped())rotateStreamForRearm() // re-arm sell for remainder
+                    if(exitRearmsServerSell(remaining.signum(),stopped()))rotateStreamForRearm() // re-arm sell for remainder, zero-fill included
                 }
             }
             ledger.pendingAccounting("TRADING_ACTIVE")
