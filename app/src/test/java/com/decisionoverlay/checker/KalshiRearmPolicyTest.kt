@@ -70,5 +70,11 @@ class KalshiRearmPolicyTest {
         assertEquals("WAITING",feedLabel(false,Long.MAX_VALUE))
         assertEquals("WAITING",feedLabel(false,121_000L))
     }
+    @Test fun balanceAlertNotFiredDuringReviewExposure(){
+        assertFalse(balanceTooLowAlert(true,true,false,50L)) // disconnect review
+        assertFalse(balanceTooLowAlert(true,false,false,50L))
+        assertFalse(balanceTooLowAlert(true,false,true,50L))
+        assertTrue(balanceTooLowAlert(true,false,true,20L))
+    }
 }
 

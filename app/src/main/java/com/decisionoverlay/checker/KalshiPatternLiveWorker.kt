@@ -42,6 +42,12 @@ internal fun settlementRetryDelayMs(failures:Int):Long=when{
 
 /** Heartbeat feed label: WAITING hid whether phone-watch polling was
  * alive (live 2026-12-18 17:53-18:06, WAITING + zero quotes all run). */
+/** Balance-too-low only when stake itself is too small and entries are
+ * otherwise allowed: desiredBudget()=0 during review/exposure fired a
+ * false alert live 2026-12-18 after a Wi-Fi disconnect. */
+internal fun balanceTooLowAlert(active:Boolean,exposure:Boolean,entryAllowed:Boolean,stakeCents:Long):Boolean=
+    active&&!exposure&&entryAllowed&&stakeCents<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
+
 internal fun feedLabel(streamOpen:Boolean,lastPollOkAgeMs:Long):String=when{
     streamOpen->"CONNECTED"
     lastPollOkAgeMs in 0L..5_000L->"PHONE_WATCH"
@@ -153,6 +159,8 @@ internal class KalshiPatternLiveWorker(
                         reviewMarket=m;nextReviewAt=0L
                         ledger.pendingAccounting("FAST_ENTRY_VERIFYING")
                         ledger.log("FAST_STREAM_VERIFY","market=${m.ticker} reason=${failure?:"NO_TERMINAL_FRAME"}; no new orders until exchange review")
+                        plainNotify("stream-lost:${m.ticker}","Connection lost",
+                            "Connection lost while watching for a trade — check Wi-Fi. Checking whether any order went through; trading resumes automatically once confirmed.")
                     }else force("FAST_ENTRY_REVIEW: STREAM_ENDED_WITHOUT_RESULT")
                 }
             }
@@ -1235,7 +1243,7 @@ internal class KalshiPatternLiveWorker(
         val m=markets.values.firstOrNull()
         if(active()&&now-lastQuoteMs>120_000L)
             plainNotify("no-quotes:${now/3_600_000L}","No price quotes",
-                "No price quotes for over 2 minutes while trading is active"+
+                "No price quotes for over 2 minutes — check Wi-Fi / internet connection"+
                 (lastPhonePollError?.let{" — phone quote check failing: $it"}?:""))
         if(KalshiPhoneApi.inRateLimitCooldown()){
             if(cooldownSinceMs==0L)cooldownSinceMs=now
@@ -1243,7 +1251,7 @@ internal class KalshiPatternLiveWorker(
                 plainNotify("cooldown:${cooldownSinceMs/3_600_000L}","Rate limit cooldown",
                     "Kalshi rate limit cooldown has lasted over 5 minutes")
         }else cooldownSinceMs=0L
-        if(active()&&desiredBudget()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
+        if(balanceTooLowAlert(active(),exposure(),entryAllowed(),ledger.dailyStake()))
             plainNotify("balance-low:${KalshiDeadZoneStrategy.day()}","Balance too low",
                 "Balance too low to trade; stake is under one contract")
         ledger.dailyCutoffReason()?.let{
@@ -1328,7 +1336,12 @@ internal class KalshiPatternLiveWorker(
                 if(!exposure()&&ledger.dailyProfitReached()&&active())ledger.pendingAccounting(ledger.dailyCutoffReason()?:"DAILY_CUTOFF")
                 maintainLiveStream(now)
                 when{
-                    reviewMarket!=null -> reviewLostStream(now)
+                    // Review only when actually due (settlement+60s):
+                    // taking this branch unconditionally busy-looped and
+                    // starved phone-watch polling for the next market
+                    // during a disconnect review (live 2026-12-18).
+                    reviewMarket!=null && now>=reviewMarket!!.close.toEpochMilli()+60_000L &&
+                        now>=nextReviewAt -> reviewLostStream(now)
                     pendingEntry!=null || pendingExit!=null -> recoverAccounting(now)
                     // Only take this branch when a settlement attempt is
                     // actually due; otherwise it monopolizes the loop for
