@@ -34,6 +34,19 @@ internal fun buyRejectionRearms(code:String):Boolean=
 internal fun exitRearmsServerSell(remainingSignum:Int,stopped:Boolean):Boolean=
     remainingSignum>0&&!stopped
 
+/** Phone-watch latch (live 2026-12-18 thrash): only a FRESH phone-watch
+ * sample at/above 35 may turn the server stream on. Server/drained
+ * samples can turn it off (below 34) but never on — stale queued quotes
+ * at 35+ reopened the stream every ~400ms while price sat at 28,
+ * defeating the hosting-usage cut. */
+internal fun phoneWatchLatch(current:Boolean,sideAsk:java.math.BigDecimal?,phoneSample:Boolean):Boolean=
+    when{
+        sideAsk==null->current
+        sideAsk<java.math.BigDecimal(34)->false
+        phoneSample&&sideAsk>=java.math.BigDecimal(35)->true
+        else->current
+    }
+
 /**
  * Real-order foreground worker, never paper fills. One account-wide open position.
  * Exact minute observations from the authenticated bridge; no fabricated/backfilled quotes.
@@ -79,6 +92,8 @@ internal class KalshiPatternLiveWorker(
     private val fastArms=HashMap<Int,String>()
     private var plannedStreamClose=false
     private var lastPhonePollMs=0L
+    private var phoneWatchServerOn=false
+    private var rearmNotBeforeMs=0L
     private var streamRetryAt=0L
     private var streamBackoff=1000L
     private fun closeLiveStream(){
@@ -150,7 +165,8 @@ internal class KalshiPatternLiveWorker(
         // the drain cancels the rotation (position blocks arming).
         if(rearmPendingTicker!=null&&liveStream!=null&&!liveStreamArmed&&
             !KalshiPhoneApi.inRateLimitCooldown()&&position==null&&pendingEntry==null&&pendingExit==null&&
-            eligible.singleOrNull()?.ticker==rearmPendingTicker&&rearmPendingTicker!=armSuppressedTicker){
+            eligible.singleOrNull()?.ticker==rearmPendingTicker&&rearmPendingTicker!=armSuppressedTicker&&
+            now>=rearmNotBeforeMs&&(phoneWatchServerOn||exposure())){
             val ticker=rearmPendingTicker;rearmPendingTicker=null
             ledger.log("DEADZONE_FAST_REARM_ROTATE","market=$ticker rotating stream to re-arm server trigger")
             drainQueuedQuotes(liveStream!!)
@@ -186,8 +202,7 @@ internal class KalshiPatternLiveWorker(
         val gateDz=eligible.singleOrNull()?.let{dzMarkets[it.ticker]}
         val gateAsk=gateDz?.watchAsk
         val wantStream=exposure()||pendingEntry!=null||pendingExit!=null||reviewMarket!=null||
-            (gateDz?.state?.side!=null&&gateAsk!=null&&
-                gateAsk>=java.math.BigDecimal(if(liveStream!=null)34 else 35))
+            (gateDz?.state?.side!=null&&phoneWatchServerOn)
         if(liveStream!=null&&!wantStream&&position==null&&pendingEntry==null&&pendingExit==null){
             ledger.log("PHONE_WATCH_STREAM_OFF","market=${eligible.singleOrNull()?.ticker} sideAsk=$gateAsk server off below 34, phone watching")
             drainQueuedQuotes(liveStream!!)
@@ -452,7 +467,10 @@ internal class KalshiPatternLiveWorker(
                 // Definite rejection, no order placed: re-arm server-side
                 // for the next fresh cross (same cycle idempotency key if
                 // no buy was recorded). FAST_DISARMED faults suppress.
-                if(!reason.startsWith("FAST_DISARMED"))rearmPendingTicker=ticker
+                if(!reason.startsWith("FAST_DISARMED")){rearmPendingTicker=ticker
+                    // Position-cache rejections must not re-arm every second
+                    // (live thrash + missed-buy spam); wait for cache refresh.
+                    if(reason.contains("OPEN_POSITION"))rearmNotBeforeMs=KalshiServerClock.nowMs()+15_000L}
             }
             "fast_unknown"->{liveStreamArmed=false;armedTicker=null;force("DEADZONE_FAST_UNKNOWN")}
             "fast_idle"->{
@@ -590,7 +608,8 @@ internal class KalshiPatternLiveWorker(
         val prior=dz.prev
         val wasSide=dz.state.side
         val signal=dz.state.observe(sample.quote)
-        if(dz.state.side!=null)dz.watchAsk=sample.quote.ask(dz.state.side!!)
+        if(dz.state.side!=null){dz.watchAsk=sample.quote.ask(dz.state.side!!)
+            phoneWatchServerOn=phoneWatchLatch(phoneWatchServerOn,dz.watchAsk,sample.proof=="PHONE_WATCH")}
         if(wasSide==null&&dz.state.side!=null&&prior!=null){
             dz.hitPrior=prior;dz.hit=sample;dz.hitAtMs=sample.quote.observedAt.toEpochMilli()
             ledger.log("DEADZONE_HIT20","market=${m.ticker} side=${dz.state.side} ask=${sample.quote.ask(dz.state.side!!)}")
@@ -610,6 +629,12 @@ internal class KalshiPatternLiveWorker(
             missed("buy",m.ticker,"PHONE_WATCH_CROSS_BEFORE_SERVER");return}
         val rule=dz.state.rule()?:return
         val hitPrior=dz.hitPrior?:return;val hit=dz.hit?:return
+        if(hit.proof=="PHONE_WATCH"||hitPrior.proof=="PHONE_WATCH"){
+            // Hit was observed on unsigned phone quotes; server cannot
+            // verify that proof (live PROOF rejections burned the market
+            // to standdown). Server phoneSeed arm owns the next cross.
+            ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=PHONE_WATCH_HIT_UNSIGNED")
+            missed("buy",m.ticker,"PHONE_WATCH_HIT_UNSIGNED");rearmPendingTicker=m.ticker;return}
         // A BUY signal consumes the cross (a fresh cross is required to
         // retry), so every skip must log its reason; never fail silently.
         fun skip(reason:String){ledger.log("DEADZONE_SKIP","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} reason=$reason")

@@ -61,3 +61,30 @@ test("cached open position blocks definite, unknown order outcome not definite",
   await assert.rejects(a.submit(attempt),e=>e.definite&&e.message==="OPEN_POSITION_EXISTS");
   a.stop();
 });
+test("expired-market position does not block; stale cache does not block",async()=>{
+  const gateway=require("../lib/kalshi-pattern-gateway");
+  const now=Date.parse("2026-12-18T19:39:00Z");
+  const kalshi=async()=>({market_positions:[
+    {ticker:"KXBTC15M-26DEC181430-30",position_fp:"1.00"},
+    {ticker:"KXBTC15M-26DEC181445-45",position_fp:"0.00"}]});
+  assert.equal((await gateway.accountPositions(kalshi,now)).length,0);
+  const live=async()=>({market_positions:[{ticker:"KXBTC15M-26DEC181445-45",position_fp:"1.00"}]});
+  assert.equal((await gateway.accountPositions(live,now)).length,1);
+  const hitPrior=q(7900,8000),hit=q(8000,8100);
+  const{a}=arm({seed:{side:"NO",hitPrior,hit}});
+  a.cache={positions:[{ticker:"X"}],funds:{equityCents:5000,cashCents:5000,exchangeCashCents:5000}};
+  a.cacheAt=Date.now()-60000; // stale > TTL
+  a.observe(q(6100,6200));
+  const attempt=a.observe(q(6000,6100));
+  const record=await a.submit(attempt);
+  assert.equal(record.receipt.filled,"2.00");
+  a.stop();
+});
+test("same-timestamp prior/entry cross proof accepted",async()=>{
+  const dz=require("../lib/kalshi-deadzone");
+  const t=close-500000;
+  const s=(bid,ask,at,seq)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,observedAt:at,streamId:"s",streamSeq:seq,yesBid:bid,yesAsk:ask});
+  const r=dz.evidenceWithReason(s(2100,2200,t,1),s(1900,2000,t,2),s(3800,3900,t+1000,3),s(3900,4000,t+1000,4),
+    {id:95,mirrored:false,markUnits:4000,cycle:1,percent:1});
+  assert.ok(r.rule,JSON.stringify(r));
+});

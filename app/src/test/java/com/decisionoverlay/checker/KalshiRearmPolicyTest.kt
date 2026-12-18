@@ -24,4 +24,15 @@ class KalshiRearmPolicyTest {
         assertFalse(buyRejectionRearms("HTTP_409_PATTERN_NOT_MATCHED_EVIDENCE"))
         assertFalse(buyRejectionRearms("HTTP_409_OPEN_POSITION_EXISTS"))
     }
+    @Test fun phoneWatchLatchStaysOffBelow34(){
+        // Simulated minute below 34: zero stream-on, incl. stale server
+        // samples at 35+ from a drained queue (live thrash 14:39).
+        var on=false
+        repeat(150){ on=phoneWatchLatch(on,java.math.BigDecimal(28),true)
+            on=phoneWatchLatch(on,java.math.BigDecimal(36),false) // stale drained
+            assertFalse(on) }
+        on=phoneWatchLatch(on,java.math.BigDecimal(35),true); assertTrue(on)
+        on=phoneWatchLatch(on,java.math.BigDecimal("34.5"),false); assertTrue(on) // hysteresis
+        on=phoneWatchLatch(on,java.math.BigDecimal(33),false); assertFalse(on)
+    }
 }
