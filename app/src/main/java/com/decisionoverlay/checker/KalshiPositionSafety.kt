@@ -16,6 +16,11 @@ internal object KalshiPositionSafety {
             "HTTP_409_KALSHI_ORDER_REJECTED_409_TRADING_IS_PAUSED",
             "HTTP_409_KALSHI_ORDER_REJECTED_409_EXCHANGE_IS_PAUSED")
 
+    /** 429 is always transient: cooldown/retry, never a force-stop,
+     *  flat or exposed, resolved claim or not. */
+    fun isRateLimited(code:String):Boolean =
+        "429" in code || "RATE_LIMITED" in code
+
     fun mayRetryRead(code:String, transportFailure:Boolean):Boolean =
         transportFailure || code in setOf("HTTP_409_PATTERN_FILL_HISTORY_PENDING",
             "HTTP_409_PATTERN_FILLS_NOT_RECONCILED","HTTP_429_KALSHI_RATE_LIMITED",

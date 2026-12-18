@@ -989,6 +989,13 @@ internal class KalshiPatternLiveWorker(
                     }
                     sleep(3000);continue
                 }
+                if(KalshiPositionSafety.isRateLimited(errorCode(ex))){
+                    // 429 while flat (live 2026-12-18 08:52): cooldown and
+                    // retry. The claimed market's accounting settles later;
+                    // never force-stop for rate limiting alone.
+                    ledger.log("PATTERN_LIVE_SCAN","reason=API_RATE_LIMIT_COOLDOWN")
+                    sleep(5000);continue
+                }
                 if(ledger.hasUnresolvedPattern()||errorCode(ex).contains("TRADING_SESSION_")||
                     errorCode(ex).contains("TRADING_PASSWORD_REQUIRED")){force("PATTERN_WORKER_REVIEW");break}
                 sleep(1000)

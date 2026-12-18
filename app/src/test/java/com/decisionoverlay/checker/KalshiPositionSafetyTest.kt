@@ -28,4 +28,10 @@ class KalshiPositionSafetyTest {
         assertFalse(KalshiPositionSafety.mayRetryRead("HTTP_403_TRADING_SESSION_EXPIRED",false))
         assertFalse(KalshiPositionSafety.mayRetryRead("HTTP_409_PATTERN_FILL_SIDE_MISMATCH",false))
     }
+    @Test fun rateLimitIsAlwaysTransientNeverForceStop(){
+        assertTrue(KalshiPositionSafety.isRateLimited("HTTP_429_KALSHI_RATE_LIMITED"))
+        assertTrue(KalshiPositionSafety.isRateLimited("HTTP_429_KALSHI_ORDER_REJECTED_429_TOO_MANY_REQUESTS"))
+        assertFalse(KalshiPositionSafety.isRateLimited("HTTP_403_TRADING_SESSION_EXPIRED"))
+        assertFalse(KalshiPositionSafety.isRateLimited(""))
+    }
 }

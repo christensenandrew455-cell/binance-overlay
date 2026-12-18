@@ -1,6 +1,6 @@
 "use strict";
 const test=require("node:test"),assert=require("node:assert/strict");
-const {PatternBooks,sampleFor}=require("../lib/kalshi-pattern-live-stream");
+const {PatternBooks,sampleFor,managedCycleOf}=require("../lib/kalshi-pattern-live-stream");
 const btc="KXBTC15M-TEST",eth="KXETH15M-TEST";
 const snap=(ticker,seq,yes,no)=>({type:"orderbook_snapshot",sid:7,seq,msg:{market_ticker:ticker,yes_dollars_fp:yes,no_dollars_fp:no}});
 const delta=(ticker,seq,side,price,amount)=>({type:"orderbook_delta",sid:7,seq,msg:{market_ticker:ticker,side,price_dollars:price,delta_fp:amount}});
@@ -78,4 +78,18 @@ test("realistic first events: subscribed ack shapes then snapshot/delta accepted
  assert.equal(b.apply({type:"ok",sid:7,seq:3,msg:{market_tickers:[btc]}}),null);
  const q2=b.apply(snap(btc,4,[["0.4200","50.00"]],[["0.5700","50.00"]]));
  assert.ok(q2);assert.equal(q2.yes,"0.4300");
+});
+
+test("dead-zone fast arm integer cycle is not a managed cycle (build 990 regression)",()=>{
+ const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
+ const arm=new DeadZoneFastArm({claim:{ticker:"KXBTC15M-TEST",exchangeIndex:0,
+   closeTime:new Date(Date.now()+900000).toISOString()},
+   anchorCents:5000,wagerCents:50,percent:1,cycle:1,kalshi:async()=>({}),
+   readFunds:async()=>({equityCents:5000,cashCents:5000,exchangeCashCents:5000})});
+ assert.equal(arm.cycle,1);
+ assert.equal(managedCycleOf(arm),null);
+ assert.equal(managedCycleOf(null),null);
+ assert.equal(managedCycleOf({cycle:2}),null);
+ const managed={observe(){},expireCheckpoint(){},acceptInitial(){}};
+ assert.equal(managedCycleOf({cycle:managed}),managed);
 });
