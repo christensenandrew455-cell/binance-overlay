@@ -42,6 +42,7 @@ internal class KalshiPatternLiveWorker(
     private var nextReviewAt=0L
     private var liveStreamArmed=false
     private var armedTicker:String?=null
+    private var armSuppressedTicker:String?=null
     private var armedCycle=0
     private val fastEvents=java.util.concurrent.ConcurrentLinkedQueue<org.json.JSONObject>()
     private val fastArms=HashMap<Int,String>()
@@ -251,6 +252,7 @@ internal class KalshiPatternLiveWorker(
      * never in the trigger path (Andrew 2026-12-18). */
     private fun buildFastArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?{
         val m=eligible.singleOrNull()?:return null
+        if(m.ticker==armSuppressedTicker)return null // fast failed this market; phone-side only, re-arm next market
         if(!entryAllowed()||position!=null||pendingEntry!=null||pendingExit!=null)return null
         if(ledger.fundingPending()!=null||m.exchangeIndex in unavailableShards)return null
         if(ledger.dailyCutoffReason()!=null)return null
@@ -308,6 +310,7 @@ internal class KalshiPatternLiveWorker(
                 val reason=e.optString("reason")
                 ledger.log("DEADZONE_FAST_REJECTED","market=$ticker reason=$reason")
                 liveStreamArmed=false;armedTicker=null
+                if(reason.startsWith("FAST_DISARMED")){armSuppressedTicker=ticker;if(fastMarket?.ticker==ticker)fastMarket=null}
                 val dz=dzMarkets[ticker]
                 if(dz!=null&&dz.totalBought.signum()==0){ledger.deadZoneNoFill(ticker);dz.claimed=false}
                 if(reason.contains("PATTERN_NOT_MATCHED"))dz?.let{it.rejectedAttempts++}
@@ -315,7 +318,20 @@ internal class KalshiPatternLiveWorker(
                 // Phone-side buy resumes on the next fresh cross.
             }
             "fast_unknown"->{liveStreamArmed=false;armedTicker=null;force("DEADZONE_FAST_UNKNOWN")}
-            "fast_idle"->ledger.log("DEADZONE_FAST_IDLE","market=$ticker reason=${e.optString("reason")}")
+            "fast_idle"->{
+                // Server emits fast_idle only when the arm never fired:
+                // definite proof no order was sent. Disarm, release the
+                // claim, fall back to phone-side buys this market. Never
+                // review-lock or force-stop over a no-order stream end.
+                ledger.log("DEADZONE_FAST_IDLE","market=$ticker reason=${e.optString("reason")} no order sent; phone-side fallback")
+                if(fastMarket?.ticker==ticker)fastMarket=null
+                liveStreamArmed=false;armedTicker=null;armSuppressedTicker=ticker
+                val dz=dzMarkets[ticker]
+                if(dz!=null&&dz.totalBought.signum()==0&&dz.receipt==null){
+                    runCatching{ledger.releaseUnsubmittedFastClaim(ticker,"SERVER_CONFIRMED_IDLE")}
+                    dz.claimed=false
+                }
+            }
             else->ledger.log("FAST_EVENT_IGNORED","type=${e.optString("type")}")
         }
     }
@@ -657,10 +673,16 @@ internal class KalshiPatternLiveWorker(
             val dz=flat;val side=dz.state.side?:return
             val receipt=dz.receipt
             if(receipt==null){
-                // Claimed but no receipt: the buy outcome was unknown and
-                // already force-stopped for review. Log the actual blocker
-                // instead of NPE-looping on receipt!! every 20s.
-                ledger.log("SETTLEMENT_NO_RECEIPT","market=${dz.market.ticker} claimed with no buy receipt; manual review required, no settlement attempted")
+                if(dz.totalBought.signum()==0){
+                    // Claimed/armed but never bought: no trade, no P&L,
+                    // nothing to review. Release and move on.
+                    ledger.log("SETTLEMENT_NO_TRADE","market=${dz.market.ticker} claimed with no buy; claim released, no settlement needed")
+                    runCatching{ledger.deadZoneNoFill(dz.market.ticker)}
+                    dzMarkets.remove(dz.market.ticker)
+                    settled(dz.market.ticker,0L,dz.market.close.toEpochMilli())
+                    return
+                }
+                ledger.log("SETTLEMENT_NO_RECEIPT","market=${dz.market.ticker} bought with no receipt; manual review required, no settlement attempted")
                 return
             }
             val verified=try{api.recoverSettledEntry(dz.market.ticker,receipt.orderId,side)}

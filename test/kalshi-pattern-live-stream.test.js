@@ -65,3 +65,17 @@ test("crossed, locked and out-of-range books are never signed",()=>{
  assert.equal(sampleFor(c,{yes:"0.0000",no:null},at,at,"id",5),null);
  assert.ok(sampleFor(c,{yes:"0.4100",no:"0.6000"},at,at,"id",6));
 });
+
+test("realistic first events: subscribed ack shapes then snapshot/delta accepted",()=>{
+ const b=new PatternBooks([btc]);
+ assert.equal(b.apply({type:"subscribed",id:1,msg:{channel:"orderbook_delta",sid:7}}),null);
+ assert.equal(b.apply({type:"ok",id:2,msg:{}}),null);
+ const q=b.apply(snap(btc,1,[["0.4000","100.00"],["0.0000","5.00"]],[["0.5900",100]]));
+ assert.ok(q);assert.equal(q.yes,"0.4100");
+ const d=b.apply(delta(btc,2,"yes","0.4100","10.00"));
+ assert.ok(d);
+ // replacement snapshot (get_snapshot ack + fresh snapshot, seq continues)
+ assert.equal(b.apply({type:"ok",sid:7,seq:3,msg:{market_tickers:[btc]}}),null);
+ const q2=b.apply(snap(btc,4,[["0.4200","50.00"]],[["0.5700","50.00"]]));
+ assert.ok(q2);assert.equal(q2.yes,"0.4300");
+});
