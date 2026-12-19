@@ -61,13 +61,13 @@ test("total account balance remains distinct from the trade budget and shard cas
  assert.equal(planFunding({...input,wager:999999,manual:true}).budgetCents,total.cashCents);
  });
 
-test("fast entry checks total and primary shard balances concurrently without a second balance request",async()=>{
+test("fast entry checks total then primary shard balances sequentially (1/sec bucket, no burst)",async()=>{
  const {readMarketFunds}=require("../lib/kalshi-pattern-funding");
  let release,started=false,reads=0;
  const readTotal=()=>{reads++;return new Promise(resolve=>{release=()=>resolve(total);});};
  const kalshi=async(method,path)=>{assert.equal(method,"GET");assert.equal(path,"/portfolio/subaccounts/balances");started=true;return balances;};
  const promise=readMarketFunds({readTotal,kalshi,exchangeIndex:2});
- assert.equal(started,true);assert.equal(reads,1);release();
+ assert.equal(started,false);assert.equal(reads,1);release();
  assert.deepEqual(await promise,{...total,exchangeIndex:2,exchangeCashCents:804});
  const read=async()=>total;
  await assert.rejects(readMarketFunds({readTotal:read,kalshi:async()=>({subaccount_balances:[{subaccount_number:4,exchange_index:2,balance:"164.8400"}]}),exchangeIndex:2}),/FUNDING_PRIMARY_ACCOUNT_UNAVAILABLE/);

@@ -480,8 +480,11 @@ module.exports=async function handler(req,res){
         if(!m||!patternSchedule.coinForTicker(m.ticker)||!Number.isSafeInteger(m.exchangeIndex)||
           !Number.isFinite(Date.parse(m.closeTime))||Date.now()>=Date.parse(m.closeTime)||
           Date.now()<Date.parse(m.closeTime)-900000)return reject(res,409,"FUNDING_MARKET_STALE");
-        const [total,balances,positions]=await Promise.all([funds(),kalshi("GET","/portfolio/subaccounts/balances"),
-          body.fast===true?require("../lib/kalshi-pattern-gateway").accountPositions(kalshi):Promise.resolve([])]);
+        // Sequential portfolio reads: ~1/sec bucket, no burst allowance;
+        // parallel here + arm refresh 429'd at startup live 2026-12-18.
+        const total=await funds();
+        const balances=await kalshi("GET","/portfolio/subaccounts/balances");
+        const positions=body.fast===true?await require("../lib/kalshi-pattern-gateway").accountPositions(kalshi):[];
         const managed=body.fast===true&&body.managedCycle===true&&body.manual===true;
         const result=funding.planFunding({total,balances,destination:m.exchangeIndex,anchor:body.anchorCents,wager:body.wagerCents,manual:body.manual===true,managed});
         if(result.plan)return res.status(200).json({...result,proof:patternProof(req,"funding",result.plan)});

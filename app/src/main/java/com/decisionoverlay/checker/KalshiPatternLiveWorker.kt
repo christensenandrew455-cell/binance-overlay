@@ -290,7 +290,7 @@ internal class KalshiPatternLiveWorker(
                 {detail->ledger.log("STREAM_TIMESTAMP_DIAGNOSTIC",detail)},
                 {frame,close->trace?.quote(frame,close)},
                 {lastQuoteMs=KalshiServerClock.nowMs()})
-            traceEvaluation=true
+            traceEvaluation=true;streamStartedAtMs=now
             ledger.log("PATTERN_STREAM_START","markets="+eligible.joinToString(","){it.ticker}+" mode=orderbook_delta intervalMs=0 serverArmed=$liveStreamArmed sellArmed=$sellStreamArmed")
         }
         if(traceEvaluation!=evaluate){
@@ -300,6 +300,7 @@ internal class KalshiPatternLiveWorker(
         liveStream?.setEvaluationEnabled(evaluate)
     }
     private var lastCooldownLogAt=0L
+    private var streamStartedAtMs=0L
     private val minuteRanges=HashMap<String,KalshiLiveMinuteRange>()
     private fun flushMinute(now:Long,force:Boolean=false){
         for((ticker,r) in minuteRanges.toMap()){
@@ -1224,7 +1225,13 @@ internal class KalshiPatternLiveWorker(
             return
         }
         val s=ledger.status()
-        val result=api.patternFundingPlan(m,s.anchor,desiredBudget(),fast=true)
+        val result=try{api.patternFundingPlan(m,s.anchor,desiredBudget(),fast=true)}catch(e:Exception){
+            // 429/transient at startup (live 2026-12-18): armed server
+            // trigger is unaffected; defer funding, don't stick status
+            // at FUNDING_PENDING or log a worker error.
+            ledger.log("FUNDING_DEFERRED","reason=${errorCode(e)} retry after cooldown")
+            ledger.pendingAccounting("TRADING_ACTIVE");return
+        }
         require(result.getInt("destination")==m.exchangeIndex)
         val budget=result.getLong("budgetCents")
         val local=result.getLong("localCents")
@@ -1296,6 +1303,7 @@ internal class KalshiPatternLiveWorker(
             force("UNRESOLVED_POSITION_REVIEW");return
         }
         ledger.log("PATTERN_LIVE","PURE40 BTC only; first side to 20c; buy cross up 40c; sell cross down 40c; rebuy every cross; no guard/lower/cutoffs; percent=${ledger.selectedPercent()}% per trade; mode=${if(serverOnly)"SERVER_ONLY server watches all market incl hit-20" else "REGULAR phone watch, server at 35"}; 100 contracts maximum; -10%/+25% daily cutoffs")
+        lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
         // BRTI recorder DISABLED 2026-12-18: it held a second long-lived
@@ -1378,7 +1386,7 @@ internal class KalshiPatternLiveWorker(
                         lastDiscoveryCheck=now
                         refreshOneMarket(now)
                     }
-                    entryAllowed() && position==null && pendingEntry==null && pendingExit==null && now-lastFundingCheck>=5000L &&
+                    entryAllowed() && position==null && pendingEntry==null && pendingExit==null && now-lastFundingCheck>=5000L && (liveStream==null||now-streamStartedAtMs>=12000L) &&
                         (ledger.fundingPending()!=null || fundingPlan!=null ||
                          markets.values.any{needsFunding(it)}) -> prepareFunding(now)
                     // Capture while a position is open even if entries are
