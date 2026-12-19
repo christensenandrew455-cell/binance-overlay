@@ -438,7 +438,11 @@ internal class KalshiPatternLiveWorker(
         val m=eligible.singleOrNull()?:return null
         fun blocked(reason:String):org.json.JSONObject?{
             ledger.log("DEADZONE_ARM_BLOCKED","market=${m.ticker} reason=$reason")
-            if(reason.startsWith("CLAIM_BLOCKED"))plainNotify("arm-blocked:${m.ticker}",
+            // Only alert when actually recovering (>=35 on locked side):
+            // prior market just closing at rollover false-alerted live
+            // 2026-12-18 18:59, recovered/armed a minute later.
+            val recovering=(dzMarkets[m.ticker]?.watchAsk?:java.math.BigDecimal.ZERO)>=java.math.BigDecimal(35)
+            if(reason.startsWith("CLAIM_BLOCKED")&&recovering)plainNotify("arm-blocked:${m.ticker}",
                 "Server trigger not armed",
                 "Price is recovering but the fast buy trigger could not arm — an old market's settlement/accounting is stuck. Check the app.")
             return null}
