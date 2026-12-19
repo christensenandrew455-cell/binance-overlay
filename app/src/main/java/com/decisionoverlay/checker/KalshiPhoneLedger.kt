@@ -43,7 +43,11 @@ internal object KalshiLedgerRules {
         "FAST_ENTRY_REVIEW", "DEADZONE_ENTRY_REVIEW", "DEADZONE_EXIT_REVIEW",
         "PATTERN_ACCOUNTING_REVIEW", "PATTERN_SETTLEMENT_REVIEW",
         "PATTERN_WORKER_REVIEW", "UNRESOLVED_POSITION_REVIEW", "DEADZONE_FAST_SELL_REVIEW", "DEADZONE_FAST_RESULT_REVIEW",
-        "UNKNOWN_ORDER", "ORDER_UNCERTAIN", "MISSING_FILLS", "SETTLEMENT_REVIEW"
+        "UNKNOWN_ORDER", "ORDER_UNCERTAIN", "MISSING_FILLS", "SETTLEMENT_REVIEW",
+        // Live 2026-12-18 23:05: recovery settled +$0.03 cleanly but
+        // this force reason was missing here, so START stayed locked.
+        "DEADZONE_SELL_STREAM_LOST", "DEADZONE_FAST_SELL_UNKNOWN",
+        "DEADZONE_FAST_UNKNOWN", "DEADZONE_FAST_RESULT_NO_MARKET"
     ).any { reason.startsWith(it) }
     /** Migration guard: ALTER only when the column is actually absent.
      * Version-number checks alone double-added `percent` when upgrading

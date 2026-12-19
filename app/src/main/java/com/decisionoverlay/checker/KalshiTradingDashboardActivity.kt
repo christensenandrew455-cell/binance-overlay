@@ -298,8 +298,15 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                         check(request==startRequestId){"TRADING_SESSION_CLEARED"}
                         ledger.connectionVerified(funds)
                         ledger.unlockVerifiedFastReview()
-                        if(ledger.hasUncertainOrders()||ledger.status().locked||ledger.fundingPending()!=null)
+                        if(ledger.hasUncertainOrders()||ledger.status().locked||ledger.fundingPending()!=null){
+                            // Plain reason + auto-clear path in the log:
+                            // review locks clear here once recovery proves
+                            // nothing unresolved; drawdown locks re-check
+                            // against equity at START and never clear here.
+                            ledger.log("START_LOCK_REMAINS",
+                                "reason=${ledger.status().reason} uncertain=${ledger.hasUncertainOrders()} fundingPending=${ledger.fundingPending()!=null}; press START again after settlement/recovery completes")
                             error("HTTP_409_SAFETY_LOCK_REMAINS")
+                        }
                         funds
                     }
                     runOnUiThread{

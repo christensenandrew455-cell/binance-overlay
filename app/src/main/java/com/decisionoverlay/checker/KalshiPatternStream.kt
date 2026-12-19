@@ -7,6 +7,23 @@ import java.time.Instant
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
+/** Offer into a bounded quote queue, dropping the OLDEST stale frames
+ * when full instead of killing the stream. Live 2026-12-18 22:43:
+ * fast market queued 4096 frames while the worker rotated cycles;
+ * STREAM_OVERFLOW killed the reader, the server sell arm died with
+ * it, and the worker force-stopped holding a position. The server
+ * arms evaluate every tick server-side; the phone queue is a backup
+ * state feed, so freshest frames win and overflow is never fatal.
+ * Returns how many stale frames were dropped. */
+internal fun <T> offerCoalescing(queue:ArrayBlockingQueue<T>,item:T):Int{
+    var dropped=0
+    while(!queue.offer(item)){
+        if(queue.poll()==null)break
+        dropped++
+    }
+    return dropped
+}
+
 /** Ordered live entry observations; the only producer is the authenticated bridge. */
 internal class KalshiPatternStream(
     val markets:List<KalshiPhoneApi.PatternMarket>, private val call:Call,
@@ -24,6 +41,8 @@ internal class KalshiPatternStream(
         if(evaluating!=enabled){queue.clear();evaluating=enabled}
     }
     private val queue=ArrayBlockingQueue<Frame>(4096)
+    @Volatile var droppedStaleFrames=0L
+        private set
     @Volatile var closed=false
         private set
     @Volatile var failure:String?=null
@@ -107,7 +126,8 @@ internal class KalshiPatternStream(
                                 // Recorder (trace) failure must not interrupt trading quotes.
                                 runCatching{onFrame(received,market.close.toEpochMilli())}
                                 // Repeated best prices are audit observations, not new phone entry decisions.
-                                if(evaluating&&!frame.optBoolean("auditOnly",false)&&!queue.offer(received))error("STREAM_OVERFLOW")
+                                if(evaluating&&!frame.optBoolean("auditOnly",false))
+                                    droppedStaleFrames+=offerCoalescing(queue,received)
                             }
                         }
                         else->error("STREAM_BAD_MESSAGE")
@@ -118,6 +138,16 @@ internal class KalshiPatternStream(
             if(!closed)failure=e.message?.takeIf{Regex("^[A-Z0-9_]{1,120}$").matches(it)}?:"STREAM_DISCONNECTED"
         }finally{synchronized(evaluationLock){closed=true}}
     },"KalshiPatternStreamReader").apply{isDaemon=true;start()}
+    /** Drop all but the freshest [keep] queued frames. Draining
+     * thousands of stale quotes on rotation delays the replacement
+     * stream (and its server arm) for no benefit: stale buy/sell
+     * signals are age-gated anyway. Returns frames dropped. */
+    fun trimToLatest(keep:Int):Int{
+        var dropped=0
+        while(queue.size>keep){if(queue.poll()==null)break;dropped++}
+        droppedStaleFrames+=dropped
+        return dropped
+    }
     fun next(waitMs:Long):Frame?{
         if(discard)return null
         // Drain frames received before a natural end/rotation; only an

@@ -35,7 +35,10 @@ class KalshiLedgerRulesTest {
             "DEADZONE_ENTRY_REVIEW: HTTP_502_TIMEOUT",
             "DEADZONE_EXIT_REVIEW: HTTP_502_TIMEOUT",
             "PATTERN_ACCOUNTING_REVIEW: HTTP_409_X",
-            "UNRESOLVED_POSITION_REVIEW","UNKNOWN_ORDER: review Kalshi executions"))
+            "UNRESOLVED_POSITION_REVIEW","UNKNOWN_ORDER: review Kalshi executions",
+            // Live 2026-12-18 23:05: clean +$0.03 recovery, START locked.
+            "DEADZONE_SELL_STREAM_LOST market=KXBTC15M-X",
+            "DEADZONE_FAST_SELL_UNKNOWN","DEADZONE_FAST_UNKNOWN"))
             assertTrue(reason,KalshiLedgerRules.unlockableReviewReason(reason))
         for(reason in listOf("50% drawdown: automatic trading locked",
             "50% session drawdown: automatic trading locked","INVALID_ANCHOR","USER_STOP"))

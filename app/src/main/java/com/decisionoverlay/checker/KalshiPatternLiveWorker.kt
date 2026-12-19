@@ -20,6 +20,14 @@ internal fun streamRetryDelayMs(failure:String?,backoffMs:Long):Long=
 internal fun fastIdleRearms(reason:String):Boolean=
     reason in setOf("STREAM_ROTATE","MARKET_CLOSED","MARKET_ROLL_OR_EXPOSURE")
 
+/** Phone-side queue overflow is a local backlog, not an unknown order:
+ * control frames are read in order before quotes, and re-arming reuses
+ * the same cycle/attempt client-order id, so even if the arm fired in
+ * the disconnect gap the retry is idempotent, never a double trade.
+ * Overflow must re-arm (buy or sell), never review-lock/force-stop
+ * (live 2026-12-18 22:43 sell-armed overflow force-stopped holding). */
+internal fun streamOverflowRearms(failure:String?):Boolean=failure=="STREAM_OVERFLOW"
+
 /** Claimed-but-never-bought market may release its claim at close (not
  * close+60s) only with server proof no order was sent (fast_idle).
  * Live 2026-12-18 19:29: prior no-trade claim blocked the next
@@ -159,7 +167,7 @@ internal class KalshiPatternLiveWorker(
         drainFastEvents()
         fastMarket?.let{m->
             when(failure){
-                "STREAM_ROTATE","MARKET_CLOSED","MARKET_ROLL_OR_EXPOSURE"->{
+                "STREAM_ROTATE","MARKET_CLOSED","MARKET_ROLL_OR_EXPOSURE","STREAM_OVERFLOW"->{
                     // Server arm dies with the stream; a fired order would
                     // have delivered fast_result/fast_unknown before end
                     // (submit defers stream finish). Claim stays for re-arm.
@@ -197,7 +205,14 @@ internal class KalshiPatternLiveWorker(
             // armed at close with a position open = outcome unknown.
             sellStreamArmed=false
             val t=sellArmedTicker;sellArmedTicker=null
-            if(!stopped()&&position!=null&&pendingExit==null){
+            if(!stopped()&&position!=null&&pendingExit==null&&streamOverflowRearms(failure)){
+                // Local queue overflow only: re-arm the sell trigger on
+                // the replacement stream (same attempt id, guard state
+                // kept in dz state, first armed sample level-triggers).
+                // Phone dzSell stays suppressed in Server Only while
+                // the replacement arm installs; no force-stop/lock.
+                ledger.log("DEADZONE_SELL_DISARM","market=$t reason=STREAM_OVERFLOW no order uncertainty; re-arm sell trigger on next stream")
+            }else if(!stopped()&&position!=null&&pendingExit==null){
                 uncertainExit=true;force("DEADZONE_SELL_STREAM_LOST market=$t")
             }else ledger.log("DEADZONE_SELL_DISARM","market=$t stream closed; no sell order confirmed sent")
         }
@@ -233,7 +248,7 @@ internal class KalshiPatternLiveWorker(
             }
         }
         if(current!=null&&(current.closed||current.markets.map{it.ticker}.toSet()!=eligible.map{it.ticker}.toSet())){
-            val failed=current.closed&&eligible.isNotEmpty()&&current.failure !in setOf("STREAM_ROTATE","MARKET_CLOSED")
+            val failed=current.closed&&eligible.isNotEmpty()&&current.failure !in setOf("STREAM_ROTATE","MARKET_CLOSED")&&!streamOverflowRearms(current.failure)
             ledger.log("PATTERN_STREAM_END","reason="+(current.failure?:"MARKET_ROLL_OR_EXPOSURE"))
             if(failed&&liveStreamArmed&&exposure()&&now<((position?.market?.close?:pendingEntry?.market?.close)?.toEpochMilli()?:0L))alert("Managed order stream interrupted; stop/reentry no longer guaranteed. Existing exposure will be reconciled at settlement.")
             // Rotation/market-close must not lose quotes already received:
@@ -731,6 +746,10 @@ internal class KalshiPatternLiveWorker(
      * never process one after STOP (explicit stop discards the queue). */
     private fun drainQueuedQuotes(stream:KalshiPatternStream){
         if(stopped())return
+        // Freshest frames only: processing a 4096-frame stale backlog
+        // delays the replacement arm and age-gates every signal in it.
+        val trimmed=stream.trimToLatest(512)
+        if(trimmed>0)ledger.log("PATTERN_STREAM_TRIM","frames=$trimmed stale queued quotes dropped, freshest kept")
         var drained=0
         while(drained<4096&&!stopped()&&captureDeadZone(stream,0L))drained++
         if(drained>0)ledger.log("PATTERN_STREAM_DRAIN",

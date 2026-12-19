@@ -110,4 +110,22 @@ class KalshiRearmPolicyTest {
         assertTrue(phoneSellAllowed(true,true)) // sell-arm fault only
         assertTrue(phoneSellAllowed(false,false))
     }
+
+    @Test fun streamOverflowRearmsNeverLocks(){
+        // Live 2026-12-18 22:43: sell-armed queue overflow force-stopped
+        // holding. Overflow is local backlog; re-arm buy/sell instead.
+        assertTrue(streamOverflowRearms("STREAM_OVERFLOW"))
+        assertFalse(streamOverflowRearms("STREAM_DISCONNECTED"))
+        assertFalse(streamOverflowRearms("UPSTREAM_CLOSED"))
+        assertFalse(streamOverflowRearms(null))
+    }
+    @Test fun coalescingQueueDropsOldestKeepsLatest(){
+        val q=java.util.concurrent.ArrayBlockingQueue<Int>(4)
+        for(i in 1..4)assertEquals(0,offerCoalescing(q,i))
+        assertEquals(1,offerCoalescing(q,5)) // drops 1, never throws
+        assertEquals(1,offerCoalescing(q,6))
+        assertEquals(1,offerCoalescing(q,7))
+        assertEquals(1,offerCoalescing(q,8))
+        assertEquals(listOf(5,6,7,8),q.toList())
+    }
 }
