@@ -6,16 +6,19 @@ import java.math.BigDecimal
 class KalshiDeadZoneStrategyTest {
     private val close=Instant.parse("2026-12-05T00:15:00Z")
     private fun q(yesBid:Int,yesAsk:Int)=KalshiPatternCatalog.Quote("KXBTC15M-TEST",close.minusSeconds(600),BigDecimal(yesBid),BigDecimal(yesAsk))
-    @Test fun pureSellAt40NoGuardThenRebuy(){
+    @Test fun guardSellAt40ThenRebuy40Never45(){
         val s=KalshiDeadZoneStrategy.State()
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(24,25)))
         s.observe(q(19,20));assertEquals("YES",s.side) // crossed down to 20
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(38,39)))
         assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(39,40)))
         s.onBuyFilled()
-        // No guard: dip to bid 40 sells immediately, never waits for 45 or 35.
+        // Inside zone no guard yet: bid 40 holds (not pure-40).
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(40,41)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(45,46))) // guard passes
+        assertTrue(s.guardPassed)
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(41,42)))
-        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(40,41)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(40,41))) // guard sell 40
         s.onSold(KalshiDeadZoneStrategy.Signal.SELL)
         assertEquals(40,s.buyMark) // no 45c re-entry, ever
         // Touching/passing 45 while flat does NOT buy.
@@ -26,14 +29,32 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(39,40)))
         assertEquals(40,s.buyMark)
     }
-    @Test fun sellAt40BeforeEverReaching35(){
+    @Test fun noGuardLowerSell35(){
         val s=KalshiDeadZoneStrategy.State()
         s.observe(q(24,25));s.observe(q(19,20));s.observe(q(38,39))
         assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(39,40)))
         s.onBuyFilled()
-        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(39,40))) // sells at 40 line, does not wait for 35
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(39,40))) // no guard: 40 holds
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(36,37)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(35,36))) // lower sell 35
         s.onSold(KalshiDeadZoneStrategy.Signal.SELL)
-        assertEquals(40,s.buyMark)
+        assertEquals(40,s.buyMark) // rebuy 40, never 45
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(38,39)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(39,40)))
+    }
+    @Test fun noSideInversionGuardAndLower(){
+        // NO ask=100-yesBid, NO bid=100-yesAsk. Lines on NO side invert:
+        // hit20 NO = yesBid 80, buy40 NO = yesBid 60, guard45 NO bid =
+        // yesAsk 55, guard-sell40 NO bid = yesAsk 60, lower35 = yesAsk 65.
+        val s=KalshiDeadZoneStrategy.State()
+        s.observe(q(75,76));s.observe(q(80,81));assertEquals("NO",s.side)
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(61,62))) // NO ask 39, below mark
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(60,61))) // NO ask 40 cross up
+        s.onBuyFilled()
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(59,60))) // NO bid 40, no guard: hold
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(54,55))) // NO bid 45 guard
+        assertTrue(s.guardPassed)
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(59,60))) // NO bid 40 guard sell
     }
     @Test fun percentStake(){
         assertEquals(170L,KalshiDeadZoneStrategy.stake(8500,2))
@@ -57,7 +78,7 @@ class KalshiDeadZoneStrategyTest {
     @Test fun sellRetriesWhileBidStaysAtOrBelow40(){
         // Rejected/no-fill/partial guard sell: bid stays 40 then 39, 38.
         // The sell must re-emit without a fresh cross down through 40.
-        val s=holding()
+        val s=holding();s.observe(q(45,46)) // guard passes
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(40,41)))
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(40,41)))
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(39,40)))
@@ -76,9 +97,9 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(39,40)))
     }
     @Test fun onBuyFilledIdempotent(){
-        val s=holding()
-        s.onBuyFilled() // late/duplicate accounting callback
-        assertTrue(s.holding)
+        val s=holding();s.observe(q(45,46))
+        s.onBuyFilled() // late/duplicate accounting callback keeps guard
+        assertTrue(s.holding);assertTrue(s.guardPassed)
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(40,41)))
     }
     @Test fun stakeNonPositiveBalanceIsZeroNotThrow(){

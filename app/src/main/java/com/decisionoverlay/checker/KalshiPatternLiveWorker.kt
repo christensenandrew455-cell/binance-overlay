@@ -20,6 +20,14 @@ internal fun streamRetryDelayMs(failure:String?,backoffMs:Long):Long=
 internal fun fastIdleRearms(reason:String):Boolean=
     reason in setOf("STREAM_ROTATE","MARKET_CLOSED","MARKET_ROLL_OR_EXPOSURE")
 
+/** Claimed-but-never-bought market may release its claim at close (not
+ * close+60s) only with server proof no order was sent (fast_idle).
+ * Live 2026-12-18 19:29: prior no-trade claim blocked the next
+ * market's first-minute 20->40 cross until settlement at close+60. */
+internal fun noBuyClaimReleasable(claimed:Boolean,boughtZero:Boolean,receiptNull:Boolean,
+    armNoOrder:Boolean,pending:Boolean,nowMs:Long,closeMs:Long):Boolean=
+    claimed&&boughtZero&&receiptNull&&armNoOrder&&!pending&&nowMs>=closeMs
+
 /** A definite buy rejection (momentum lost / price moved / 429) or a
  * cooldown-blocked cross should hand the next cross back to the
  * server trigger instead of retrying phone-side into the same wall. */
@@ -358,6 +366,7 @@ internal class KalshiPatternLiveWorker(
         var hitAtMs=0L; var watchAsk:java.math.BigDecimal?=null
         var totalBought=BigDecimal.ZERO
         var pendingSell:KalshiDeadZoneStrategy.Signal?=null
+        var armNoOrder=false // server fast_idle proof: arm never fired
         var nextSellAt=0L
     }
     private val dzMarkets=linkedMapOf<String,Dz>()
@@ -499,7 +508,7 @@ internal class KalshiPatternLiveWorker(
         sellArmedTicker=m.ticker;sellArmedAttempt=dz.attempt+1
         val arm=org.json.JSONObject().put("position",token)
             .put("side",side).put("qty",qty.toPlainString())
-            .put("guardPassed",dz.state.guardPassed).put("mode","pure40").put("cycle",dz.cycle)
+            .put("guardPassed",dz.state.guardPassed).put("mode","deadzone").put("cycle",dz.cycle)
             .put("attempt",sellArmedAttempt)
         ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty guardPassed=${dz.state.guardPassed} attempt=$sellArmedAttempt provisional=${p==null}")
         return arm
@@ -518,7 +527,7 @@ internal class KalshiPatternLiveWorker(
                     val receipt=api.patternReceipt(result)
                     val side=e.getString("side")
                     val rule=KalshiPatternCatalog.Rule(KalshiDeadZoneStrategy.RULE_ID,side=="NO",20,40,0,15,side,0,24,0,0,0,KalshiDeadZoneStrategy.coins)
-                    dz.cycle=armedCycle
+                    dz.cycle=armedCycle;dz.armNoOrder=false
                     val timing=result.optJSONObject("timing")
                     ledger.log("DEADZONE_FAST_BUY","market=$ticker side=$side cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits} triggerToOrderMs=${timing?.optLong("triggerToOrderMs")} orderRoundTripMs=${timing?.optLong("orderRoundTripMs")}")
                     liveStreamArmed=false;armedTicker=null
@@ -562,6 +571,7 @@ internal class KalshiPatternLiveWorker(
                 // force-stop over a no-order stream end.
                 val reason=e.optString("reason")
                 liveStreamArmed=false;armedTicker=null
+                dzMarkets[ticker]?.armNoOrder=true
                 if(fastIdleRearms(reason)){
                     // Planned rotation/close: keep the claim and locked
                     // side/hit evidence; buildFastArm re-arms on the
@@ -586,10 +596,11 @@ internal class KalshiPatternLiveWorker(
             "sell_result"->{
                 sellStreamArmed=false;sellArmedTicker=null
                 var definiteReceipt:KalshiPhoneApi.PatternReceipt?=null
+                var sellReason="DEADZONE_LOWER_SELL_35"
                 try{
                     val result=e.getJSONObject("result")
                     val receipt=api.patternReceipt(result);definiteReceipt=receipt
-                    val reason=result.optString("reason",e.optString("reason"))
+                    val reason=result.optString("reason",e.optString("reason"));sellReason=reason
                     val dz=dzMarkets[ticker]
                     if(dz!=null){
                         dz.attempt=sellArmedAttempt
@@ -610,7 +621,7 @@ internal class KalshiPatternLiveWorker(
                         // retryable, never a force-stop / stuck exposure.
                         pendingExit=r;lastFillRead=0L
                         ledger.log("DEADZONE_FAST_SELL_ACCOUNTING_RETRY","market=$ticker order=${r.orderId} filled=${r.filled} reason=${errorCode(ex)}; reconciling, trading not locked")
-                        runCatching{ledger.patternExitPending(ticker,"DEADZONE_PURE_SELL_40")}
+                        runCatching{ledger.patternExitPending(ticker,sellReason)}
                         runCatching{ledger.patternReceiptRecorded(ticker,r,exit=true)}
                         recoverAccounting(KalshiServerClock.nowMs())
                     }else{uncertainExit=true;force("DEADZONE_FAST_SELL_REVIEW: "+errorCode(ex))}
@@ -864,7 +875,7 @@ internal class KalshiPatternLiveWorker(
         }
         dz.nextSellAt=nowMs+KalshiDeadZoneStrategy.SELL_RETRY_MS
         dz.pendingSell=signal;dz.attempt++
-        val reason="DEADZONE_PURE_SELL_40"
+        val reason=if(dz.state.guardPassed)"DEADZONE_GUARD_SELL_40" else "DEADZONE_LOWER_SELL_35"
         ledger.log("DEADZONE_SELL","market=${m.ticker} side=${p.rule.side} bid=${sample.quote.bid(p.rule.side)} reason=$reason attempt=${dz.attempt}")
         ledger.patternExitPending(m.ticker,reason)
         try{
@@ -918,9 +929,22 @@ internal class KalshiPatternLiveWorker(
         // Drop per-market dead-zone state once its market has closed and
         // nothing is claimed/open for it; otherwise one entry (with signed
         // quote proofs) accumulates every 15 minutes for the worker's life.
+        releaseExpiredNoBuyClaims(now)
         dzMarkets.entries.removeAll{(ticker,dz)->
             !instant.isBefore(dz.market.close)&&!dz.claimed&&
                 position?.market?.ticker!=ticker&&pendingEntry?.market?.ticker!=ticker&&pendingExit==null
+        }
+    }
+    private fun releaseExpiredNoBuyClaims(now:Long){
+        if(position!=null||pendingEntry!=null||pendingExit!=null)return
+        for(dz in dzMarkets.values.toList()){
+            if(noBuyClaimReleasable(dz.claimed,dz.totalBought.signum()==0,dz.receipt==null,
+                dz.armNoOrder,false,now,dz.market.close.toEpochMilli())){
+                ledger.log("SETTLEMENT_NO_TRADE","market=${dz.market.ticker} claimed with no buy; claim released at close, no settlement needed")
+                runCatching{ledger.deadZoneNoFill(dz.market.ticker)}
+                dzMarkets.remove(dz.market.ticker)
+                settled(dz.market.ticker,0L,dz.market.close.toEpochMilli())
+            }
         }
     }
     private fun refreshOneMarket(now:Long){
@@ -997,7 +1021,7 @@ internal class KalshiPatternLiveWorker(
                 if(remaining.signum()==0){
                     val dz=dzMarkets[p.market.ticker]
                     dz?.pendingSell?.let{dz.state.onSold(it)};dz?.pendingSell=null
-                    position=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L
+                    position=null;balanceRefreshNeeded=true;lastBalanceAttempt=now;lastFundingCheck=now
                     ledger.log("DEADZONE_FLAT","market=${p.market.ticker} nextBuyMark=${dz?.state?.buyMark}")
                     rotateStreamForRearm()
                 } else {
@@ -1049,7 +1073,7 @@ internal class KalshiPatternLiveWorker(
     }
     private fun checkSettlement(now:Long){
         if(stopped())return
-        val flat=dzMarkets.values.firstOrNull{it.claimed&&position==null&&pendingEntry==null&&pendingExit==null&&now>=it.market.close.toEpochMilli()+60_000L}
+        val flat=dzMarkets.values.firstOrNull{it.claimed&&position==null&&pendingEntry==null&&pendingExit==null&&(now>=it.market.close.toEpochMilli()+60_000L||noBuyClaimReleasable(it.claimed,it.totalBought.signum()==0,it.receipt==null,it.armNoOrder,false,now,it.market.close.toEpochMilli()))}
         if(position==null&&flat!=null){
             if(now<nextSettlementAt)return;lastSettlement=now
             val dz=flat;val side=dz.state.side?:return
@@ -1306,7 +1330,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","PURE40 BTC only; first side to 20c; buy cross up 40c; sell cross down 40c; rebuy every cross; no guard/lower/cutoffs; percent=${ledger.selectedPercent()}% per trade; mode=${if(serverOnly)"SERVER_ONLY server watches all market incl hit-20" else "REGULAR phone watch, server at 35"}; 100 contracts maximum; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","DEADZONE 35/40/45 BTC only; first side to 20c; buy cross up 40c only never 45; guard 45 then sell down 40, else sell 35; rebuy 40; percent=${ledger.selectedPercent()}% per trade; mode=${if(serverOnly)"SERVER_ONLY server watches all market incl hit-20" else "REGULAR phone watch, server at 35"}; 100 contracts maximum; -10%/+25% daily cutoffs")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
@@ -1341,6 +1365,17 @@ internal class KalshiPatternLiveWorker(
                     // stale-skipped after cooldown (live 11:10). Buys/sells
                     // are gated on cooldown in dzBuy/dzSell; a live server
                     // arm is unaffected by the phone's local seal.
+                    // Fast buy/sell results must not sit queued for the
+                    // whole cooldown: live 2026-12-18 19:30 server buy
+                    // filled at 40, sell arm installed ~54s later at
+                    // bid 30. Drain events, roll markets, release
+                    // expired no-buy claims and maintain the stream
+                    // (sell-arm rotation) during cooldown; only REST
+                    // calls stay sealed.
+                    drainFastEvents()
+                    rollMarkets(cooldownNow)
+                    maintainLiveStream(cooldownNow)
+                    drainFastEvents()
                     if(liveStream!=null&&markets.isNotEmpty())captureDeadZone(waitMs=250L)
                     else sleep(250)
                     continue
@@ -1371,7 +1406,7 @@ internal class KalshiPatternLiveWorker(
                     // the whole 20s throttle (busy-spin when flat) and
                     // starves quote capture/side-lock observation for the
                     // next market while settlement confirmation lags.
-                    (position?.let{now>=it.market.close.toEpochMilli()+60_000L}==true||dzMarkets.values.any{it.claimed&&now>=it.market.close.toEpochMilli()+60_000L}) && pendingEntry==null && pendingExit==null && now-lastSettlement>=20_000L -> checkSettlement(now)
+                    (position?.let{now>=it.market.close.toEpochMilli()+60_000L}==true||dzMarkets.values.any{it.claimed&&(now>=it.market.close.toEpochMilli()+60_000L||noBuyClaimReleasable(it.claimed,it.totalBought.signum()==0,it.receipt==null,it.armNoOrder,false,now,it.market.close.toEpochMilli()))}) && pendingEntry==null && pendingExit==null && now-lastSettlement>=20_000L -> checkSettlement(now)
                     // An open position must not wait at the minute boundary for an exit.
                     // Preserve minute entry history when possible, but do not pre-wait six seconds.
                     position!=null && (liveStream==null||sellRetryPollDue(now)) && now>=nextExitPoll && !uncertainExit -> pollPosition(now)

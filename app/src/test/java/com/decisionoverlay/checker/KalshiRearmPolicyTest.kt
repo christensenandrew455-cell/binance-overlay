@@ -12,6 +12,16 @@ class KalshiRearmPolicyTest {
         assertFalse(fastIdleRearms("UPSTREAM_CLOSED"))
         assertFalse(fastIdleRearms(""))
     }
+    @Test fun noBuyClaimReleasesAtCloseOnlyWithNoOrderProof(){
+        // Live 2026-12-18 19:29: prior claimed-no-buy market blocked
+        // next market cross until close+60 settlement.
+        assertTrue(noBuyClaimReleasable(true,true,true,true,false,1000L,1000L))
+        assertFalse(noBuyClaimReleasable(true,true,true,false,false,1000L,1000L)) // no proof
+        assertFalse(noBuyClaimReleasable(true,true,true,true,false,999L,1000L)) // before close
+        assertFalse(noBuyClaimReleasable(true,false,true,true,false,1000L,1000L)) // bought
+        assertFalse(noBuyClaimReleasable(true,true,false,true,false,1000L,1000L)) // receipt
+        assertFalse(noBuyClaimReleasable(true,true,true,true,true,1000L,1000L)) // pending
+    }
     @Test fun zeroFillSellRearmsServerTrigger(){
         assertTrue(exitRearmsServerSell(1,false)) // remainder incl. zero-fill
         assertFalse(exitRearmsServerSell(0,false)) // flat: buy arm path instead

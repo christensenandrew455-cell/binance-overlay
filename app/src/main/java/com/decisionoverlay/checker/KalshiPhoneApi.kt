@@ -93,7 +93,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         private val requestLock = Any()
         private const val REQUEST_GAP_MS = 1000L
         private const val LIVE_QUOTE_INTERVAL_MS = 250L
-        private const val RATE_LIMIT_BACKOFF_MS = 60_000L
+        private const val RATE_LIMIT_BACKOFF_MS = 15_000L // bucket refills ~1/s; 60s froze sell-arm install live
         private var nextRequestAt = 0L
         @Volatile private var cooldownUntil = 0L
         fun inRateLimitCooldown(): Boolean = SystemClock.elapsedRealtime() < cooldownUntil

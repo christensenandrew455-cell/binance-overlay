@@ -5,12 +5,12 @@ import java.time.Instant
 import java.time.ZoneId
 
 /**
- * Andrew's pure 40 line (2026-12-18, replaces 35/40/45 dead zone).
- * BTC 15m only. First side to cross down to 20c is the only side traded.
- * Buy cross up through 40c, sell cross down through 40c, rebuy every
- * fresh cross up. No guard, no lower line, no minute/hour cutoffs.
- * Winners held to settlement. Wire VERSION stays v4: pure mode is
- * opt-in via sellArm.mode so older running sessions keep old behavior.
+ * Andrew's 35/40/45 dead zone (restored 2026-12-18 evening, replaces
+ * pure-40). BTC 15m only. First side to cross down to 20c is the only
+ * side traded. Buy cross up through 40c only (never 45). Sell: if bid
+ * passes guard 45, sell crossing down through 40; if guard never
+ * passes, sell at lower 35. Rebuy at 40 on every fresh cross up.
+ * Winners held to settlement. Wire VERSION stays v4.
  */
 internal object KalshiDeadZoneStrategy {
     const val VERSION = "btc-deadzone-20-40-guard45-lower35-v4"
@@ -137,10 +137,12 @@ internal object KalshiDeadZoneStrategy {
             val pAsk = if (s == "YES") prevAskYes else prevAskNo
             prevAskYes = askYes; prevAskNo = askNo; prevBid = bid
             if (holding) {
-                // Pure 40: sell at/below 40 immediately, no guard needed.
-                // Level-triggered so rejected/no-fill sells retry while
-                // bid stays at/below 40.
-                if (bid <= BUY) return Signal.SELL
+                if (bid >= GUARD) guardPassed = true
+                // Guard passed: sell down through 40. Guard never
+                // passed: sell at lower 35. Level-triggered so
+                // rejected/no-fill sells retry while bid stays low.
+                if (guardPassed && bid <= BUY) return Signal.SELL
+                if (!guardPassed && bid <= LOWER) return Signal.SELL
                 return Signal.NONE
             }
             val mark = BUY
@@ -155,8 +157,7 @@ internal object KalshiDeadZoneStrategy {
             holding = true; guardPassed = false
         }
         fun onBuyNoFill() { /* stay flat; prev prices already advanced, needs a fresh cross */ }
-        /** Legacy callback; pure 40 has no guard. */
-        fun markGuardPassed() { }
+        fun markGuardPassed() { if (holding) guardPassed = true }
         fun onSold(reason: Signal) {
             holding = false; guardPassed = false
             // buyMark stays 40 always: no 45c re-entry.
