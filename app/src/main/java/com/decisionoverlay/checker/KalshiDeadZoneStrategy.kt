@@ -120,6 +120,11 @@ internal object KalshiDeadZoneStrategy {
         private var prevAskYes: BigDecimal? = null
         private var prevAskNo: BigDecimal? = null
         private var prevBid: BigDecimal? = null
+        private var awaitingFill = false
+        private var guardBeforeFill = false
+        /** Seed locked side from a server fill event when the hit cross
+         * was trimmed/dropped before the phone state saw it. */
+        fun seedSide(s: String) { if (side == null && (s == "YES" || s == "NO")) side = s }
 
         /** Feed one quote. Returns a signal; caller executes and then calls
          * [onBuyFilled]/[onBuyNoFill]/[onSold] with the actual result. */
@@ -145,21 +150,29 @@ internal object KalshiDeadZoneStrategy {
                 if (!guardPassed && bid <= LOWER) return Signal.SELL
                 return Signal.NONE
             }
+            // Guard can pass between buy cross and fill accounting;
+            // remember it so the exit is sell-40, not sell-35.
+            if (awaitingFill && bid >= GUARD) guardBeforeFill = true
             val mark = BUY
-            return if (pAsk != null && pAsk < mark && ask >= mark && ask <= mark + BigDecimal(2))
-                Signal.BUY else Signal.NONE
+            if (pAsk != null && pAsk < mark && ask >= mark && ask <= mark + BigDecimal(2)) {
+                awaitingFill = true; guardBeforeFill = bid >= GUARD
+                return Signal.BUY
+            }
+            return Signal.NONE
         }
         fun onBuyFilled() {
             // Idempotent: the worker calls this from fill accounting, which
             // may complete after the buy call returns. A repeat call must
             // not clear a guard that already passed.
             if (holding) return
-            holding = true; guardPassed = false
+            holding = true; guardPassed = guardBeforeFill
+            awaitingFill = false; guardBeforeFill = false
         }
-        fun onBuyNoFill() { /* stay flat; prev prices already advanced, needs a fresh cross */ }
+        fun onBuyNoFill() { awaitingFill = false; guardBeforeFill = false }
         fun markGuardPassed() { if (holding) guardPassed = true }
         fun onSold(reason: Signal) {
             holding = false; guardPassed = false
+            awaitingFill = false; guardBeforeFill = false
             // buyMark stays 40 always: no 45c re-entry.
         }
         fun rule(): KalshiPatternCatalog.Rule? = side?.let {

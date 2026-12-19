@@ -149,4 +149,20 @@ class KalshiDeadZoneStrategyTest {
         val buys=seq.count{s.observe(nq(it))==KalshiDeadZoneStrategy.Signal.BUY}
         assertEquals(4,buys) // 38->41, 39->41, 38->40, 38->40
     }
+
+    @Test fun guardPassedBeforeFillStillSellsAt40(){
+        val s=KalshiDeadZoneStrategy.State()
+        s.observe(q(24,25));s.observe(q(19,20));s.observe(q(38,39))
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(39,40)))
+        s.observe(q(46,47)) // guard passes before fill accounting lands
+        s.onBuyFilled();assertTrue(s.guardPassed)
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(39,40)))
+    }
+    @Test fun seedSideFromServerFillWithoutHitCross(){
+        val s=KalshiDeadZoneStrategy.State()
+        s.seedSide("NO");assertEquals("NO",s.side)
+        s.onBuyFilled()
+        // NO bid = 100-yesAsk; yesAsk 65 => NO bid 35 lower sell
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(64,65)))
+    }
 }

@@ -597,7 +597,7 @@ internal class KalshiPatternLiveWorker(
                             dz.receipt=adopted;dz.totalBought+=verified.quantity;noteFill()
                             pendingEntry=PendingEntry(m,rule,adopted)
                             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
-                            dz.state.onBuyFilled();recoverAccounting(KalshiServerClock.nowMs())
+                            dz.state.seedSide(side);dz.state.onBuyFilled();recoverAccounting(KalshiServerClock.nowMs())
                             if(pendingEntry!=null)rotateStreamForRearm()
                             return
                         }
@@ -611,7 +611,7 @@ internal class KalshiPatternLiveWorker(
                     dz.receipt=receipt;dz.totalBought+=receipt.filled;noteFill()
                     pendingEntry=PendingEntry(m,rule,receipt)
                     ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
-                    dz.state.onBuyFilled() // guard tracking starts at fill, not accounting
+                    dz.state.seedSide(side);dz.state.onBuyFilled() // guard tracking starts at fill, not accounting
                     recoverAccounting(KalshiServerClock.nowMs())
                     if(pendingEntry!=null)rotateStreamForRearm() // arm sell35 from receipt now
                 }catch(ex:Exception){force("DEADZONE_FAST_RESULT_REVIEW: "+errorCode(ex))}
@@ -848,6 +848,8 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun dzBuy(m:KalshiPhoneApi.PatternMarket,dz:Dz,prior:KalshiPhoneApi.PatternSample?,entry:KalshiPhoneApi.PatternSample){
+        if(dz.unknownOrder){ // stood-down market: never buy over a possible hidden fill
+            ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=UNKNOWN_ORDER_STANDDOWN");return}
         if(!phoneBuyAllowed(serverOnly)){
             // No missed alert: server arm owns entry; re-arm for fresh cross.
             if(rearmPendingTicker!=m.ticker)ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=SERVER_ONLY_NO_PHONE_BUY server arm owns entry")
@@ -957,7 +959,9 @@ internal class KalshiPatternLiveWorker(
                 if("PATTERN_NOT_MATCHED" in code)dz.rejectedAttempts++;noTradeRejected++
                 if(code=="HTTP_409_PATTERN_FUNDING_REQUIRED"){fundedShards.remove(m.exchangeIndex);unavailableShards.remove(m.exchangeIndex)}
                 if(buyRejectionRearms(code))rearmPendingTicker=m.ticker;missed("buy",m.ticker,code)
-            }else force("DEADZONE_ENTRY_REVIEW: "+code)
+            }else{ // unknown outcome: may have filled; settlement must review, never release as no-trade
+                dz.unknownOrder=true;armSuppressedTicker=m.ticker
+                force("DEADZONE_ENTRY_REVIEW: "+code)}
         }
     }
     private fun dzSell(m:KalshiPhoneApi.PatternMarket,dz:Dz,sample:KalshiPhoneApi.PatternSample,signal:KalshiDeadZoneStrategy.Signal){

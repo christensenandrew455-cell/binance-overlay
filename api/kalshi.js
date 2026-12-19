@@ -350,7 +350,7 @@ module.exports=async function handler(req,res){
       patternStreamVersion:"btc-full-window-recording-v2",
       patternManagedCycleVersion:require("../lib/kalshi-deadzone").enabled()?require("../lib/kalshi-deadzone").VERSION:"deadzone-disabled",
       patternFastPreviewVersion:"server-prepared-read-only-v1",
-      tradingEnabled:!patternExecutionEnabled() && typeof process.env.PASSWORD==="string" && process.env.PASSWORD.length>0,
+      tradingEnabled:false, // legacy permanently disabled, dead-zone only
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json({...startSession(body),serverTimeMs:Date.now()});
@@ -705,7 +705,7 @@ module.exports=async function handler(req,res){
       return res.status(200).json({ask:quote(r,body.outcome)});
     }
     if(action==="prepare_order"){
-      if(patternExecutionEnabled())return reject(res,409,"LEGACY_TRADING_DISABLED");
+      return reject(res,409,"LEGACY_TRADING_DISABLED"); // fail closed if pattern env lost
       authenticate(req);
       const current=await kalshi("GET","/markets/"+body.ticker);
       const market=current.market;
@@ -719,7 +719,7 @@ module.exports=async function handler(req,res){
       return res.status(200).json({...f,expiresAt,permit:issuePermit(req,{ticker:body.ticker,closeTime:market.close_time,maxCount:f.maxCount,exchangeIndex:f.exchangeIndex,expiresAt})});
     }
     if(action==="order"){
-      if(patternExecutionEnabled())return reject(res,409,"LEGACY_TRADING_DISABLED");
+      return reject(res,409,"LEGACY_TRADING_DISABLED"); // fail closed if pattern env lost
       const receivedAt=Date.now();
       authenticate(req);
       if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||

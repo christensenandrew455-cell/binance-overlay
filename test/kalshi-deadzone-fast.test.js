@@ -134,3 +134,9 @@ test("uncertain order POST verified by client id; no match stays uncertain",asyn
     return{orders:[],cursor:""};};
   await assert.rejects(gateway.submit(missing,order),/PATTERN_ORDER_UNCERTAIN/);
 });
+
+test("audit 2026-12-19: no-hit seed and oversize wager rejected",async()=>{
+  const hitPrior=q(4900,5000),hit=q(4900,5000); // ask 50, never hit 20
+  assert.throws(()=>arm({seed:{side:"YES",hitPrior,hit}}),/FAST_ARM_SEED/);
+  assert.throws(()=>arm({wagerCents:1000000}),/FAST_ARM_PARAMS/);
+});

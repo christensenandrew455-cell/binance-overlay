@@ -63,13 +63,28 @@ test("invalid arm params rejected definite",()=>{
   assert.throws(()=>arm({attempt:0}),/SELL_ARM_PARAMS/);
   assert.throws(()=>arm({side:"MAYBE"}),/SELL_ARM_PARAMS/);
 });
-test("default deadzone: bid 40 no guard holds; pure40 only older-APK compat",async()=>{
-  const{a}=arm({mode:"pure40"});
-  assert.equal(a.observe(q(4100,4200)),null);
-  assert.equal(a.observe(q(4000,4100)).reason,"DEADZONE_PURE_SELL_40");
-  const b=arm({mode:"pure40",side:"NO"}).a; // NO bid inverted: YES ask 6000 => NO bid 4000
-  assert.equal(b.observe(q(5900,6000)).reason,"DEADZONE_PURE_SELL_40");
-  const c=arm().a; // no mode = default dead zone: bid 40 without guard holds
+test("pure40 superseded: rejected; bid 40 no guard holds",async()=>{
+  assert.throws(()=>arm({mode:"pure40"}),/SELL_ARM_PARAMS/);
+  const c=arm().a;
   assert.equal(c.observe(q(4000,4100)),null);
   assert.throws(()=>arm({mode:"bogus"}),/SELL_ARM_PARAMS/);
+});
+test("absent bid sentinel does not fire or consume arm",async()=>{
+  const{a}=arm();
+  assert.equal(a.observe(q(0,4100)),null); // YES bid absent
+  assert.equal(a.fired,false);
+  assert.equal(a.observe(q(3400,3500)).reason,"DEADZONE_LOWER_SELL_35");
+  const b=arm({side:"NO"}).a;
+  assert.equal(b.observe(q(9900,10000)),null); // NO bid absent (yesAsk sentinel)
+  assert.equal(b.fired,false);
+});
+test("sell zero-fill receipt verified against fills",async()=>{
+  const{a}=arm({kalshi:async(method,path,body)=>{
+    if(method==="POST")return{order:{order_id:"o1",client_order_id:body.client_order_id,fill_count:"0.00",remaining_count:"0.00"}};
+    if(path.startsWith("/portfolio/fills"))return{fills:[{fill_id:"f1",order_id:"o1",ticker:claim.ticker,exchange_index:0,book_side:"ask",count_fp:"1.00",
+      yes_price_dollars:"0.3500",no_price_dollars:"0.6500",fee_cost:"0.016000"}],cursor:""};
+    throw Error("unexpected "+path);}});
+  const record=await a.submit(a.observe(q(3500,3600)));
+  assert.equal(record.receipt.filled,"1.00");
+  assert.equal(record.receipt.zeroFillCorrected,true);
 });
