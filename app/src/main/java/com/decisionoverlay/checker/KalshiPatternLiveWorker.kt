@@ -28,6 +28,16 @@ internal fun fastIdleRearms(reason:String):Boolean=
  * (live 2026-12-18 22:43 sell-armed overflow force-stopped holding). */
 internal fun streamOverflowRearms(failure:String?):Boolean=failure=="STREAM_OVERFLOW"
 
+/** Sell-arm stream end while holding (live 2026-12-19 04:44): market
+ * rollover at close ended the stream (failure=null, markets set changed)
+ * and force-stopped a position that then settled a winner. Planned
+ * ends (rotate/close/roll/overflow) and any end at/after market close
+ * are NOT unknown orders: re-arm sell on the replacement stream while
+ * the market is open, else hold to settlement and resume next market.
+ * Only an unplanned end while the market is still open can lock. */
+internal fun sellStreamEndHolds(failure:String?,marketCloseMs:Long,nowMs:Long):Boolean=
+    failure==null||fastIdleRearms(failure)||streamOverflowRearms(failure)||nowMs>=marketCloseMs
+
 /** Claimed-but-never-bought market may release its claim at close (not
  * close+60s) only with server proof no order was sent (fast_idle).
  * Live 2026-12-18 19:29: prior no-trade claim blocked the next
@@ -113,9 +123,15 @@ internal fun phoneWatchLatch(current:Boolean,sideAsk:java.math.BigDecimal?,phone
  * ask VALUE changes (a genuinely new public quote) and is >=35. An
  * unchanged stale value never restarts the stream. */
 internal fun phoneWatchRestartAllowed(latchOn:Boolean,lastPhoneAsk:java.math.BigDecimal?,
-    offPhoneAsk:java.math.BigDecimal?):Boolean=
+    offPhoneAsk:java.math.BigDecimal?,nowMs:Long=Long.MAX_VALUE,offAtMs:Long=0L):Boolean=
     latchOn&&(offPhoneAsk==null||lastPhoneAsk==null||
-        lastPhoneAsk.compareTo(offPhoneAsk)!=0)
+        lastPhoneAsk.compareTo(offPhoneAsk)!=0)&&
+    // Minor thrash 2026-12-19: phone ask oscillated 35-38 (stale public
+    // quote) vs stream 33-34, restarting 2-3x in seconds. After a
+    // stream-off, a 35-37 restart waits 5s; >=38 (fast recovery toward
+    // the 40 cross) restarts immediately, so >=35 wake is not broken.
+    (offAtMs==0L||nowMs-offAtMs>=5_000L||
+        (lastPhoneAsk!=null&&lastPhoneAsk>=java.math.BigDecimal(38)))
 
 /** Unknown buy outcome with no exposure: stand down that market only,
  * never force-stop the whole trader (live 2026-12-19 00:43 flat). */
@@ -174,6 +190,7 @@ internal class KalshiPatternLiveWorker(
     private var phoneWatchServerOn=false
     private var lastPhoneAsk:java.math.BigDecimal?=null
     private var offPhoneAsk:java.math.BigDecimal?=null
+    private var phoneWatchOffAtMs=0L
     private val serverOnly=ledger.serverOnly()
     private var rearmNotBeforeMs=0L
     private var streamRetryAt=0L
@@ -223,13 +240,17 @@ internal class KalshiPatternLiveWorker(
             // armed at close with a position open = outcome unknown.
             sellStreamArmed=false
             val t=sellArmedTicker;sellArmedTicker=null
-            if(!stopped()&&position!=null&&pendingExit==null&&streamOverflowRearms(failure)){
-                // Local queue overflow only: re-arm the sell trigger on
-                // the replacement stream (same attempt id, guard state
-                // kept in dz state, first armed sample level-triggers).
-                // Phone dzSell stays suppressed in Server Only while
-                // the replacement arm installs; no force-stop/lock.
-                ledger.log("DEADZONE_SELL_DISARM","market=$t reason=STREAM_OVERFLOW no order uncertainty; re-arm sell trigger on next stream")
+            if(!stopped()&&position!=null&&pendingExit==null&&
+                sellStreamEndHolds(failure,position!!.market.close.toEpochMilli(),KalshiServerClock.nowMs())){
+                // Planned roll/rotate/close/overflow, or market already
+                // closed: no order uncertainty. Replacement stream
+                // re-arms the sell trigger (same attempt id, guard state
+                // kept, first sample level-triggers) while the market
+                // is open; at/after close the position holds to
+                // settlement, reconciles, and trading resumes next
+                // market automatically. Never force-stop for rollover.
+                val closed=KalshiServerClock.nowMs()>=position!!.market.close.toEpochMilli()
+                ledger.log("DEADZONE_SELL_DISARM","market=$t reason=${failure?:"MARKET_ROLL_OR_EXPOSURE"} no order uncertainty; "+if(closed)"market closed, hold to settlement then resume" else "re-arm sell trigger on next stream")
             }else if(!stopped()&&position!=null&&pendingExit==null){
                 uncertainExit=true;force("DEADZONE_SELL_STREAM_LOST market=$t")
             }else ledger.log("DEADZONE_SELL_DISARM","market=$t stream closed; no sell order confirmed sent")
@@ -246,7 +267,13 @@ internal class KalshiPatternLiveWorker(
         // Warm up 15s early; server allows 30s margin for clock skew, but evaluates only the last 240s.
         val candidates=markets.values.filter{ now in (it.close.toEpochMilli()-900_000L) until it.close.toEpochMilli() } // dead-zone full window
         val earliest=candidates.minOfOrNull{it.close}
-        val eligible=candidates.filter{it.close==earliest}
+        // While holding, the stream must stay on the position's market
+        // until its close so the sell trigger can re-arm there; switching
+        // to the next market early strands the exit (rollover bug).
+        val heldMarket=(position?.market?:pendingEntry?.market)
+            ?.takeIf{now<it.close.toEpochMilli()}
+        val eligible=if(heldMarket!=null)listOf(heldMarket)
+            else candidates.filter{it.close==earliest}
         val current=liveStream
         if(fastMarket!=null&&current!=null&&!current.closed&&now>=fastMarket!!.close.toEpochMilli())return
         // Pending re-arm (definite rejection / cooldown-blocked cross /
@@ -292,13 +319,13 @@ internal class KalshiPatternLiveWorker(
         // Holding/pending/review always keeps the server on for the sell.
         val gateDz=eligible.singleOrNull()?.let{dzMarkets[it.ticker]}
         val gateAsk=gateDz?.watchAsk
-        val latchOpen=phoneWatchRestartAllowed(phoneWatchServerOn,lastPhoneAsk,offPhoneAsk)
+        val latchOpen=phoneWatchRestartAllowed(phoneWatchServerOn,lastPhoneAsk,offPhoneAsk,now,phoneWatchOffAtMs)
         val wantStream=streamWanted(serverOnly,exposure(),
             pendingEntry!=null||pendingExit!=null,reviewMarket!=null,
             gateDz?.state?.side!=null,phoneWatchServerOn)&&
             (serverOnly||exposure()||pendingEntry!=null||pendingExit!=null||reviewMarket!=null||latchOpen)
         if(liveStream!=null&&!wantStream&&position==null&&pendingEntry==null&&pendingExit==null){
-            offPhoneAsk=lastPhoneAsk
+            offPhoneAsk=lastPhoneAsk;phoneWatchOffAtMs=now
             ledger.log("PHONE_WATCH_STREAM_OFF","market=${eligible.singleOrNull()?.ticker} sideAsk=$gateAsk server off below 34, phone watching")
             drainQueuedQuotes(liveStream!!)
             plannedStreamClose=true;closeLiveStream();plannedStreamClose=false

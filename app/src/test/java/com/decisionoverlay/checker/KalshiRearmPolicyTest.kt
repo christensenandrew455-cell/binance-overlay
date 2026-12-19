@@ -144,6 +144,31 @@ class KalshiRearmPolicyTest {
         assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(43),null))
         assertFalse(phoneWatchRestartAllowed(false,java.math.BigDecimal(36),off))
     }
+    @Test fun rolloverSellStreamEndHoldsNeverForceStops(){
+        // Live 2026-12-19 04:44: buy NO 40 cycle2, sell arm guard=false,
+        // market roll STREAM_END (failure=null) force-stopped holding;
+        // position settled winner +48c but trader dead. Planned ends and
+        // at/after-close ends hold/re-arm; unplanned open-market ends lock.
+        val close=1_000_000L
+        assertTrue(sellStreamEndHolds(null,close,close)) // roll at close
+        assertTrue(sellStreamEndHolds(null,close,close-60_000L)) // planned roll, re-arm same market
+        assertTrue(sellStreamEndHolds("MARKET_ROLL_OR_EXPOSURE",close,close-60_000L))
+        assertTrue(sellStreamEndHolds("MARKET_CLOSED",close,close))
+        assertTrue(sellStreamEndHolds("STREAM_ROTATE",close,close-60_000L))
+        assertTrue(sellStreamEndHolds("STREAM_OVERFLOW",close,close-60_000L))
+        assertTrue(sellStreamEndHolds("STREAM_DISCONNECTED",close,close+1L)) // closed: hold to settlement
+        assertFalse(sellStreamEndHolds("STREAM_DISCONNECTED",close,close-60_000L)) // unknown, still open
+        assertFalse(sellStreamEndHolds("UPSTREAM_CLOSED",close,close-60_000L))
+    }
+    @Test fun phoneWatchRestartCooldownStopsOscillation(){
+        // Live 2026-12-19: phone ask 35-38 vs stream 33-34 restarted
+        // 2-3x in seconds. 35-37 waits 5s after off; >=38 immediate.
+        val off=java.math.BigDecimal(37)
+        assertFalse(phoneWatchRestartAllowed(true,java.math.BigDecimal(36),off,10_000L,9_000L))
+        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(36),off,14_000L,9_000L))
+        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(38),off,9_400L,9_000L))
+        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(35),null,9_400L,0L)) // first wake, no prior off
+    }
     @Test fun fastUnknownFlatDegradesExposureLocks(){
         assertTrue(fastUnknownDegrades(false))
         assertFalse(fastUnknownDegrades(true))
