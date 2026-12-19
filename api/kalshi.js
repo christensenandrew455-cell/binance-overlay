@@ -160,7 +160,13 @@ function wsAuthHeaders() {
   return {"KALSHI-ACCESS-KEY":id,"KALSHI-ACCESS-TIMESTAMP":ts,
     "KALSHI-ACCESS-SIGNATURE":signature};
 }
-async function kalshi(method,path,body,history=false) {
+const {pacePortfolio}=require("../lib/kalshi-portfolio-pacer");
+function kalshi(method,path,body,history=false){
+  if(method==="GET"&&path.startsWith("/portfolio/"))
+    return pacePortfolio(()=>kalshiRaw(method,path,body,history));
+  return kalshiRaw(method,path,body,history);
+}
+async function kalshiRaw(method,path,body,history=false) {
   const {id,privateKey}=kalshiCredentials();
   const ts=Date.now().toString();
   const payload=Buffer.from(ts+method+"/trade-api/v2"+path.split("?")[0]);

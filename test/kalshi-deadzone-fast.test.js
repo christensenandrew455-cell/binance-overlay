@@ -73,7 +73,7 @@ test("expired-market position does not block; stale cache does not block",async(
   const hitPrior=q(7900,8000),hit=q(8000,8100);
   const{a}=arm({seed:{side:"NO",hitPrior,hit}});
   a.cache={positions:[{ticker:"X"}],funds:{equityCents:5000,cashCents:5000,exchangeCashCents:5000}};
-  a.cacheAt=Date.now()-60000; // stale > TTL
+  a.cacheAt=Date.now()-80000; // stale > TTL
   a.observe(q(6100,6200));
   const attempt=a.observe(q(6000,6100));
   const record=await a.submit(attempt);
@@ -87,4 +87,19 @@ test("same-timestamp prior/entry cross proof accepted",async()=>{
   const r=dz.evidenceWithReason(s(2100,2200,t,1),s(1900,2000,t,2),s(3800,3900,t+1000,3),s(3900,4000,t+1000,4),
     {id:95,mirrored:false,markUnits:4000,cycle:1,percent:1});
   assert.ok(r.rule,JSON.stringify(r));
+});
+
+test("seeded re-arm level-fires first sample in 40..42, refresh is positions-only with 429 backoff",async()=>{
+  const hitPrior=q(7900,8000),hit=q(8000,8100);
+  const{a,calls}=arm({seed:{side:"NO",hitPrior,hit},cycle:3});
+  const attempt=a.observe(q(5950,6050)); // already crossed during rotation
+  assert.ok(attempt&&attempt.levelSeed);
+  const record=await a.submit(attempt);
+  assert.equal(record.receipt.filled,"2.00");
+  a.stop();
+  let reads=0;const b=arm({kalshi:async()=>{reads++;throw Object.assign(new Error("KALSHI_RATE_LIMITED"),{status:429});}}).a;
+  await b.refresh();await b.refresh();
+  assert.equal(reads,1); // backoff: second refresh suppressed
+  assert.ok(b.nextRefreshAt>Date.now());
+  b.stop();
 });

@@ -64,6 +64,14 @@ internal fun streamWanted(serverOnly:Boolean,exposure:Boolean,pending:Boolean,
     review:Boolean,sideLocked:Boolean,phoneWatchOn:Boolean):Boolean=
     serverOnly||exposure||pending||review||(sideLocked&&phoneWatchOn)
 
+/** Server Only means server only: phone fallback buys never fire (live
+ * 2026-12-18 build 1009: after each flat, queued stale crosses made
+ * phone BUY_ATTEMPTs that momentum/429-rejected and sealed cooldowns).
+ * Phone sell fallback only if server sell arm fault-suppressed. */
+internal fun phoneBuyAllowed(serverOnly:Boolean):Boolean=!serverOnly
+internal fun phoneSellAllowed(serverOnly:Boolean,sellArmSuppressed:Boolean):Boolean=
+    !serverOnly||sellArmSuppressed
+
 internal fun feedLabel(streamOpen:Boolean,lastPollOkAgeMs:Long,serverOnly:Boolean=false):String=when{
     streamOpen->"CONNECTED"
     serverOnly->"SERVER_ONLY"
@@ -268,12 +276,13 @@ internal class KalshiPatternLiveWorker(
         // Without this the market stays unarmed even after settlement
         // clears (live 2026-12-18 17:45 cross missed).
         if(liveStream!=null&&wantStream&&!liveStreamArmed&&!sellStreamArmed&&
+            !KalshiPhoneApi.inRateLimitCooldown()&&
             position==null&&pendingEntry==null&&pendingExit==null&&
             (serverOnly||gateDz?.state?.side!=null)&&eligible.singleOrNull()?.ticker!=armSuppressedTicker&&
             entryAllowed()&&desiredBudget()>0L&&ledger.dailyCutoffReason()==null&&
             (gateDz?.claimed==true||ledger.canClaimFastMarket(eligible.single().ticker))&&
             now>=rearmNotBeforeMs){
-            rearmNotBeforeMs=now+5_000L
+            rearmNotBeforeMs=now+15_000L
             ledger.log("DEADZONE_FAST_REARM_ROTATE","market=${eligible.single().ticker} unarmed stream rotating to arm server trigger")
             drainQueuedQuotes(liveStream!!)
             if(position==null&&pendingEntry==null&&pendingExit==null){
@@ -287,7 +296,7 @@ internal class KalshiPatternLiveWorker(
         // Previously the entry stream was closed throughout exposure. After an
         // exit, preserve the fresh-snapshot requirement before trading again.
         // The read-only trace stays connected even when entries are paused.
-        if(liveStream==null&&now>=streamRetryAt){
+        if(liveStream==null&&now>=streamRetryAt&&!KalshiPhoneApi.inRateLimitCooldown()){
             // All simultaneous markets use one subscription and one exchange sequence.
             eligible.forEach{trace?.window(it.ticker,it.close.toEpochMilli())}
             val arm=buildFastArm(eligible)
@@ -750,6 +759,10 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun dzBuy(m:KalshiPhoneApi.PatternMarket,dz:Dz,prior:KalshiPhoneApi.PatternSample?,entry:KalshiPhoneApi.PatternSample){
+        if(!phoneBuyAllowed(serverOnly)){
+            // No missed alert: server arm owns entry; re-arm for fresh cross.
+            if(rearmPendingTicker!=m.ticker)ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=SERVER_ONLY_NO_PHONE_BUY server arm owns entry")
+            rearmPendingTicker=m.ticker;return}
         if(liveStreamArmed&&armedTicker==m.ticker){
             ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=SERVER_ARMED");return}
         if(entry.proof=="PHONE_WATCH"){ // cross beat server startup; alert, never phone-buy unsigned
@@ -848,6 +861,7 @@ internal class KalshiPatternLiveWorker(
         if(sample.proof=="PHONE_WATCH")return // unsigned watch quote; server sell arm owns exit
         if(sellRotationSuppress)return // rotating to (re-)arm server sell; first armed sample is level-triggered
         if(sellStreamArmed&&sellArmedTicker==m.ticker)return // server trigger owns the sell; no double-sell // STOP: no sell orders, position settles on Kalshi
+        if(!phoneSellAllowed(serverOnly,sellArmSuppressedTicker==m.ticker))return // server sell arm owns exit in Server Only
         // Sell signals are level-triggered; pace actual attempts so a
         // persistently rejected sell cannot spin orders/logs or burn the
         // server's attempt bound. Silent while pacing: the next due quote
@@ -901,6 +915,7 @@ internal class KalshiPatternLiveWorker(
     }
     private var workerErrorStreak=0
     private var workerErrorSince=0L
+    private var lastWorkerErrorLogMs=0L
     // Entry lock is not permission to abandon known exposure.
     private fun force(reason:String){
         val s=ledger.status()
@@ -1257,7 +1272,8 @@ internal class KalshiPatternLiveWorker(
             // 429/transient at startup (live 2026-12-18): armed server
             // trigger is unaffected; defer funding, don't stick status
             // at FUNDING_PENDING or log a worker error.
-            ledger.log("FUNDING_DEFERRED","reason=${errorCode(e)} retry after cooldown")
+            ledger.log("FUNDING_DEFERRED","reason=${errorCode(e)} retry in 60s")
+            lastFundingCheck=now+55_000L // branch gate is 5s; total ~60s, no 5s 429 loop
             ledger.pendingAccounting("TRADING_ACTIVE");return
         }
         require(result.getInt("destination")==m.exchangeIndex)
@@ -1443,7 +1459,10 @@ internal class KalshiPatternLiveWorker(
                 val nowMs=KalshiServerClock.nowMs()
                 if(workerErrorStreak==0)workerErrorSince=nowMs
                 workerErrorStreak++
-                ledger.log("PATTERN_WORKER_ERROR","attempt=$workerErrorStreak exposure=${exposure()} "+errorDetail(ex))
+                val rateLimited=KalshiPositionSafety.isRateLimited(errorCode(ex))
+                if(!rateLimited||workerErrorStreak==1||nowMs-lastWorkerErrorLogMs>=30_000L){
+                    lastWorkerErrorLogMs=nowMs
+                    ledger.log("PATTERN_WORKER_ERROR","attempt=$workerErrorStreak exposure=${exposure()} "+errorDetail(ex))}
                 if(exposure()){
                     wager=null
                     if(temporaryRead(ex)){

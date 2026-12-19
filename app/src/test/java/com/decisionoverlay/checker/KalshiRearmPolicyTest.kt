@@ -103,5 +103,11 @@ class KalshiRearmPolicyTest {
         assertFalse(balanceTooLowAlert(true,false,true,50L))
         assertTrue(balanceTooLowAlert(true,false,true,20L))
     }
-}
 
+    @Test fun serverOnlyNoPhoneFallback(){
+        assertFalse(phoneBuyAllowed(true));assertTrue(phoneBuyAllowed(false))
+        assertFalse(phoneSellAllowed(true,false))
+        assertTrue(phoneSellAllowed(true,true)) // sell-arm fault only
+        assertTrue(phoneSellAllowed(false,false))
+    }
+}
