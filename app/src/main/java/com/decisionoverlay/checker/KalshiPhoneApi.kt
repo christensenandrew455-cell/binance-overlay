@@ -463,8 +463,17 @@ internal class KalshiPhoneApi(private val context: Context) {
         val j=call(JSONObject().put("action","pattern_fills").put("position",receipt.token))
         val q=j.getString("quantity").toBigDecimal()
         val n=j.getLong("notionalMicros");val f=j.getLong("feeMicros")
-        require(q.compareTo(receipt.filled)==0 && n>=0 && f>=0)
+        // Actual fills are truth: receipt fill_count can under-report
+        // (live zero-fill that really filled 1). Never below receipt.
+        require(q.compareTo(receipt.filled)>=0 && q<=BigDecimal(1000) && n>=0 && f>=0)
         return PatternFill(q,n,f)
+    }
+    fun patternOpenPositions():List<Pair<String,BigDecimal>> {
+        val j=call(JSONObject().put("action","pattern_open_position"))
+        val a=j.getJSONArray("positions");val out=mutableListOf<Pair<String,BigDecimal>>()
+        for(i in 0 until a.length()){val o=a.getJSONObject(i)
+            out+=o.getString("ticker") to o.getString("quantity").toBigDecimal()}
+        return out
     }
     fun reviewFastClaim(ticker:String):JSONObject {
         require(Regex("^KXBTC15M-[A-Za-z0-9-]+$").matches(ticker))

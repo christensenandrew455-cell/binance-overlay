@@ -105,6 +105,22 @@ internal fun phoneWatchLatch(current:Boolean,sideAsk:java.math.BigDecimal?,phone
         else->current
     }
 
+/** Stale public-quote gate (live 2026-12-19 00:39 thrash): Kalshi's
+ * public market quote updates ~every 10s, so phone polls kept reporting
+ * NO ask 43 while the stream book sat at 28: latch on (phone 43) ->
+ * stream start -> fresh stream sample 28 -> latch off -> repeat dozens
+ * of times. After a below-34 stream-off, restart only when the phone
+ * ask VALUE changes (a genuinely new public quote) and is >=35. An
+ * unchanged stale value never restarts the stream. */
+internal fun phoneWatchRestartAllowed(latchOn:Boolean,lastPhoneAsk:java.math.BigDecimal?,
+    offPhoneAsk:java.math.BigDecimal?):Boolean=
+    latchOn&&(offPhoneAsk==null||lastPhoneAsk==null||
+        lastPhoneAsk.compareTo(offPhoneAsk)!=0)
+
+/** Unknown buy outcome with no exposure: stand down that market only,
+ * never force-stop the whole trader (live 2026-12-19 00:43 flat). */
+internal fun fastUnknownDegrades(exposure:Boolean):Boolean=!exposure
+
 /**
  * Real-order foreground worker, never paper fills. One account-wide open position.
  * Exact minute observations from the authenticated bridge; no fabricated/backfilled quotes.
@@ -156,6 +172,8 @@ internal class KalshiPatternLiveWorker(
     private var lastPhonePollError:String?=null
     private var phonePollSeq=0L
     private var phoneWatchServerOn=false
+    private var lastPhoneAsk:java.math.BigDecimal?=null
+    private var offPhoneAsk:java.math.BigDecimal?=null
     private val serverOnly=ledger.serverOnly()
     private var rearmNotBeforeMs=0L
     private var streamRetryAt=0L
@@ -274,10 +292,13 @@ internal class KalshiPatternLiveWorker(
         // Holding/pending/review always keeps the server on for the sell.
         val gateDz=eligible.singleOrNull()?.let{dzMarkets[it.ticker]}
         val gateAsk=gateDz?.watchAsk
+        val latchOpen=phoneWatchRestartAllowed(phoneWatchServerOn,lastPhoneAsk,offPhoneAsk)
         val wantStream=streamWanted(serverOnly,exposure(),
             pendingEntry!=null||pendingExit!=null,reviewMarket!=null,
-            gateDz?.state?.side!=null,phoneWatchServerOn)
+            gateDz?.state?.side!=null,phoneWatchServerOn)&&
+            (serverOnly||exposure()||pendingEntry!=null||pendingExit!=null||reviewMarket!=null||latchOpen)
         if(liveStream!=null&&!wantStream&&position==null&&pendingEntry==null&&pendingExit==null){
+            offPhoneAsk=lastPhoneAsk
             ledger.log("PHONE_WATCH_STREAM_OFF","market=${eligible.singleOrNull()?.ticker} sideAsk=$gateAsk server off below 34, phone watching")
             drainQueuedQuotes(liveStream!!)
             plannedStreamClose=true;closeLiveStream();plannedStreamClose=false
@@ -391,6 +412,7 @@ internal class KalshiPatternLiveWorker(
         var totalBought=BigDecimal.ZERO
         var pendingSell:KalshiDeadZoneStrategy.Signal?=null
         var armNoOrder=false // server fast_idle proof: arm never fired
+        var unknownOrder=false // fast_unknown while flat: stand down, settle-verify
         var nextSellAt=0L
     }
     private val dzMarkets=linkedMapOf<String,Dz>()
@@ -556,6 +578,29 @@ internal class KalshiPatternLiveWorker(
                     ledger.log("DEADZONE_FAST_BUY","market=$ticker side=$side cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits} triggerToOrderMs=${timing?.optLong("triggerToOrderMs")} orderRoundTripMs=${timing?.optLong("orderRoundTripMs")}")
                     liveStreamArmed=false;armedTicker=null
                     if(receipt.filled.signum()==0){
+                        // Zero-fill receipt can lie (live cycle7 really
+                        // filled 1). Verify actual fills before rebuying;
+                        // adopt a real fill, stand down if unverifiable.
+                        val verified=runCatching{api.patternFills(receipt)}.getOrNull()
+                        if(verified==null){
+                            dz.unknownOrder=true;armSuppressedTicker=ticker
+                            ledger.log("DEADZONE_ZERO_FILL_UNVERIFIED","market=$ticker order=${receipt.orderId}; no new buys this market, settlement will verify")
+                            plainNotify("zero-fill:$ticker","Trade needs checking",
+                                "A buy reported no fill but could not be verified — no new buys in this market; it will be checked at settlement.")
+                            return
+                        }
+                        if(verified.quantity.signum()>0){
+                            ledger.log("DEADZONE_ZERO_FILL_CORRECTED","market=$ticker order=${receipt.orderId} actualFilled=${verified.quantity}; adopting position")
+                            val adopted=receipt.copy(filled=verified.quantity)
+                            ledger.deadZoneFastOutcome(ticker,side)
+                            ledger.patternReceiptRecorded(ticker,adopted)
+                            dz.receipt=adopted;dz.totalBought+=verified.quantity;noteFill()
+                            pendingEntry=PendingEntry(m,rule,adopted)
+                            ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
+                            dz.state.onBuyFilled();recoverAccounting(KalshiServerClock.nowMs())
+                            if(pendingEntry!=null)rotateStreamForRearm()
+                            return
+                        }
                         dz.state.onBuyNoFill()
                         if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(ticker);dz.claimed=false}
                         rotateStreamForRearm()
@@ -573,7 +618,23 @@ internal class KalshiPatternLiveWorker(
             }
             "fast_rejected"->{
                 val reason=e.optString("reason")
-                ledger.log("DEADZONE_FAST_REJECTED","market=$ticker reason=$reason");missed("buy",ticker,reason);if(reason.startsWith("FAST_DISARMED"))armFailure()
+                ledger.log("DEADZONE_FAST_REJECTED","market=$ticker reason=$reason")
+                if(reason.contains("OPEN_POSITION")&&position==null&&pendingEntry==null&&pendingExit==null){
+                    // Reconcile instead of alerting/rejecting on repeat:
+                    // real position = stand down this market (held to
+                    // settlement, verified there); none = stale cache.
+                    val open=runCatching{api.patternOpenPositions()}.getOrNull()
+                    when{
+                        open==null->{armSuppressedTicker=ticker
+                            ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker check failed; standing down this market, no missed-buy alert")}
+                        open.isEmpty()->ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker no real position; stale cache cleared, re-arm after backoff")
+                        else->{armSuppressedTicker=ticker;dzMarkets[ticker]?.unknownOrder=true
+                            ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker real position $open while ledger flat; no new buys this market, held to settlement")
+                            plainNotify("extra-position:$ticker","Extra position found",
+                                "Kalshi shows a position the app did not record — no new buys in this market; it will be checked at settlement.")}
+                    }
+                }else missed("buy",ticker,reason)
+                if(reason.startsWith("FAST_DISARMED"))armFailure()
                 liveStreamArmed=false;armedTicker=null
                 if(reason.startsWith("FAST_DISARMED")){armSuppressedTicker=ticker;if(fastMarket?.ticker==ticker)fastMarket=null}
                 val dz=dzMarkets[ticker]
@@ -583,12 +644,18 @@ internal class KalshiPatternLiveWorker(
                 // Definite rejection, no order placed: re-arm server-side
                 // for the next fresh cross (same cycle idempotency key if
                 // no buy was recorded). FAST_DISARMED faults suppress.
-                if(!reason.startsWith("FAST_DISARMED")){rearmPendingTicker=ticker
+                if(!reason.startsWith("FAST_DISARMED")&&armSuppressedTicker!=ticker){rearmPendingTicker=ticker
                     // Position-cache rejections must not re-arm every second
                     // (live thrash + missed-buy spam); wait for cache refresh.
                     if(reason.contains("OPEN_POSITION"))rearmNotBeforeMs=KalshiServerClock.nowMs()+15_000L}
             }
-            "fast_unknown"->{liveStreamArmed=false;armedTicker=null;force("DEADZONE_FAST_UNKNOWN")}
+            "fast_unknown"->{liveStreamArmed=false;armedTicker=null
+                if(fastUnknownDegrades(exposure())){
+                    dzMarkets[ticker]?.unknownOrder=true;armSuppressedTicker=ticker
+                    ledger.log("DEADZONE_FAST_UNKNOWN_DEGRADED","market=$ticker no exposure; standing down this market only, settlement will verify any order")
+                    plainNotify("fast-unknown:$ticker","Trade needs checking",
+                        "A buy outcome could not be confirmed — no new buys in this market; trading continues next market and this one is checked at settlement.")
+                }else force("DEADZONE_FAST_UNKNOWN")}
             "fast_idle"->{
                 // Server emits fast_idle only when the arm never fired:
                 // definite proof no order was sent. Never review-lock or
@@ -765,7 +832,10 @@ internal class KalshiPatternLiveWorker(
         if(dz.state.side!=null){val ask=sample.quote.ask(dz.state.side!!)
             val ageMs=KalshiServerClock.nowMs()-sample.quote.observedAt.toEpochMilli()
             if(ageMs in -2_000L..2_500L)dz.watchAsk=ask
-            phoneWatchServerOn=phoneWatchLatch(phoneWatchServerOn,ask,sample.proof=="PHONE_WATCH",ageMs)}
+            if(sample.proof=="PHONE_WATCH")lastPhoneAsk=ask
+            val wasOn=phoneWatchServerOn
+            phoneWatchServerOn=phoneWatchLatch(phoneWatchServerOn,ask,sample.proof=="PHONE_WATCH",ageMs)
+            if(wasOn&&!phoneWatchServerOn)offPhoneAsk=lastPhoneAsk}
         if(wasSide==null&&dz.state.side!=null&&prior!=null){
             dz.hitPrior=prior;dz.hit=sample;dz.hitAtMs=sample.quote.observedAt.toEpochMilli()
             ledger.log("DEADZONE_HIT20","market=${m.ticker} side=${dz.state.side} ask=${sample.quote.ask(dz.state.side!!)}")
@@ -839,6 +909,21 @@ internal class KalshiPatternLiveWorker(
             val receipt=api.patternBuy(rule,hitPrior,hit,prior,entry,dz.state.buyMark*100,dz.cycle,ledger.selectedPercent(),anchor,budget)
             ledger.log("DEADZONE_BUY","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){
+                val verified=runCatching{api.patternFills(receipt)}.getOrNull()
+                if(verified==null){dz.unknownOrder=true;armSuppressedTicker=m.ticker
+                    ledger.log("DEADZONE_ZERO_FILL_UNVERIFIED","market=${m.ticker} order=${receipt.orderId}; standing down this market")
+                    return}
+                if(verified.quantity.signum()>0){
+                    ledger.log("DEADZONE_ZERO_FILL_CORRECTED","market=${m.ticker} actualFilled=${verified.quantity}; adopting")
+                    val adopted=receipt.copy(filled=verified.quantity)
+                    ledger.patternReceiptRecorded(m.ticker,adopted)
+                    dz.receipt=adopted;dz.totalBought+=verified.quantity;noteFill()
+                    pendingEntry=PendingEntry(m,rule,adopted)
+                    ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
+                    dz.state.onBuyFilled();recoverAccounting(KalshiServerClock.nowMs())
+                    if(pendingEntry!=null)rotateStreamForRearm()
+                    return
+                }
                 dz.state.onBuyNoFill();missed("buy",m.ticker,"FILLED_0")
                 if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(m.ticker);dz.claimed=false}
                 return
@@ -973,7 +1058,7 @@ internal class KalshiPatternLiveWorker(
         if(position!=null||pendingEntry!=null||pendingExit!=null)return
         for(dz in dzMarkets.values.toList()){
             if(noBuyClaimReleasable(dz.claimed,dz.totalBought.signum()==0,dz.receipt==null,
-                dz.armNoOrder,false,now,dz.market.close.toEpochMilli())){
+                dz.armNoOrder&&!dz.unknownOrder,false,now,dz.market.close.toEpochMilli())){
                 ledger.log("SETTLEMENT_NO_TRADE","market=${dz.market.ticker} claimed with no buy; claim released at close, no settlement needed")
                 runCatching{ledger.deadZoneNoFill(dz.market.ticker)}
                 dzMarkets.remove(dz.market.ticker)
@@ -1016,7 +1101,8 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun fill(receipt:KalshiPhoneApi.PatternReceipt):KalshiPhoneApi.PatternFill {
-        if(receipt.filled.signum()==0)return KalshiPhoneApi.PatternFill(BigDecimal.ZERO,0,0)
+        // Even a zero receipt is verified against actual fills: live
+        // zero-fill buy really filled and held to settlement.
         return api.patternFills(receipt)
     }
     private fun recoverAccounting(now:Long){
@@ -1028,6 +1114,9 @@ internal class KalshiPatternLiveWorker(
         try{
             if(e!=null){
                 val f=fill(e.receipt)
+                if(f.quantity.signum()==0){pendingEntry=null
+                    ledger.log("DEADZONE_ENTRY_ZERO_VERIFIED","market=${e.market.ticker} no fill; flat")
+                    ledger.pendingAccounting("TRADING_ACTIVE");return}
                 val cents=BigDecimal(f.notionalMicros).movePointLeft(4).divide(f.quantity,8,RoundingMode.HALF_UP)
                 require(cents>BigDecimal.ZERO && cents<BigDecimal(100))
                 ledger.patternOpen(e.market.ticker,e.receipt,f)
@@ -1113,6 +1202,26 @@ internal class KalshiPatternLiveWorker(
             val dz=flat;val side=dz.state.side?:return
             val receipt=dz.receipt
             if(receipt==null){
+                if(dz.unknownOrder){
+                    val review=try{api.reviewFastClaim(dz.market.ticker)}
+                        catch(ex:Exception){settlementFailed(dz.market.ticker,errorCode(ex));return}
+                    if(review.optString("state")=="NO_FILL"){
+                        ledger.log("SETTLEMENT_UNKNOWN_NO_FILL","market=${dz.market.ticker} exchange confirmed no order filled; claim released")
+                        runCatching{ledger.deadZoneNoFill(dz.market.ticker)}
+                        dzMarkets.remove(dz.market.ticker)
+                        settled(dz.market.ticker,0L,dz.market.close.toEpochMilli());return
+                    }
+                    val oid=review.optString("orderId");val rside=review.optString("side",side)
+                    if(oid.isBlank()){settlementFailed(dz.market.ticker,"UNKNOWN_ORDER_NO_ID");return}
+                    val verified=try{api.recoverSettledEntry(dz.market.ticker,oid,rside)}
+                        catch(ex:Exception){settlementFailed(dz.market.ticker,errorCode(ex));return}
+                    settlementCleared()
+                    ledger.log("SETTLEMENT_UNKNOWN_RECOVERED","market=${dz.market.ticker} verifiedQty=${verified.fill.quantity} saleMicros=${verified.saleMicros} settlementMicros=${verified.settlementMicros}")
+                    val pnl=ledger.patternFinishManaged(dz.market.ticker,verified)
+                    dzMarkets.remove(dz.market.ticker)
+                    wager=null;balanceRefreshNeeded=true;lastBalanceAttempt=0L
+                    settled(dz.market.ticker,pnl,dz.market.close.toEpochMilli());return
+                }
                 if(dz.totalBought.signum()==0){
                     // Claimed/armed but never bought: no trade, no P&L,
                     // nothing to review. Release and move on.

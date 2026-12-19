@@ -103,3 +103,34 @@ test("seeded re-arm level-fires first sample in 40..42, refresh is positions-onl
   assert.ok(b.nextRefreshAt>Date.now());
   b.stop();
 });
+
+test("zero-fill receipt corrected from actual fills (live cycle7)",async()=>{
+  const hitPrior=q(7900,8000),hit=q(8000,8100);
+  const gateway=require("../lib/kalshi-pattern-gateway");
+  const kalshi=async(method,path,body)=>{
+    if(path.startsWith("/portfolio/positions"))return{market_positions:[]};
+    if(method==="POST")return{order:{order_id:"o7",client_order_id:body.client_order_id,fill_count:"0.00",remaining_count:"0.00"}};
+    if(path.startsWith("/portfolio/fills"))return{fills:[{fill_id:"f1",order_id:"o7",ticker:claim.ticker,exchange_index:0,
+      book_side:"ask",count_fp:"1.00",yes_price_dollars:"0.6000",no_price_dollars:"0.4000",fee_cost:"0.016800"}],cursor:""};
+    throw new Error("unexpected "+path);};
+  const{a}=arm({seed:{side:"NO",hitPrior,hit},cycle:7,kalshi});
+  a.observe(q(6100,6200));
+  const record=await a.submit(a.observe(q(6000,6100)));
+  assert.equal(record.receipt.filled,"1.00");
+  assert.equal(record.receipt.zeroFillCorrected,true);
+  a.stop();
+});
+test("uncertain order POST verified by client id; no match stays uncertain",async()=>{
+  const gateway=require("../lib/kalshi-pattern-gateway");
+  const order={ticker:claim.ticker,side:"ask",action:"buy",count:"1.00",price:"0.4200",
+    client_order_id:"cid1",exchange_index:0,time_in_force:"immediate_or_cancel",reduce_only:false};
+  const found=async(method,path)=>{
+    if(method==="POST")throw Object.assign(new Error("KALSHI_ORDER_UNKNOWN_NETWORK"),{status:502});
+    return{orders:[{order_id:"o9",client_order_id:"cid1",ticker:claim.ticker,status:"executed",
+      fill_count_fp:"1.00",remaining_count_fp:"0.00"}],cursor:""};};
+  const receipt=await gateway.submit(found,order);
+  assert.equal(receipt.filled,"1.00");assert.equal(receipt.verified,true);
+  const missing=async(method)=>{if(method==="POST")throw new Error("KALSHI_ORDER_UNKNOWN_NETWORK");
+    return{orders:[],cursor:""};};
+  await assert.rejects(gateway.submit(missing,order),/PATTERN_ORDER_UNCERTAIN/);
+});

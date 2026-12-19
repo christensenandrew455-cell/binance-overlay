@@ -509,6 +509,15 @@ module.exports=async function handler(req,res){
       if((await gateway.accountPositions(kalshi)).length)return reject(res,409,"FUNDING_OPEN_POSITION");
       return res.status(200).json(await funding.submitFunding({kalshi,readTotal:()=>funds(),plan}));
     }
+    if(action==="pattern_open_position"){
+      authenticate(req);
+      // Read-only reconcile for OPEN_POSITION_EXISTS while phone flat:
+      // paced portfolio read, returns live positions only.
+      const gateway=require("../lib/kalshi-pattern-gateway");
+      const positions=await gateway.accountPositions(kalshi);
+      return res.status(200).json({positions:positions.map(x=>({ticker:x.ticker,
+        quantity:String(x.position_fp),exchangeIndex:x.exchange_index??null}))});
+    }
     if(action==="pattern_review_fast_claim"){
       authenticate(req);
       // Read-only recovery of a prior lost arm. Never place a trade or infer a fill.

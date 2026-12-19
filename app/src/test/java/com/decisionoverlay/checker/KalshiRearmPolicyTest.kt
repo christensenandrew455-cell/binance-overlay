@@ -128,4 +128,24 @@ class KalshiRearmPolicyTest {
         assertEquals(1,offerCoalescing(q,8))
         assertEquals(listOf(5,6,7,8),q.toList())
     }
+
+    @Test fun stalePhoneQuoteCannotRestartStreamBelow34(){
+        // Live 2026-12-19 00:39: public quote stale at NO ask 43 while
+        // stream book 28; dozens of starts. Unchanged phone value after
+        // stream-off = zero restarts for a simulated minute; a changed
+        // phone value >=35 restarts once.
+        val off=java.math.BigDecimal(43)
+        var starts=0
+        repeat(150){ // 400ms polls, latch flips on from stale 43
+            val latch=phoneWatchLatch(false,off,true,0L)
+            if(phoneWatchRestartAllowed(latch,off,off))starts++ }
+        assertEquals(0,starts)
+        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(36),off))
+        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(43),null))
+        assertFalse(phoneWatchRestartAllowed(false,java.math.BigDecimal(36),off))
+    }
+    @Test fun fastUnknownFlatDegradesExposureLocks(){
+        assertTrue(fastUnknownDegrades(false))
+        assertFalse(fastUnknownDegrades(true))
+    }
 }
