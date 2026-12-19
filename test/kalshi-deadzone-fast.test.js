@@ -140,3 +140,23 @@ test("audit 2026-12-19: no-hit seed and oversize wager rejected",async()=>{
   assert.throws(()=>arm({seed:{side:"YES",hitPrior,hit}}),/FAST_ARM_SEED/);
   assert.throws(()=>arm({wagerCents:1000000}),/FAST_ARM_PARAMS/);
 });
+
+test("zero-fill fills read lags: delayed re-read adopts hidden fill (live 2026-12-19 cycle3)",async()=>{
+  const hitPrior=q(7900,8000),hit=q(8000,8100);
+  let fillReads=0;
+  const kalshi=async(method,path,body)=>{
+    if(path.startsWith("/portfolio/positions"))return{market_positions:[]};
+    if(method==="POST")return{order:{order_id:"o8",client_order_id:body.client_order_id,fill_count:"0.00",remaining_count:"0.00"}};
+    if(path.startsWith("/portfolio/fills")){fillReads++;
+      if(fillReads===1)return{fills:[],cursor:""}; // lag: not posted yet
+      return{fills:[{fill_id:"f2",order_id:"o8",ticker:claim.ticker,exchange_index:0,
+        book_side:"ask",count_fp:"2.00",yes_price_dollars:"0.6000",no_price_dollars:"0.4000",fee_cost:"0.033600"}],cursor:""};}
+    throw new Error("unexpected "+path);};
+  const{a}=arm({seed:{side:"NO",hitPrior,hit},cycle:3,kalshi});
+  a.observe(q(6100,6200));
+  const record=await a.submit(a.observe(q(6000,6100)));
+  assert.equal(record.receipt.filled,"2.00");
+  assert.equal(record.receipt.zeroFillCorrected,true);
+  assert.equal(fillReads,2);
+  a.stop();
+});

@@ -185,4 +185,17 @@ class KalshiRearmPolicyTest {
         assertTrue(fastUnknownDegrades(false))
         assertFalse(fastUnknownDegrades(true))
     }
+    @Test fun streamOffDefersWhileArmLiveAndInvalidMarketsAtCloseIsPlanned(){
+        // Live 2026-12-19 16:27: cross filled 2 NO, price fell below 34,
+        // phone closed armed stream, fast_result lost, -2.00 stood down.
+        assertTrue(streamOffDeferred(true,1000L,5000L))
+        assertFalse(streamOffDeferred(true,5000L,5000L)) // deadline: close
+        assertFalse(streamOffDeferred(false,1000L,5000L)) // no arm: close now
+        assertFalse(streamOffDeferred(true,1000L,0L))
+        // Live 15:14/16:59 STREAM_HTTP_400 at close (server clock +55s).
+        assertTrue(invalidMarketsAtClose("STREAM_HTTP_400_INVALID_PATTERN_MARKETS",10000L,10000L))
+        assertTrue(invalidMarketsAtClose("STREAM_HTTP_400_INVALID_PATTERN_MARKETS",8500L,10000L))
+        assertFalse(invalidMarketsAtClose("STREAM_HTTP_400_INVALID_PATTERN_MARKETS",7000L,10000L))
+        assertFalse(invalidMarketsAtClose("STREAM_ROTATE",10000L,10000L))
+    }
 }

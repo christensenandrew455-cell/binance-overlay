@@ -74,6 +74,23 @@ internal fun extraPositionVerdict(openEmpty:Boolean,fillsExcess:Boolean,rechecks
     rechecksDone>=2->"STANDDOWN"
     else->"RECHECK"}
 
+/** Phone-watch stream-off must not close a live-armed stream instantly
+ * (live 2026-12-19 16:27: NO crossed 40, buy filled 2, price fell below
+ * 34, phone closed the stream while the order was in flight, the
+ * fast_result frame was lost, ledger stayed flat and the real -2.00
+ * position (long NO) stood the market down). Defer the close a few
+ * seconds while the arm is live so a terminal frame can land; a fill
+ * then keeps the stream on for the sell. */
+internal fun streamOffDeferred(armed:Boolean,nowMs:Long,deadlineMs:Long):Boolean=
+    armed&&deadlineMs>0L&&nowMs<deadlineMs
+
+/** STREAM_HTTP_400_INVALID_PATTERN_MARKETS at/just before close is the
+ * server rejecting a stream opened in the last second (phone log clock
+ * lags server ~55s; live 15:14/16:59). Planned end, not a fault: no
+ * no-fill block, settlement reconciles as usual. */
+internal fun invalidMarketsAtClose(failure:String?,nowMs:Long,closeMs:Long):Boolean=
+    failure=="STREAM_HTTP_400_INVALID_PATTERN_MARKETS"&&nowMs>=closeMs-2_000L
+
 /** Settlement confirmation retry backoff: 20s, 60s, 3m, then 5m cap.
  * A permanent mismatch (live 2026-12-18: own server sell misread as
  * external) must not burn a Vercel call + log line every 20s forever. */
@@ -208,6 +225,7 @@ internal class KalshiPatternLiveWorker(
     private var phoneWatchOffAtMs=0L
     private val serverOnly=ledger.serverOnly()
     private var rearmNotBeforeMs=0L
+    private var streamOffDeadlineMs=0L
     private var streamRetryAt=0L
     private var streamBackoff=1000L
     private fun closeLiveStream(){
@@ -226,8 +244,14 @@ internal class KalshiPatternLiveWorker(
                 "STREAM_HTTP_409_FAST_ARM_TOO_EARLY"->{
                     ledger.releaseUnsubmittedFastClaim(m.ticker,failure)
                 }
+                "STREAM_HTTP_400_INVALID_PATTERN_MARKETS"->{
+                    if(invalidMarketsAtClose(failure,KalshiServerClock.nowMs(),m.close.toEpochMilli())){
+                        ledger.log("DEADZONE_FAST_DISARM","market=${m.ticker} reason=$failure at close; planned end, settlement reconciles")
+                    }else ledger.patternNoFill(m.ticker,failure)
+                    fastArms.remove(m.exchangeIndex);fundedShards.remove(m.exchangeIndex)
+                }
                 "STREAM_HTTP_409_FAST_ARM_INVALID","STREAM_HTTP_409_FAST_ENTRY_DISABLED",
-                "STREAM_HTTP_409_PATTERN_NOT_MATCHED","STREAM_HTTP_400_INVALID_PATTERN_MARKETS"->{
+                "STREAM_HTTP_409_PATTERN_NOT_MATCHED"->{
                     ledger.patternNoFill(m.ticker,failure)
                     fastArms.remove(m.exchangeIndex);fundedShards.remove(m.exchangeIndex)
                     if(failure=="STREAM_HTTP_409_FAST_ENTRY_DISABLED"||failure=="STREAM_HTTP_409_PATTERN_NOT_MATCHED"){
@@ -276,6 +300,7 @@ internal class KalshiPatternLiveWorker(
     }
     @Synchronized private fun maintainLiveStream(now:Long){
         drainFastEvents()
+        if(liveStream==null||!liveStreamArmed)streamOffDeadlineMs=0L
         if(autoSellDeadlineMs>0L&&now>=autoSellDeadlineMs&&!sellStreamArmed&&
             (position!=null||pendingEntry!=null)&&pendingExit==null&&!stopped()){
             // Older server never auto-armed: old rotation path arms sell.
@@ -346,7 +371,14 @@ internal class KalshiPatternLiveWorker(
             pendingEntry!=null||pendingExit!=null,reviewMarket!=null,
             gateDz?.state?.side!=null,phoneWatchServerOn)&&
             (serverOnly||exposure()||pendingEntry!=null||pendingExit!=null||reviewMarket!=null||latchOpen)
+        if(wantStream)streamOffDeadlineMs=0L
         if(liveStream!=null&&!wantStream&&position==null&&pendingEntry==null&&pendingExit==null){
+            if(liveStreamArmed){
+                if(streamOffDeadlineMs==0L){streamOffDeadlineMs=now+4_000L
+                    ledger.log("DEADZONE_STREAM_OFF_DEFERRED","market=${eligible.singleOrNull()?.ticker} arm live; holding stream up to 4s for terminal frame before phone-watch off")}
+                if(streamOffDeferred(true,now,streamOffDeadlineMs)){drainFastEvents();return}
+            }
+            streamOffDeadlineMs=0L
             offPhoneAsk=lastPhoneAsk;phoneWatchOffAtMs=now
             ledger.log("PHONE_WATCH_STREAM_OFF","market=${eligible.singleOrNull()?.ticker} sideAsk=$gateAsk server off below 34, phone watching")
             drainQueuedQuotes(liveStream!!)
@@ -608,6 +640,20 @@ internal class KalshiPatternLiveWorker(
         ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty guardPassed=${dz.state.guardPassed} attempt=$sellArmedAttempt provisional=${p==null}")
         return arm
     }
+    /** Zero-fill verification with delayed recheck: fills reads lag
+     * (live 2026-12-19 16:56 cycle3 zero-fill, 2467ms round trip, really
+     * filled 2; one immediate fills read still said 0, phone re-bought
+     * over the hidden position, settlement mismatch 12 vs 14). A first
+     * zero is re-read after 3s before it is believed; arm stays
+     * suppressed throughout because this blocks the worker loop. */
+    private fun verifyZeroFill(receipt:KalshiPhoneApi.PatternReceipt):KalshiPhoneApi.PatternFill?{
+        val first=runCatching{api.patternFills(receipt)}.getOrNull()?:return null
+        if(first.quantity.signum()>0)return first
+        sleep(3_000L)
+        val second=runCatching{api.patternFills(receipt)}.getOrNull()
+        ledger.log("DEADZONE_ZERO_FILL_RECHECK","order=${receipt.orderId} first=0 recheck=${second?.quantity}")
+        return second
+    }
     private fun drainFastEvents(){
         while(true){val e=fastEvents.poll()?:return;handleFastEvent(e)}
     }
@@ -630,7 +676,7 @@ internal class KalshiPatternLiveWorker(
                         // Zero-fill receipt can lie (live cycle7 really
                         // filled 1). Verify actual fills before rebuying;
                         // adopt a real fill, stand down if unverifiable.
-                        val verified=runCatching{api.patternFills(receipt)}.getOrNull()
+                        val verified=verifyZeroFill(receipt)
                         if(verified==null){
                             dz.unknownOrder=true;armSuppressedTicker=ticker
                             ledger.log("DEADZONE_ZERO_FILL_UNVERIFIED","market=$ticker order=${receipt.orderId}; no new buys this market, settlement will verify")
@@ -991,7 +1037,7 @@ internal class KalshiPatternLiveWorker(
             val receipt=api.patternBuy(rule,hitPrior,hit,prior,entry,dz.state.buyMark*100,dz.cycle,ledger.selectedPercent(),anchor,budget)
             ledger.log("DEADZONE_BUY","market=${m.ticker} side=${rule.side} mark=${dz.state.buyMark} cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){
-                val verified=runCatching{api.patternFills(receipt)}.getOrNull()
+                val verified=verifyZeroFill(receipt)
                 if(verified==null){dz.unknownOrder=true;armSuppressedTicker=m.ticker
                     ledger.log("DEADZONE_ZERO_FILL_UNVERIFIED","market=${m.ticker} order=${receipt.orderId}; standing down this market")
                     return}
