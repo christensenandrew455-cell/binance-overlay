@@ -60,6 +60,20 @@ internal fun buyRejectionRearms(code:String):Boolean=
 internal fun exitRearmsServerSell(remainingSignum:Int,stopped:Boolean):Boolean=
     remainingSignum>0&&!stopped
 
+/** Extra-position verdict (live 2026-12-19 12:35: buy1@40, sell1@35
+ * flat, cycle2 cross rejected OPEN_POSITION_EXISTS, one positions read
+ * 22s after the sell still showed 1.00 -> standdown + alert, no second
+ * buy in log). One positions read cannot tell Kalshi lag after a sell
+ * from a hidden extra fill. Verify first, arm suppressed throughout:
+ * fills proving an unmatched buy = real, stand down now; positions
+ * clearing on a delayed recheck = stale, resume; position persisting
+ * through both rechecks = real, stand down. */
+internal fun extraPositionVerdict(openEmpty:Boolean,fillsExcess:Boolean,rechecksDone:Int):String=when{
+    fillsExcess->"STANDDOWN"
+    openEmpty->"RESUME"
+    rechecksDone>=2->"STANDDOWN"
+    else->"RECHECK"}
+
 /** Settlement confirmation retry backoff: 20s, 60s, 3m, then 5m cap.
  * A permanent mismatch (live 2026-12-18: own server sell misread as
  * external) must not burn a Vercel call + log line every 20s forever. */
@@ -647,16 +661,36 @@ internal class KalshiPatternLiveWorker(
                 val reason=e.optString("reason")
                 ledger.log("DEADZONE_FAST_REJECTED","market=$ticker reason=$reason")
                 if(reason.contains("OPEN_POSITION")&&position==null&&pendingEntry==null&&pendingExit==null){
-                    // Reconcile instead of alerting/rejecting on repeat:
-                    // real position = stand down this market (held to
-                    // settlement, verified there); none = stale cache.
-                    val open=runCatching{api.patternOpenPositions()}.getOrNull()
+                    // Verify before standdown (live 2026-12-19 12:35):
+                    // arm suppressed throughout, so no double-buy while
+                    // checking. Fills first: an unmatched buy fill on
+                    // the last buy order is real. Otherwise recheck
+                    // positions after delays (paced server-side, one
+                    // read each): clearing = Kalshi lag after the
+                    // recorded sell, resume; persisting = real.
+                    armSuppressedTicker=ticker
+                    val dz0=dzMarkets[ticker]
+                    val fillsExcess=dz0?.receipt?.let{rcpt->
+                        runCatching{api.patternFills(rcpt)}.getOrNull()
+                            ?.let{it.quantity>rcpt.filled}}?:false
+                    var open=runCatching{api.patternOpenPositions()}.getOrNull()
+                    var rechecks=0
+                    while(extraPositionVerdict(open?.isEmpty()==true,fillsExcess,rechecks)=="RECHECK"){
+                        sleep(if(rechecks==0)5_000L else 10_000L);rechecks++
+                        open=runCatching{api.patternOpenPositions()}.getOrNull()
+                        ledger.log("DEADZONE_POSITION_RECHECK","market=$ticker recheck=$rechecks open=$open")
+                    }
                     when{
-                        open==null->{armSuppressedTicker=ticker
-                            ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker check failed; standing down this market, no missed-buy alert")}
-                        open.isEmpty()->ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker no real position; stale cache cleared, re-arm after backoff")
-                        else->{armSuppressedTicker=ticker;dzMarkets[ticker]?.unknownOrder=true
-                            ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker real position $open while ledger flat; no new buys this market, held to settlement")
+                        fillsExcess->{dzMarkets[ticker]?.unknownOrder=true
+                            ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker unmatched buy fill on last order while ledger flat; no new buys this market, held to settlement")
+                            plainNotify("extra-position:$ticker","Extra position found",
+                                "Kalshi shows a position the app did not record — no new buys in this market; it will be checked at settlement.")}
+                        open?.isEmpty()==true->{if(armSuppressedTicker==ticker)armSuppressedTicker=null
+                            ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker no real position after $rechecks recheck(s); stale read after sell cleared, re-arm after backoff")}
+                        open==null->
+                            ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker check failed; standing down this market, no missed-buy alert")
+                        else->{dzMarkets[ticker]?.unknownOrder=true
+                            ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker real position $open persisted through $rechecks recheck(s) while ledger flat; no new buys this market, held to settlement")
                             plainNotify("extra-position:$ticker","Extra position found",
                                 "Kalshi shows a position the app did not record — no new buys in this market; it will be checked at settlement.")}
                     }

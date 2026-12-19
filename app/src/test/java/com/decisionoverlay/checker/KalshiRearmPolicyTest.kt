@@ -27,6 +27,18 @@ class KalshiRearmPolicyTest {
         assertFalse(exitRearmsServerSell(0,false)) // flat: buy arm path instead
         assertFalse(exitRearmsServerSell(1,true)) // STOP: no new orders
     }
+    @Test fun extraPositionStaleAfterSellResumesRealStandsDown(){
+        // Live 2026-12-19 12:35: sell flat, positions still showed 1.00
+        // 22s later, one read stood the market down. Stale must resume.
+        assertEquals("RECHECK",extraPositionVerdict(false,false,0))
+        assertEquals("RECHECK",extraPositionVerdict(false,false,1))
+        assertEquals("RESUME",extraPositionVerdict(true,false,1)) // cleared on recheck
+        assertEquals("RESUME",extraPositionVerdict(true,false,0))
+        // Real: persists through both rechecks, or unmatched buy fill.
+        assertEquals("STANDDOWN",extraPositionVerdict(false,false,2))
+        assertEquals("STANDDOWN",extraPositionVerdict(false,true,0))
+        assertEquals("STANDDOWN",extraPositionVerdict(true,true,0))
+    }
     @Test fun definiteBuyRejectionsHandNextCrossToServer(){
         assertTrue(buyRejectionRearms("HTTP_409_PATTERN_ENTRY_MOMENTUM_LOST"))
         assertTrue(buyRejectionRearms("HTTP_409_PATTERN_ENTRY_PRICE_MOVED"))
