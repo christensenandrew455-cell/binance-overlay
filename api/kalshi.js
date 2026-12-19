@@ -705,8 +705,8 @@ module.exports=async function handler(req,res){
       return res.status(200).json({ask:quote(r,body.outcome)});
     }
     if(action==="prepare_order"){
-      return reject(res,409,"LEGACY_TRADING_DISABLED"); // fail closed if pattern env lost
       authenticate(req);
+      return reject(res,409,"LEGACY_TRADING_DISABLED"); // fail closed if pattern env lost
       const current=await kalshi("GET","/markets/"+body.ticker);
       const market=current.market;
       const close=Date.parse(market?.close_time);
@@ -719,9 +719,9 @@ module.exports=async function handler(req,res){
       return res.status(200).json({...f,expiresAt,permit:issuePermit(req,{ticker:body.ticker,closeTime:market.close_time,maxCount:f.maxCount,exchangeIndex:f.exchangeIndex,expiresAt})});
     }
     if(action==="order"){
+      authenticate(req);
       return reject(res,409,"LEGACY_TRADING_DISABLED"); // fail closed if pattern env lost
       const receivedAt=Date.now();
-      authenticate(req);
       if(!["YES","NO"].includes(body.outcome)||!Number.isInteger(body.count)||
         body.count<1||body.count>1000)return reject(res,400,"INVALID_ORDER");
       let exchangeIndex;
