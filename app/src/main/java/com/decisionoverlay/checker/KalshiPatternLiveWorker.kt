@@ -187,6 +187,7 @@ internal class KalshiPatternLiveWorker(
     private var sellArmedTicker:String?=null
     private var sellArmSuppressedTicker:String?=null
     private var sellArmedAttempt=0
+    private var autoSellDeadlineMs=0L // server auto-arms sell on buy fill; fallback rotate after this
     private var sellRotationSuppress=false
     private var armedTicker:String?=null
     private var armSuppressedTicker:String?=null
@@ -275,6 +276,13 @@ internal class KalshiPatternLiveWorker(
     }
     @Synchronized private fun maintainLiveStream(now:Long){
         drainFastEvents()
+        if(autoSellDeadlineMs>0L&&now>=autoSellDeadlineMs&&!sellStreamArmed&&
+            (position!=null||pendingEntry!=null)&&pendingExit==null&&!stopped()){
+            // Older server never auto-armed: old rotation path arms sell.
+            autoSellDeadlineMs=0L
+            ledger.log("DEADZONE_SELL_ARM_FALLBACK","no sell_armed frame; rotating stream to arm sell trigger")
+            rotateStreamForRearm()
+        }
         // Stop revokes this stream's new-order authority. Keep the durable
         // position until its actual orders and settlement reconcile.
         if(!active()&&liveStreamArmed){closeLiveStream();return}
@@ -559,7 +567,7 @@ internal class KalshiPatternLiveWorker(
         armedTicker=m.ticker;armedCycle=dz.cycle+1;fastMarket=m
         if(rearmPendingTicker==m.ticker)rearmPendingTicker=null
         val arm=org.json.JSONObject().put("anchorCents",anchor).put("wagerCents",budget)
-            .put("percent",ledger.selectedPercent()).put("cycle",armedCycle)
+            .put("percent",ledger.selectedPercent()).put("cycle",armedCycle).put("autoSell",true)
         val side=dz.state.side
         if(side!=null&&dz.hitPrior!=null&&dz.hit!=null&&dz.hit!!.proof!="PHONE_WATCH")
             arm.put("side",side).put("hitPrior",dz.hitPrior!!.proof).put("hit",dz.hit!!.proof)
@@ -638,8 +646,9 @@ internal class KalshiPatternLiveWorker(
                             dz.receipt=adopted;dz.totalBought+=verified.quantity;noteFill()
                             pendingEntry=PendingEntry(m,rule,adopted)
                             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
-                            dz.state.seedSide(side);dz.state.onBuyFilled();recoverAccounting(KalshiServerClock.nowMs())
-                            if(pendingEntry!=null)rotateStreamForRearm()
+                            dz.state.seedSide(side);dz.state.onBuyFilled()
+                            autoSellDeadlineMs=KalshiServerClock.nowMs()+2500L
+                            recoverAccounting(KalshiServerClock.nowMs())
                             return
                         }
                         dz.state.onBuyNoFill()
@@ -653,8 +662,12 @@ internal class KalshiPatternLiveWorker(
                     pendingEntry=PendingEntry(m,rule,receipt)
                     ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
                     dz.state.seedSide(side);dz.state.onBuyFilled() // guard tracking starts at fill, not accounting
+                    // Server auto-arms the sell trigger in the same stream
+                    // on fill (sell_armed frame follows). Rotating here
+                    // would kill it; only fall back if it never arrives
+                    // (older server), via maintainLiveStream deadline.
+                    autoSellDeadlineMs=KalshiServerClock.nowMs()+2500L
                     recoverAccounting(KalshiServerClock.nowMs())
-                    if(pendingEntry!=null)rotateStreamForRearm() // arm sell35 from receipt now
                 }catch(ex:Exception){force("DEADZONE_FAST_RESULT_REVIEW: "+errorCode(ex))}
             }
             "fast_rejected"->{
@@ -745,8 +758,14 @@ internal class KalshiPatternLiveWorker(
                     }
                 }
             }
+            "sell_armed"->{
+                sellStreamArmed=true;sellArmedTicker=ticker
+                sellArmedAttempt=e.optInt("attempt",1);autoSellDeadlineMs=0L
+                if(e.optBoolean("guardPassed"))dzMarkets[ticker]?.state?.markGuardPassed()
+                ledger.log("DEADZONE_SELL_ARM","market=$ticker side=${e.optString("side")} guardPassed=${e.optBoolean("guardPassed")} attempt=$sellArmedAttempt auto=true same-stream, no rotation gap")
+            }
             "sell_result"->{
-                sellStreamArmed=false;sellArmedTicker=null
+                autoSellDeadlineMs=0L;sellStreamArmed=false;sellArmedTicker=null
                 var definiteReceipt:KalshiPhoneApi.PatternReceipt?=null
                 var sellReason="DEADZONE_LOWER_SELL_35"
                 try{
@@ -1029,7 +1048,7 @@ internal class KalshiPatternLiveWorker(
         if(stopped())return
         if(sample.proof=="PHONE_WATCH")return // unsigned watch quote; server sell arm owns exit
         if(sellRotationSuppress)return // rotating to (re-)arm server sell; first armed sample is level-triggered
-        if(sellStreamArmed&&sellArmedTicker==m.ticker)return // server trigger owns the sell; no double-sell // STOP: no sell orders, position settles on Kalshi
+        if((sellStreamArmed&&sellArmedTicker==m.ticker)||KalshiServerClock.nowMs()<autoSellDeadlineMs)return // server trigger owns the sell; no double-sell // STOP: no sell orders, position settles on Kalshi
         if(!phoneSellAllowed(serverOnly,sellArmSuppressedTicker==m.ticker))return // server sell arm owns exit in Server Only
         // Sell signals are level-triggered; pace actual attempts so a
         // persistently rejected sell cannot spin orders/logs or burn the
@@ -1194,7 +1213,7 @@ internal class KalshiPatternLiveWorker(
                 pendingEntry=null
                 // Arm the server sell trigger now: rotate the unarmed
                 // stream so its replacement carries the sell arm.
-                if(!stopped()&&position!=null&&pendingExit==null&&!(sellStreamArmed&&sellArmedTicker==e.market.ticker))rotateStreamForRearm()
+                if(!stopped()&&position!=null&&pendingExit==null&&!(sellStreamArmed&&sellArmedTicker==e.market.ticker)&&KalshiServerClock.nowMs()>=autoSellDeadlineMs)rotateStreamForRearm()
                 nextExitPoll=0L
                 wager=null
             }

@@ -617,6 +617,7 @@ module.exports=async function handler(req,res){
               .readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index})});
         }catch{return reject(res,409,"FAST_ARM_INVALID");}
         fast.start();
+        if(a.autoSell===true)fast.autoSell=true;
       }
       // Opt-in server sell trigger (new phones only; running 991/992
       // sessions never send sellArm and are unaffected by this deploy).
@@ -650,7 +651,9 @@ module.exports=async function handler(req,res){
         record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
           attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,
           bidUnits:record.bidUnits,limitUnits:record.limitUnits,timing:record.timing,
-          token:patternProof(req,"receipt",record)}));
+          token:patternProof(req,"receipt",record)}),
+        fast?.autoSell?(record,guardPassed)=>require("../lib/kalshi-deadzone-sell-fast")
+          .autoSellArm({claim:claims[0],record,cycle:fast.cycle,guardPassed,kalshi}):null);
     }
     if(action==="pattern_stream") {
       authenticate(req);

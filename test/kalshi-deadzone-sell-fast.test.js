@@ -88,3 +88,22 @@ test("sell zero-fill receipt verified against fills",async()=>{
   assert.equal(record.receipt.filled,"1.00");
   assert.equal(record.receipt.zeroFillCorrected,true);
 });
+test("autoSellArm: crash during buy gap level-fires at line, no double sell",async()=>{
+  const {autoSellArm}=require("../lib/kalshi-deadzone-sell-fast");
+  const calls=[];
+  const kalshi=async(m,p,b)=>{calls.push([m,p,b]);return{order:{order_id:"s1",client_order_id:b.client_order_id,fill_count:"2.00",remaining_count:"0.00"}};};
+  const record={receipt:{filled:"2.00"},rule:{side:"YES"}};
+  const a=autoSellArm({claim,record,cycle:6,guardPassed:false,kalshi});
+  assert.ok(a);assert.equal(a.attempt,1);assert.equal(a.cycle,6);
+  // Freshest sample already crashed through 35 during buy round-trip.
+  const attempt=a.observe(q(2600,2700));
+  assert.equal(attempt.reason,"DEADZONE_LOWER_SELL_35");assert.equal(attempt.bidUnits,2600);
+  const rec=await a.submit(attempt);
+  assert.equal(rec.receipt.filled,"2.00");assert.equal(calls.length,1);
+  assert.equal(a.observe(q(2500,2600)),null); // one attempt, no double-sell
+  // Guard seen during buy submit seeds guard sell at 40.
+  const g=autoSellArm({claim,record,cycle:2,guardPassed:true,kalshi});
+  assert.equal(g.observe(q(4000,4100)).reason,"DEADZONE_GUARD_SELL_40");
+  // Zero-fill buy never auto-arms a sell.
+  assert.equal(autoSellArm({claim,record:{receipt:{filled:"0.00"},rule:{side:"YES"}},cycle:1,kalshi}),null);
+});
