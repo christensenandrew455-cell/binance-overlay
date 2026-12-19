@@ -19,7 +19,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.atomic.AtomicReference
 
 internal object KalshiHistoryAuth {
-    private const val URL="https://binance-overlay.vercel.app/api/kalshi"
+    private const val URL="https://binance-overlay-brown.vercel.app/api/kalshi"
     private val client=OkHttpClient.Builder().callTimeout(35,TimeUnit.SECONDS).followRedirects(false).build()
     @Volatile private var token:String?=null
     @Volatile private var expiresAt:Long=0L

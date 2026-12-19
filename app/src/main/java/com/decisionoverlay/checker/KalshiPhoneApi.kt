@@ -85,7 +85,7 @@ internal fun parsePublicQuote(m:org.json.JSONObject):Pair<BigDecimal,BigDecimal>
 
 internal class KalshiPhoneApi(private val context: Context) {
     companion object {
-        private const val API_URL = "https://binance-overlay.vercel.app/api/kalshi"
+        private const val API_URL = "https://binance-overlay-brown.vercel.app/api/kalshi"
         @Volatile private var activeSession: String? = null
         @Volatile private var activeSessionExpiresAt:Long = 0L
         private val sessionGate = KalshiSessionGate()

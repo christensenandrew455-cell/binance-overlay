@@ -169,7 +169,7 @@ internal object KalshiIndexVolumeHistory {
     fun closes(now:Instant):LongRange=TenDayCoins.closes(now)
     val SERIES=listOf("KXBTC15M","KXETH15M","KXSOL15M","KXXRP15M")
     private val ids=mapOf("KXBTC15M" to "BRTI","KXETH15M" to "ETHUSD_RTI","KXSOL15M" to "SOLUSD_RTI","KXXRP15M" to "XRPUSD_RTI")
-    private const val endpoint="https://binance-overlay.vercel.app/api/kalshi"
+    private const val endpoint="https://binance-overlay-brown.vercel.app/api/kalshi"
     private const val PARALLEL_REQUESTS=4
     private val rateGate=Any()
     private var nextIndexRequest=0L
