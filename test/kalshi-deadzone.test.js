@@ -89,3 +89,11 @@ test("reverse buyback evidence: low+3 trigger, 90c cap, NO orientation",()=>{
   {id:95,mirrored:true,markUnits:3300,cycle:3,percent:2,mode:"reverse"}).side,"NO");
  assert.equal(s.VERSION,"btc-reverse-trail5-buy3-cap90-v5");
 });
+
+test("buyLimit floors entry+2c onto valid tick, cap 89c",()=>{
+ assert.equal(s.buyLimit(870),1000); // 8.7+2=10.7 invalid -> 10c
+ assert.equal(s.buyLimit(790),990);
+ assert.equal(s.buyLimit(5300),5500);
+ assert.equal(s.buyLimit(8900),8900); // never 89.99
+ assert.equal(s.buyLimit(8800),8900);
+});

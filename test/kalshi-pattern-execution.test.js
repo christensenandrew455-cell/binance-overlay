@@ -93,3 +93,15 @@ test("direct entry uses only affordable 2c headroom and never loses contract cou
   a.ok(budget.maxCount*(limit+200)<=budget.budgetCents*100);
  }
 });
+
+test("live 2026-12-19 INVALID_PRICE: limits snap to Kalshi tick (0.1c tails, whole cents 10-90c)",()=>{
+ // Buyback NO entry 8.7c + 2c cushion = 10.7c limit was rejected.
+ a.equal(orderPayload({...base,side:"NO",action:"BUY",limit:"0.1070"}).price,"0.9000"); // NO pays <=10c
+ a.equal(orderPayload({...base,side:"YES",action:"BUY",limit:"0.1070"}).price,"0.1000");
+ // 89.99c cap was also off-tick.
+ a.equal(orderPayload({...base,side:"YES",action:"BUY",limit:"0.8999"}).price,"0.8900");
+ a.equal(orderPayload({...base,side:"NO",action:"BUY",limit:"0.8999"}).price,"0.1100"); // NO pays <=89c
+ // Valid tail prices unchanged.
+ a.equal(orderPayload({...base,side:"NO",action:"BUY",limit:"0.0990"}).price,"0.9010");
+ a.equal(orderPayload({...base,side:"YES",action:"BUY",limit:"0.0570"}).price,"0.0570");
+});
