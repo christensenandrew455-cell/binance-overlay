@@ -629,6 +629,7 @@ internal class KalshiPatternLiveWorker(
             .put("percent",ledger.selectedPercent()).put("cycle",armedCycle).put("autoSell",true)
         val side=dz.state.side
         arm.put("chop",chopJson(dz.state))
+        arm.put("rebuyUnits",dz.state.rebuyLevel.movePointRight(2).toInt())
         val level=dz.state.buybackLevel
         if(level!=null&&side!=null){
             // Chop buyback arm: seed locked side + old peak-2 level.
@@ -638,7 +639,7 @@ internal class KalshiPatternLiveWorker(
             arm.put("side",side).put("hitPrior",dz.hitPrior!!.proof).put("hit",dz.hit!!.proof)
         else if(side!=null&&dz.hitAtMs>0L)
             arm.put("phoneSeed",org.json.JSONObject().put("side",side).put("hitAtMs",dz.hitAtMs))
-        ledger.log("DEADZONE_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} mode=${if(level!=null)"buyback level=$level" else "initial"} chop=${dz.state.chopActive} crossings=${dz.state.crossings} stakeCents=$budget")
+        ledger.log("DEADZONE_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} mode=${if(level!=null)"buyback level=$level" else "initial"} rebuyLevel=${dz.state.rebuyLevel} bounces=${dz.state.bounces} chop=${dz.state.chopActive} crossings=${dz.state.crossings} stakeCents=$budget")
         return arm
     }
     /** Pre-arm the server-side sell trigger while holding. Seeded with
@@ -1317,7 +1318,7 @@ internal class KalshiPatternLiveWorker(
                     val dz=dzMarkets[p.market.ticker]
                     dz?.state?.onSold(dz.prev?.quote?.ask(p.rule.side));dz?.pendingSell=null;dz?.attempt=0
                     position=null;balanceRefreshNeeded=true;lastBalanceAttempt=now;lastFundingCheck=now
-                    ledger.log("DEADZONE_FLAT","market=${p.market.ticker} buybackLevel=${dz?.state?.buybackLevel} chop=${dz?.state?.chopActive}")
+                    ledger.log("DEADZONE_FLAT","market=${p.market.ticker} buybackLevel=${dz?.state?.buybackLevel} rebuyLevel=${dz?.state?.rebuyLevel} bounces=${dz?.state?.bounces} chop=${dz?.state?.chopActive}")
                     rotateStreamForRearm()
                 } else {
                     ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
@@ -1652,7 +1653,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","CHOP TRAIL5 PEAK-2 BTC only; first side to 20c locks; first buy cross up 40c; dead-zone exits guard45->sell40/no-guard sell35; chop (>=3 crossings of 40 in first 3m) trail sell bid<=peak-5c peak>=45, buyback cross old peak-2c <90c cancelled below 40; repeat; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch normally, server stream at 35/exposure, server takeover if phone quotes stale; 160 contracts maximum; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","CHOP TRAIL5 PEAK-2 BTC only; first side to 20c locks; first buy cross up 40c; dead-zone exits guard45->sell40/no-guard sell35; chop (>=3 crossings of 40 in first 3m) trail sell bid<=peak-5c peak>=45, buyback cross max(old peak-2c,climbing rebuy) <90c cancelled below 40; climbing rebuy +2c per bounce peaking <48c capped 48c reset peak>=48c; repeat; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch normally, server stream at 35/exposure, server takeover if phone quotes stale; 160 contracts maximum; -10%/+25% daily cutoffs")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace

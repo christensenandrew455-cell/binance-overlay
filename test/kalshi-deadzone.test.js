@@ -89,7 +89,7 @@ test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
  const nHitPrior=q(7400,7500,close-800000),nHit=q(8000,8100,close-799000);
  assert.equal(s.evidence(nHitPrior,nHit,q(4300,4400,close-600000),q(4200,4300,close-599000),
   {id:95,mirrored:true,markUnits:5800,cycle:3,percent:2,mode:"buyback"}).side,"NO");
- assert.equal(s.VERSION,"btc-chop-trail5-peak2-v6");
+ assert.equal(s.VERSION,"btc-chop-trail5-peak2-climb2-v7");
 });
 test("chop counting: 3 crossings in 3m latch, window expires",()=>{
  const c=s.validChop({firstBuyAtMs:100000,crossings:0,above40:true,chopActive:false},100000+900000);
@@ -105,4 +105,17 @@ test("buyLimit floors trigger+2c onto valid tick",()=>{
  assert.equal(s.buyLimit(5800),6000);
  assert.equal(s.buyLimit(8900),9100); // buyback level<90, limit may pass 90
  assert.equal(s.buyLimit(8950),9150); // 0.1c ticks above 90
+});
+
+test("climbing rebuy marks 42/44/46/48 accepted, others rejected",()=>{
+ const hitPrior=q(2400,2500,close-800000),hit=q(1900,2000,close-799000);
+ for(const markUnits of [4200,4400,4600,4800]){
+  const prior=q(markUnits-200,markUnits-100,close-700000),entry=q(markUnits-100,markUnits,close-699000);
+  assert.equal(s.evidence(hitPrior,hit,prior,entry,{id:95,mirrored:false,markUnits,cycle:2,percent:2}).triggerUnits,markUnits);
+ }
+ for(const markUnits of [4100,4300,4500,5000])assert.deepEqual(
+  s.evidenceWithReason(hitPrior,hit,q(3800,3900,close-700000),q(3900,4000,close-699000),
+   {id:95,mirrored:false,markUnits,cycle:2,percent:2}),{reason:"PARAMS"});
+ assert.equal(s.rebuyUnits(0),4000);assert.equal(s.rebuyUnits(1),4200);
+ assert.equal(s.rebuyUnits(4),4800);assert.equal(s.rebuyUnits(9),4800); // cap
 });

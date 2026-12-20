@@ -201,3 +201,17 @@ test("buyback cancelled below 40, normal cross-40 rebuy same arm",async()=>{
   const record=await a.submit(attempt);
   assert.equal(record.limitUnits,4200);a.stop();
 });
+
+test("climbing rebuy arm: cross 40 does not fire, cross 42 fires limit 44",async()=>{
+  const hitPrior=q(7900,8000),hit=q(8000,8100);
+  const{a}=arm({seed:{side:"NO",hitPrior,hit,rebuyUnits:4200},cycle:2});
+  assert.equal(a.observe(q(6100,6200)),null); // NO ask 39
+  assert.equal(a.observe(q(6000,6100)),null); // NO ask 40 < 42 line
+  assert.equal(a.observe(q(5900,6000)),null); // NO ask 41
+  const attempt=a.observe(q(5800,5900)); // NO ask 42 cross
+  assert.ok(attempt);assert.equal(attempt.rule.triggerUnits,4200);
+  const record=await a.submit(attempt);
+  assert.equal(record.limitUnits,4400);assert.equal(record.receipt.filled,"2.00");
+  a.stop();
+  assert.throws(()=>arm({seed:{side:"NO",hitPrior,hit,rebuyUnits:4300}}),/FAST_ARM_SEED/);
+});

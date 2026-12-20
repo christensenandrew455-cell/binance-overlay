@@ -602,14 +602,14 @@ module.exports=async function handler(req,res){
         const a=body.fastArm;
         let seed=null;
         if(a.mode==="buyback"){
-          seed={side:a.side,levelUnits:a.levelUnits,chop:a.chop};
+          seed={side:a.side,levelUnits:a.levelUnits,rebuyUnits:a.rebuyUnits,chop:a.chop};
         }else if(a.phoneSeed!=null){
-          seed={side:a.phoneSeed.side,phoneSeed:true,hitAtMs:a.phoneSeed.hitAtMs,chop:a.chop};
+          seed={side:a.phoneSeed.side,phoneSeed:true,hitAtMs:a.phoneSeed.hitAtMs,rebuyUnits:a.rebuyUnits,chop:a.chop};
         }else if(a.side!=null){
           const hitPrior=readPatternProof(req,a.hitPrior,"quote"),
                 hit=readPatternProof(req,a.hit,"quote");
           if(!hitPrior||!hit)return reject(res,409,"FAST_ARM_SEED");
-          seed={side:a.side,hitPrior,hit,chop:a.chop};
+          seed={side:a.side,hitPrior,hit,rebuyUnits:a.rebuyUnits,chop:a.chop};
         }
         try{
           const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");

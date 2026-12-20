@@ -92,13 +92,51 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(43,44))) // NO ask 57
         assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(42,43))) // NO ask 58
     }
+    @Test fun climbingRebuyAfterBounceSell35NextLine42(){
+        val s=holding() // buy 40
+        assertEquals(BigDecimal(40),s.rebuyLevel)
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(35,36)))
+        s.onSold(BigDecimal(36))
+        assertEquals(1,s.bounces);assertEquals(BigDecimal(42),s.rebuyLevel)
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(38,39)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(39,40))) // old 40 line no buy
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(40,41)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(41,42)))
+        assertEquals(BigDecimal(42),s.lastTrigger);assertFalse(s.lastBuyWasBuyback)
+    }
+    @Test fun climbingRebuyCap48AndResetPeak48(){
+        val s=holding()
+        // Bounce cycles: sell 35, rebuy at climbing line, peak stays <48.
+        for(level in listOf(42,44,46,48)){
+            assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(35,36)))
+            s.onSold(BigDecimal(36))
+            assertEquals(BigDecimal(level),s.rebuyLevel)
+            assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(level-2,level-1)))
+            assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(level-1,level)))
+            s.onBuyFilled(BigDecimal(level))
+        }
+        // Peak >=48 resets to 40 (guard sell at 40).
+        s.observe(q(48,49))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(40,41)))
+        s.onSold(BigDecimal(41))
+        assertEquals(0,s.bounces);assertEquals(BigDecimal(40),s.rebuyLevel)
+    }
+    @Test fun trailBuybackMaxPeakMinus2Escalated(){
+        val s=chopHolding()
+        s.observe(q(46,47)) // peak 46 (<48 bounce), chop trail sell at 41
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(41,42)))
+        assertEquals("CHOP_TRAIL_SELL",s.lastSellReason)
+        s.onSold(BigDecimal(42))
+        assertEquals(1,s.bounces)
+        assertEquals(BigDecimal(44),s.buybackLevel) // max(46-2,42)
+    }
     @Test fun percentStake(){
         assertEquals(170L,KalshiDeadZoneStrategy.stake(8500,2))
         assertEquals(14720L,KalshiDeadZoneStrategy.stake(10_000_000,10))
         assertEquals(20L,KalshiDeadZoneStrategy.stake(1000,2))
         assertEquals(42L,KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
         assertEquals(0L,KalshiDeadZoneStrategy.stake(47,1))
-        assertEquals("btc-chop-trail5-peak2-v6",KalshiDeadZoneStrategy.VERSION)
+        assertEquals("btc-chop-trail5-peak2-climb2-v7",KalshiDeadZoneStrategy.VERSION)
     }
     @Test fun sellRetriesLevelTriggered(){
         val s=chopHolding();s.observe(q(60,61))
