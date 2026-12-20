@@ -701,7 +701,7 @@ internal class KalshiPatternLiveWorker(
         val dz=dzMarkets[ticker]?:return false
         if(position!=null||pendingEntry!=null||pendingExit!=null)return false
         val adopted=runCatching{api.patternAdoptPosition(ticker)}.getOrElse{
-            ledger.log("DEADZONE_ADOPT_FAILED","market=$ticker reason=${errorCode(it)}");return false}
+            ledger.log("DEADZONE_ADOPT_FAILED","market=$ticker reason=${it.message?.take(120)}");return false}
         if(dz.receipt?.orderId==adopted.receipt.orderId){
             ledger.log("DEADZONE_ADOPT_FAILED","market=$ticker order already recorded; keeping standdown");return false}
         return runCatching{
@@ -722,7 +722,7 @@ internal class KalshiPatternLiveWorker(
                 "Found a filled buy the app had not recorded — it is adopted now and the sell trigger is armed.")
             recoverAccounting(KalshiServerClock.nowMs())
             true
-        }.getOrElse{ledger.log("DEADZONE_ADOPT_FAILED","market=$ticker reason=${errorCode(it)}");false}
+        }.getOrElse{ledger.log("DEADZONE_ADOPT_FAILED","market=$ticker reason=${it.message?.take(120)}");false}
     }
     private fun drainFastEvents(){
         while(true){val e=fastEvents.poll()?:return;handleFastEvent(e)}
