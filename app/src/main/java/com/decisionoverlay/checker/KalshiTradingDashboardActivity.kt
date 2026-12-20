@@ -179,7 +179,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         AlertDialog.Builder(this).setTitle("Trading password").setView(field)
             .setNegativeButton("Cancel",null).setPositiveButton("Continue"){_,_->
-                val password=<redacted>();field.text.clear()
+                val password=field.text.toString();field.text.clear()
                 if(password.isBlank())return@setPositiveButton
                 // Settings dialogs first, instantly (Andrew 2026-12-20):
                 // no network wait between password/custom/amount/percent/
