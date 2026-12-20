@@ -69,31 +69,40 @@ test("sentinel ask, out-of-window hit and any 45c mark are rejected",()=>{
   s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,id}),{reason:"RULE"});
 });
 
-test("reverse buyback evidence: low+3 trigger, 90c cap, NO orientation",()=>{
+test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
  const hitPrior=q(2400,2500,close-800000),hit=q(1900,2000,close-799000);
- // YES low ask 5000, entry 5300 = low+3
- const low=q(4900,5000,close-600000),entry=q(5200,5300,close-599000);
- assert.deepEqual(s.evidence(hitPrior,hit,low,entry,
-  {id:95,mirrored:false,markUnits:5300,cycle:2,percent:2,mode:"reverse"}),
-  {id:95,mirrored:false,side:"YES",mode:"reverse",triggerUnits:5300,limitUnits:5300,markUnits:5300,cycle:2,percent:2});
- // Entry at/above 90 cap rejected even past trigger.
- assert.deepEqual(s.evidenceWithReason(hitPrior,hit,low,q(8900,9000,close-599000),
-  {id:95,mirrored:false,markUnits:5300,cycle:2,percent:2,mode:"reverse"}),{reason:"REVERSE_BUY"});
- // Entry below low+3 rejected.
- assert.deepEqual(s.evidenceWithReason(hitPrior,hit,low,q(5100,5200,close-599000),
-  {id:95,mirrored:false,markUnits:5300,cycle:2,percent:2,mode:"reverse"}),{reason:"REVERSE_BUY"});
- // NO side: NO ask=10000-yesBid; low NO 3000 (yesBid7000), entry NO 3300 (yesBid6700)
+ // Peak was 60, level 58: prior ask 57, entry 58
+ const prior=q(5600,5700,close-600000),entry=q(5700,5800,close-599000);
+ assert.deepEqual(s.evidence(hitPrior,hit,prior,entry,
+  {id:95,mirrored:false,markUnits:5800,cycle:2,percent:2,mode:"buyback"}),
+  {id:95,mirrored:false,side:"YES",mode:"buyback",triggerUnits:5800,limitUnits:5800,markUnits:5800,cycle:2,percent:2});
+ // Level at/above 90 rejected (model cap), level below 43 impossible.
+ for(const markUnits of [9000,9200,4200])assert.deepEqual(
+  s.evidenceWithReason(hitPrior,hit,prior,entry,{id:95,mirrored:false,markUnits,cycle:2,percent:2,mode:"buyback"}),
+  {reason:"PARAMS"});
+ // Entry gapped past level+2 rejected; entry below level rejected.
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,q(6000,6100,close-599000),
+  {id:95,mirrored:false,markUnits:5800,cycle:2,percent:2,mode:"buyback"}),{reason:"BUYBACK_CROSS"});
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,q(5600,5700,close-599000),
+  {id:95,mirrored:false,markUnits:5800,cycle:2,percent:2,mode:"buyback"}),{reason:"BUYBACK_CROSS"});
+ // NO side: NO ask=10000-yesBid; prior NO 57 (yesBid4300), entry NO 58 (yesBid4200)
  const nHitPrior=q(7400,7500,close-800000),nHit=q(8000,8100,close-799000);
- const nLow=q(7000,7100,close-600000),nEntry=q(6700,6800,close-599000);
- assert.equal(s.evidence(nHitPrior,nHit,nLow,nEntry,
-  {id:95,mirrored:true,markUnits:3300,cycle:3,percent:2,mode:"reverse"}).side,"NO");
- assert.equal(s.VERSION,"btc-reverse-trail5-buy3-cap90-v5");
+ assert.equal(s.evidence(nHitPrior,nHit,q(4300,4400,close-600000),q(4200,4300,close-599000),
+  {id:95,mirrored:true,markUnits:5800,cycle:3,percent:2,mode:"buyback"}).side,"NO");
+ assert.equal(s.VERSION,"btc-chop-trail5-peak2-v6");
 });
-
-test("buyLimit floors entry+2c onto valid tick, cap 89c",()=>{
+test("chop counting: 3 crossings in 3m latch, window expires",()=>{
+ const c=s.validChop({firstBuyAtMs:100000,crossings:0,above40:true,chopActive:false},100000+900000);
+ s.observeChop(c,3900,101000);s.observeChop(c,4100,102000);
+ assert.equal(c.crossings,2);assert.equal(c.chopActive,false);
+ s.observeChop(c,3900,103000);assert.equal(c.chopActive,true);
+ const late=s.validChop({firstBuyAtMs:100000,crossings:2,above40:true,chopActive:false},100000+900000);
+ s.observeChop(late,3900,100000+180001);assert.equal(late.crossings,2);
+ assert.equal(s.validChop({firstBuyAtMs:0,crossings:0,above40:null,chopActive:true},900000),null);
+});
+test("buyLimit floors trigger+2c onto valid tick",()=>{
  assert.equal(s.buyLimit(870),1000); // 8.7+2=10.7 invalid -> 10c
- assert.equal(s.buyLimit(790),990);
- assert.equal(s.buyLimit(5300),5500);
- assert.equal(s.buyLimit(8900),8900); // never 89.99
- assert.equal(s.buyLimit(8800),8900);
+ assert.equal(s.buyLimit(5800),6000);
+ assert.equal(s.buyLimit(8900),9100); // buyback level<90, limit may pass 90
+ assert.equal(s.buyLimit(8950),9150); // 0.1c ticks above 90
 });

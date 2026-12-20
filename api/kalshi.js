@@ -547,7 +547,7 @@ module.exports=async function handler(req,res){
         const record=await gateway.enter({kalshi,marketFunds:readFastFunds,hitPrior,hit,prior,entry,id:body.ruleId,mirrored:body.mirrored,markUnits:body.markUnits,cycle:body.cycle,percent:body.percent,mode:body.mode,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
         console.info("PATTERN_ENTRY_TIMING",JSON.stringify({ticker:entry.ticker,serverMs:Date.now()-started,preflight:record.preflight,timing:record.timing}));
-        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,token:patternProof(req,"receipt",record)});
+        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,chop:record.chop,token:patternProof(req,"receipt",record)});
       }
       const position=readPatternProof(req,body.position,"receipt");
       if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");
@@ -601,15 +601,15 @@ module.exports=async function handler(req,res){
           return reject(res,409,"FAST_ARM_INVALID");
         const a=body.fastArm;
         let seed=null;
-        if(a.mode==="reverse"){
-          seed={side:a.side,lowUnits:a.lowUnits};
+        if(a.mode==="buyback"){
+          seed={side:a.side,levelUnits:a.levelUnits,chop:a.chop};
         }else if(a.phoneSeed!=null){
-          seed={side:a.phoneSeed.side,phoneSeed:true,hitAtMs:a.phoneSeed.hitAtMs};
+          seed={side:a.phoneSeed.side,phoneSeed:true,hitAtMs:a.phoneSeed.hitAtMs,chop:a.chop};
         }else if(a.side!=null){
           const hitPrior=readPatternProof(req,a.hitPrior,"quote"),
                 hit=readPatternProof(req,a.hit,"quote");
           if(!hitPrior||!hit)return reject(res,409,"FAST_ARM_SEED");
-          seed={side:a.side,hitPrior,hit};
+          seed={side:a.side,hitPrior,hit,chop:a.chop};
         }
         try{
           const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
@@ -641,17 +641,17 @@ module.exports=async function handler(req,res){
         try{
           const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
           sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,qty:a.qty,
-            guardPassed:a.guardPassed===true,mode:a.mode,peakUnits:a.peakUnits,cycle:a.cycle,attempt:a.attempt,kalshi});
+            guardPassed:a.guardPassed===true,mode:a.mode,peakUnits:a.peakUnits,chop:a.chop,cycle:a.cycle,attempt:a.attempt,kalshi});
         }catch{return reject(res,409,"SELL_ARM_INVALID");}
       }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,
         record=>({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,
-          cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,
+          cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,chop:record.chop,
           timing:record.timing,token:patternProof(req,"receipt",record)}),
         sellArm,
         record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
-          attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,peakUnits:record.peakUnits,
+          attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,peakUnits:record.peakUnits,chop:record.chop,
           bidUnits:record.bidUnits,limitUnits:record.limitUnits,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
         fast?.autoSell?(record,guardPassed)=>require("../lib/kalshi-deadzone-sell-fast")

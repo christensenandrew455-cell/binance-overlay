@@ -94,28 +94,55 @@ test("autoSellArm: crash during buy gap level-fires at line, no double sell",asy
   const kalshi=async(m,p,b)=>{calls.push([m,p,b]);return{order:{order_id:"s1",client_order_id:b.client_order_id,fill_count:"2.00",remaining_count:"0.00"}};};
   const record={receipt:{filled:"2.00"},rule:{side:"YES",limitUnits:4000},peakUnits:4000};
   const a=autoSellArm({claim,record,cycle:6,kalshi});
-  assert.ok(a);assert.equal(a.attempt,1);assert.equal(a.cycle,6);assert.equal(a.mode,"reverse");
-  // Peak 40: bid 36 holds (above 35 trail line), crash to 26 sells.
+  assert.ok(a);assert.equal(a.attempt,1);assert.equal(a.cycle,6);assert.equal(a.mode,"chop");
+  // Peak 40, no guard/chop: bid 36 holds, crash to 26 lower-sells.
   assert.equal(a.observe(q(3600,3700)),null);
   const attempt=a.observe(q(2600,2700));
-  assert.equal(attempt.reason,"REVERSE_TRAIL_SELL");assert.equal(attempt.bidUnits,2600);
+  assert.equal(attempt.reason,"DEADZONE_LOWER_SELL_35");assert.equal(attempt.bidUnits,2600);
   const rec=await a.submit(attempt);
   assert.equal(rec.receipt.filled,"2.00");assert.equal(calls.length,1);
   assert.equal(a.observe(q(2500,2600)),null); // one attempt, no double-sell
   // Peak rises to 70, sell at exactly 65 (peak-5), not before.
+  // Non-chop peak 70: trail does NOT sell at 65; guard sell at 40.
   const g=autoSellArm({claim,record:{...record,peakUnits:6000},cycle:2,kalshi});
   assert.equal(g.observe(q(7000,7100)),null);assert.equal(g.peakUnits,7000);
-  assert.equal(g.observe(q(6600,6700)),null);
-  assert.equal(g.observe(q(6500,6600)).reason,"REVERSE_TRAIL_SELL");
+  assert.equal(g.observe(q(6500,6600)),null);
+  assert.equal(g.observe(q(4000,4100)).reason,"DEADZONE_GUARD_SELL_40");
+  // Chop peak 70: trail sells at exactly 65, not before.
+  const h=autoSellArm({claim,record:{...record,peakUnits:6000,
+    chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}},cycle:3,kalshi});
+  assert.equal(h.observe(q(7000,7100)),null);
+  assert.equal(h.observe(q(6600,6700)),null);
+  const ha=h.observe(q(6500,6600));
+  assert.equal(ha.reason,"CHOP_TRAIL_SELL");assert.equal(ha.peakUnits,7000);
   // Zero-fill buy never auto-arms a sell.
   assert.equal(autoSellArm({claim,record:{receipt:{filled:"0.00"},rule:{side:"YES"}},cycle:1,kalshi}),null);
 });
 
-test("reverse sell arm: NO orientation, peak seed validation",()=>{
+test("legacy reverse sell arm: NO orientation, peak seed validation",()=>{
   const a=new DeadZoneSellArm({claim,side:"NO",qty:"1.00",mode:"reverse",peakUnits:6000,cycle:1,attempt:1,
     kalshi:async()=>({order:{order_id:"o",fill_count:"1.00",remaining_count:"0.00"}})});
   // YES ask 3500 => NO bid 6500, peak rises; YES ask 4000 => NO bid 6000 <=6500-500 sells
   assert.equal(a.observe(q(3400,3500)),null);assert.equal(a.peakUnits,6500);
   assert.equal(a.observe(q(3900,4000)).reason,"REVERSE_TRAIL_SELL");
   assert.throws(()=>new DeadZoneSellArm({claim,side:"YES",qty:"1.00",mode:"reverse",cycle:1,attempt:1,kalshi:async()=>{}}),/SELL_ARM_PARAMS/);
+});
+
+test("chop sell arm counts crossings, latches, then trails",()=>{
+  const a=new DeadZoneSellArm({claim,side:"YES",qty:"1.00",mode:"chop",peakUnits:4000,
+    chop:{firstBuyAtMs:close-500000,crossings:0,above40:true,chopActive:false},
+    cycle:1,attempt:1,kalshi:async()=>({order:{order_id:"o",fill_count:"1.00",remaining_count:"0.00"}})});
+  // Ask crossings of 40 while bid stays above sell lines.
+  a.observe(q(3800,3900));a.observe(q(4000,4100));
+  assert.equal(a.chop.crossings,2);assert.equal(a.chop.chopActive,false);
+  a.observe(q(3800,3900));assert.equal(a.chop.chopActive,true);
+  a.observe(q(6000,6100));assert.equal(a.peakUnits,6000);
+  assert.equal(a.observe(q(5600,5700)),null);
+  assert.equal(a.observe(q(5500,5600)).reason,"CHOP_TRAIL_SELL");
+  // Peak<45 never trails even in chop: guard/lower only.
+  const b=new DeadZoneSellArm({claim,side:"YES",qty:"1.00",mode:"chop",peakUnits:4400,
+    chop:{firstBuyAtMs:close-500000,crossings:3,above40:true,chopActive:true},
+    cycle:1,attempt:1,kalshi:async()=>({})});
+  assert.equal(b.observe(q(3900,4000)),null); // 44-5=39 but peak<45, no guard
+  assert.equal(b.observe(q(3500,3600)).reason,"DEADZONE_LOWER_SELL_35");
 });
