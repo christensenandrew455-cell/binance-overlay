@@ -500,6 +500,7 @@ internal class KalshiPatternLiveWorker(
         var lowSample:KalshiPhoneApi.PatternSample?=null
     }
     private val dzMarkets=linkedMapOf<String,Dz>()
+    private val marketStakes=hashMapOf<String,Long>() // stake $ pinned per market
     private data class PendingEntry(val market:KalshiPhoneApi.PatternMarket,val rule:KalshiPatternCatalog.Rule,val receipt:KalshiPhoneApi.PatternReceipt)
     private var pendingEntry:PendingEntry?=null
     private var pendingExit:KalshiPhoneApi.PatternReceipt?=null
@@ -590,7 +591,7 @@ internal class KalshiPatternLiveWorker(
             return blocked("ENTRY_NOT_ALLOWED active=${active()} review=${reviewMarket!=null} exposure=${exposure()}")
         if(ledger.fundingPending()!=null||m.exchangeIndex in unavailableShards)return blocked("FUNDING_PENDING")
         if(ledger.dailyCutoffReason()!=null)return blocked("DAILY_CUTOFF")
-        val budget=desiredBudget();val anchor=ledger.status().anchor
+        val budget=desiredBudget(m.ticker);val anchor=ledger.status().anchor
         if(budget<=0L||anchor<=0L)return blocked("BUDGET_NOT_READY budget=$budget")
         val dz=dzMarkets.getOrPut(m.ticker){Dz(m)}
         if(dz.state.holding||dz.rejectedAttempts>=3)return blocked("HOLDING_OR_STOOD_DOWN")
@@ -1035,7 +1036,7 @@ internal class KalshiPatternLiveWorker(
                 ledger.log("DEADZONE_STANDDOWN","market=${m.ticker} reason=MAX_REJECTED_ATTEMPTS attempts=${dz.rejectedAttempts}")}
             return
         }
-        val budget=desiredBudget();val anchor=ledger.status().anchor
+        val budget=desiredBudget(m.ticker);val anchor=ledger.status().anchor
         if(budget<=0L||anchor<=0L){ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=BUDGET_NOT_READY");missed("buy",m.ticker,"BUDGET_NOT_READY");return}
         if(!dz.claimed){
             if(!ledger.claimPattern(m.ticker,rule)){skip("CLAIM_BLOCKED unresolved=${ledger.hasUnresolvedPattern()}");return}
@@ -1472,13 +1473,19 @@ internal class KalshiPatternLiveWorker(
             q.quote.observedAt.toEpochMilli(),p.market.close.toEpochMilli())
         managePosition(q)
     }
-    private fun desiredBudget():Long {
+    private fun desiredBudget(ticker:String?=null):Long {
         val s=ledger.status()
         val equity=s.equity?:return 0L
         val cash=s.cash?:return 0L
         if(s.anchor<=0L||equity<=s.anchor/2L||!entryAllowed())return 0L
-        // Percent-of-selected-balance stake, recomputed each cycle for rebuys.
-        return minOf(ledger.dailyStake(),cash,ledger.liveBalance()).takeIf{it>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}?:0L
+        // Andrew: compounding per MARKET. Stake $ pinned at first arm/buy
+        // of a market (contracts vary by price); % recalculated only for
+        // the next market from the updated balance (balance itself only
+        // updates at market settlement in the ledger).
+        if(ticker!=null)marketStakes[ticker]?.let{if(it>0L)return it}
+        val stake=minOf(ledger.dailyStake(),cash,ledger.liveBalance()).takeIf{it>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}?:0L
+        if(ticker!=null&&stake>0L)marketStakes[ticker]=stake
+        return stake
     }
     private fun needsFunding(m:KalshiPhoneApi.PatternMarket):Boolean {
         val budget=desiredBudget()
