@@ -198,4 +198,13 @@ class KalshiRearmPolicyTest {
         assertFalse(invalidMarketsAtClose("STREAM_HTTP_400_INVALID_PATTERN_MARKETS",7000L,10000L))
         assertFalse(invalidMarketsAtClose("STREAM_ROTATE",10000L,10000L))
     }
+    @Test fun autoBuybackArmBlocksRotationUntilFrameOrDeadline(){
+        // Live 2026-12-20 17:15: rotation after trail sell armed
+        // buyback 70 when price already 72-73; cross never fired.
+        assertTrue(autoBuybackBlocksRotation("KXBTC15M-X",0L,1000L,"KXBTC15M-X"))
+        assertTrue(autoBuybackBlocksRotation(null,5000L,1000L,"KXBTC15M-X")) // frame expected
+        assertFalse(autoBuybackBlocksRotation(null,1000L,1000L,"KXBTC15M-X")) // deadline: fallback
+        assertFalse(autoBuybackBlocksRotation(null,0L,1000L,"KXBTC15M-X"))
+        assertFalse(autoBuybackBlocksRotation("KXBTC15M-Y",0L,1000L,"KXBTC15M-X"))
+    }
 }

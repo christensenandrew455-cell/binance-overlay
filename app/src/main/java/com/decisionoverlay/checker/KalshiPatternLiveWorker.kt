@@ -120,6 +120,13 @@ internal fun streamWanted(serverTakeover:Boolean,exposure:Boolean,pending:Boolea
 internal fun phoneBuyAllowed(serverTakeover:Boolean):Boolean=!serverTakeover
 internal fun phoneSellAllowed(serverTakeover:Boolean,sellArmSuppressed:Boolean):Boolean=
     !serverTakeover||sellArmSuppressed
+/** Server auto-arms the buyback in-stream after a full trail sell
+ * (live 2026-12-20 17:15 missed rebuy: phone drain+rotation ~1s).
+ * While that arm is live or its frame is still expected, the phone
+ * must not rotate the stream for the old re-arm path or it kills
+ * the buyback it just gained. */
+internal fun autoBuybackBlocksRotation(armedTicker:String?,deadlineMs:Long,nowMs:Long,ticker:String):Boolean=
+    armedTicker==ticker||(deadlineMs>nowMs)
 
 internal fun feedLabel(streamOpen:Boolean,lastPollOkAgeMs:Long,serverTakeover:Boolean=false):String=when{
     streamOpen->"CONNECTED"
@@ -205,6 +212,9 @@ internal class KalshiPatternLiveWorker(
     private var sellArmSuppressedTicker:String?=null
     private var sellArmedAttempt=0
     private var autoSellDeadlineMs=0L // server auto-arms sell on buy fill; fallback rotate after this
+    private var autoBuybackArmedTicker:String?=null // server auto-armed buyback in-stream after trail sell
+    private var autoBuybackDeadlineMs=0L // buyback_armed frame expected; fallback rotate after this
+    private var pendingBuyPeak:java.math.BigDecimal?=null // buyback fill landed before sell accounting
     private var sellRotationSuppress=false
     private var armedTicker:String?=null
     private var armSuppressedTicker:String?=null
@@ -297,6 +307,7 @@ internal class KalshiPatternLiveWorker(
             }else ledger.log("DEADZONE_SELL_DISARM","market=$t stream closed; no sell order confirmed sent")
         }
         liveStreamArmed=false;armedTicker=null
+        autoBuybackArmedTicker=null;autoBuybackDeadlineMs=0L
         trace?.contractDisconnected()
         reversalAnchors.clear()
     }
@@ -308,6 +319,13 @@ internal class KalshiPatternLiveWorker(
             // Older server never auto-armed: old rotation path arms sell.
             autoSellDeadlineMs=0L
             ledger.log("DEADZONE_SELL_ARM_FALLBACK","no sell_armed frame; rotating stream to arm sell trigger")
+            rotateStreamForRearm()
+        }
+        if(autoBuybackDeadlineMs>0L&&now>=autoBuybackDeadlineMs&&autoBuybackArmedTicker==null&&
+            position==null&&pendingEntry==null&&pendingExit==null&&!stopped()){
+            // Older server never auto-armed buyback: old rotation path.
+            autoBuybackDeadlineMs=0L
+            ledger.log("DEADZONE_BUYBACK_ARM_FALLBACK","no buyback_armed frame; rotating stream to arm buyback trigger")
             rotateStreamForRearm()
         }
         // Stop revokes this stream's new-order authority. Keep the durable
@@ -627,6 +645,7 @@ internal class KalshiPatternLiveWorker(
         if(rearmPendingTicker==m.ticker)rearmPendingTicker=null
         val arm=org.json.JSONObject().put("anchorCents",anchor).put("wagerCents",budget)
             .put("percent",ledger.selectedPercent()).put("cycle",armedCycle).put("autoSell",true)
+            .put("autoBuyback",true).put("bounces",dz.state.bounces)
         val side=dz.state.side
         arm.put("chop",chopJson(dz.state))
         arm.put("rebuyUnits",dz.state.rebuyLevel.movePointRight(2).toInt())
@@ -674,6 +693,9 @@ internal class KalshiPatternLiveWorker(
             .put("chop",chopJson(dz.state))
             .put("cycle",dz.cycle)
             .put("attempt",sellArmedAttempt)
+            .put("autoBuyback",true).put("anchorCents",ledger.status().anchor)
+            .put("wagerCents",marketStakes[m.ticker]?:ledger.dailyStake())
+            .put("percent",ledger.selectedPercent()).put("bounces",dz.state.bounces)
         ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty peak=${dz.state.peakBid} guard=${dz.state.guardPassed} chop=${dz.state.chopActive} attempt=$sellArmedAttempt provisional=${p==null}")
         return arm
     }
@@ -739,6 +761,9 @@ internal class KalshiPatternLiveWorker(
                     val side=e.getString("side")
                     val rule=KalshiPatternCatalog.Rule(KalshiDeadZoneStrategy.RULE_ID,side=="NO",20,40,0,15,side,0,24,0,0,0,KalshiDeadZoneStrategy.coins)
                     dz.cycle=armedCycle;dz.armNoOrder=false
+                    if(autoBuybackArmedTicker==ticker){autoBuybackArmedTicker=null;autoBuybackDeadlineMs=0L}
+                    if(pendingExit!=null&&e.optInt("peakUnits",0)>0)
+                        pendingBuyPeak=java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2)
                     val timing=result.optJSONObject("timing")
                     ledger.log("DEADZONE_FAST_BUY","market=$ticker side=$side cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits} triggerToOrderMs=${timing?.optLong("triggerToOrderMs")} orderRoundTripMs=${timing?.optLong("orderRoundTripMs")}")
                     liveStreamArmed=false;armedTicker=null
@@ -769,7 +794,9 @@ internal class KalshiPatternLiveWorker(
                         }
                         dz.state.onBuyNoFill(dz.watchAsk)
                         if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(ticker);dz.claimed=false}
-                        rotateStreamForRearm()
+                        // Buyback zero-fill before sell accounting: re-arm
+                        // only once flat, never rotate over pending exit.
+                        if(pendingExit!=null)rearmPendingTicker=ticker else rotateStreamForRearm()
                         return
                     }
                     ledger.deadZoneFastOutcome(ticker,side)
@@ -787,6 +814,7 @@ internal class KalshiPatternLiveWorker(
                 }catch(ex:Exception){force("DEADZONE_FAST_RESULT_REVIEW: "+errorCode(ex))}
             }
             "fast_rejected"->{
+                if(autoBuybackArmedTicker==ticker){autoBuybackArmedTicker=null;autoBuybackDeadlineMs=0L}
                 val reason=e.optString("reason")
                 ledger.log("DEADZONE_FAST_REJECTED","market=$ticker reason=$reason")
                 if(reason.contains("OPEN_POSITION")&&position==null&&pendingEntry==null&&pendingExit==null){
@@ -842,6 +870,7 @@ internal class KalshiPatternLiveWorker(
                     if(reason.contains("OPEN_POSITION"))rearmNotBeforeMs=KalshiServerClock.nowMs()+15_000L}
             }
             "fast_unknown"->{liveStreamArmed=false;armedTicker=null
+                if(autoBuybackArmedTicker==ticker){autoBuybackArmedTicker=null;autoBuybackDeadlineMs=0L}
                 if(fastUnknownDegrades(exposure())){
                     dzMarkets[ticker]?.unknownOrder=true;armSuppressedTicker=ticker
                     ledger.log("DEADZONE_FAST_UNKNOWN_DEGRADED","market=$ticker no exposure; standing down this market only, settlement will verify any order")
@@ -849,6 +878,7 @@ internal class KalshiPatternLiveWorker(
                         "A buy outcome could not be confirmed — no new buys in this market; trading continues next market and this one is checked at settlement.")
                 }else force("DEADZONE_FAST_UNKNOWN")}
             "fast_idle"->{
+                if(autoBuybackArmedTicker==ticker){autoBuybackArmedTicker=null;autoBuybackDeadlineMs=0L}
                 // Server emits fast_idle only when the arm never fired:
                 // definite proof no order was sent. Never review-lock or
                 // force-stop over a no-order stream end.
@@ -876,6 +906,15 @@ internal class KalshiPatternLiveWorker(
                     }
                 }
             }
+            "buyback_armed"->{
+                // Server auto-armed buyback in-stream after trail sell:
+                // same stream, no drain/rotation gap. Sell accounting
+                // may still be pending; fast_result can follow at once.
+                autoBuybackArmedTicker=ticker;autoBuybackDeadlineMs=0L
+                liveStreamArmed=true;armedTicker=ticker;armedCycle=e.optInt("cycle",armedCycle+1)
+                if(fastMarket?.ticker!=ticker)fastMarket=markets[ticker]?:fastMarket
+                ledger.log("DEADZONE_FAST_ARM","market=$ticker cycle=$armedCycle side=${e.optString("side")} mode=buyback level=${java.math.BigDecimal(e.optInt("levelUnits")).movePointLeft(2)} rebuyLevel=${java.math.BigDecimal(e.optInt("rebuyUnits")).movePointLeft(2)} bounces=${e.optInt("bounces")} auto=true same-stream, no rotation gap")
+            }
             "sell_armed"->{
                 sellStreamArmed=true;sellArmedTicker=ticker
                 sellArmedAttempt=e.optInt("attempt",1);autoSellDeadlineMs=0L
@@ -900,6 +939,11 @@ internal class KalshiPatternLiveWorker(
                     val timing=result.optJSONObject("timing")
                     if(receipt.filled.signum()>0)noteFill()
                     ledger.log("DEADZONE_FAST_SELL","market=$ticker side=${e.optString("side")} reason=$reason attempt=$sellArmedAttempt order=${receipt.orderId} filled=${receipt.filled} bidUnits=${result.optInt("bidUnits")} limitUnits=${result.optInt("limitUnits")} triggerToOrderMs=${timing?.optLong("triggerToOrderMs")} orderRoundTripMs=${timing?.optLong("orderRoundTripMs")}")
+                    // Full fill only: partial/zero trail sell never
+                    // auto-arms buyback and must rotate to re-arm sell.
+                    if(reason=="CHOP_TRAIL_SELL"&&receipt.filled.signum()>0&&
+                        (position==null||receipt.filled>=position!!.remaining))
+                        autoBuybackDeadlineMs=KalshiServerClock.nowMs()+2500L
                     ledger.patternExitPending(ticker,reason)
                     ledger.patternReceiptRecorded(ticker,receipt,exit=true)
                     pendingExit=receipt;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
@@ -950,6 +994,9 @@ internal class KalshiPatternLiveWorker(
      * next buy is armed server-side again with fresh size/state. */
     private fun rotateStreamForRearm(){
         if(stopped())return
+        // Never rotate over a live/expected in-stream auto buyback arm.
+        if(autoBuybackBlocksRotation(autoBuybackArmedTicker,autoBuybackDeadlineMs,
+            KalshiServerClock.nowMs(),autoBuybackArmedTicker?:""))return
         if(position==null&&!active())return
         val current=liveStream?:return
         // While holding, drained quotes must not phone-sell ahead of the
@@ -1320,9 +1367,39 @@ internal class KalshiPatternLiveWorker(
         val e=pendingEntry
         val x=pendingExit
         try{
-            if(e!=null){
+            // Exit BEFORE entry: an in-stream auto buyback can fill
+            // while the trail sell's accounting is still pending, so
+            // both can pend at once. Entry-first would overwrite the
+            // old position and subtract the sell from the new qty.
+            if(x!=null&&pendingExit!=null){
+                val p=checkNotNull(position)
+                val f=fill(x)
+                val remaining=p.remaining.subtract(f.quantity)
+                require(remaining.signum()>=0)
+                ledger.patternExitApplied(p.market.ticker,x,f,remaining)
+                p.remaining=remaining
+                pendingExit=null
+                if(remaining.signum()==0){
+                    val dz=dzMarkets[p.market.ticker]
+                    dz?.state?.onSold(dz.prev?.quote?.ask(p.rule.side));dz?.pendingSell=null;dz?.attempt=0
+                    position=null;balanceRefreshNeeded=true;lastBalanceAttempt=now;lastFundingCheck=now
+                    ledger.log("DEADZONE_FLAT","market=${p.market.ticker} buybackLevel=${dz?.state?.buybackLevel} rebuyLevel=${dz?.state?.rebuyLevel} bounces=${dz?.state?.bounces} chop=${dz?.state?.chopActive}")
+                    if(pendingEntry!=null){
+                        // Buyback already filled in-stream; state was
+                        // still "holding" the sold cycle at fast_result.
+                        dz?.state?.onBuyFilled(pendingBuyPeak,KalshiServerClock.nowMs())
+                        pendingBuyPeak=null
+                    }else rotateStreamForRearm() // guarded vs auto buyback arm
+                } else {
+                    if(pendingEntry!=null)force("DEADZONE_PARTIAL_SELL_WITH_BUYBACK market=${p.market.ticker} remaining=$remaining")
+                    ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
+                    nextExitPoll=if(f.quantity.signum()>0)0L else KalshiServerClock.nowMs()+exitPollMs
+                    if(exitRearmsServerSell(remaining.signum(),stopped()))rotateStreamForRearm() // re-arm sell for remainder, zero-fill included
+                }
+            }
+            if(e!=null&&pendingEntry!=null){
                 val f=fill(e.receipt)
-                if(f.quantity.signum()==0){pendingEntry=null
+                if(f.quantity.signum()==0){pendingEntry=null;pendingBuyPeak=null
                     ledger.log("DEADZONE_ENTRY_ZERO_VERIFIED","market=${e.market.ticker} no fill; flat")
                     ledger.pendingAccounting("TRADING_ACTIVE");return}
                 val cents=BigDecimal(f.notionalMicros).movePointLeft(4).divide(f.quantity,8,RoundingMode.HALF_UP)
@@ -1340,26 +1417,6 @@ internal class KalshiPatternLiveWorker(
                 if(!stopped()&&position!=null&&pendingExit==null&&!(sellStreamArmed&&sellArmedTicker==e.market.ticker)&&KalshiServerClock.nowMs()>=autoSellDeadlineMs)rotateStreamForRearm()
                 nextExitPoll=0L
                 wager=null
-            }
-            if(x!=null&&pendingExit!=null){
-                val p=checkNotNull(position)
-                val f=fill(x)
-                val remaining=p.remaining.subtract(f.quantity)
-                require(remaining.signum()>=0)
-                ledger.patternExitApplied(p.market.ticker,x,f,remaining)
-                p.remaining=remaining
-                pendingExit=null
-                if(remaining.signum()==0){
-                    val dz=dzMarkets[p.market.ticker]
-                    dz?.state?.onSold(dz.prev?.quote?.ask(p.rule.side));dz?.pendingSell=null;dz?.attempt=0
-                    position=null;balanceRefreshNeeded=true;lastBalanceAttempt=now;lastFundingCheck=now
-                    ledger.log("DEADZONE_FLAT","market=${p.market.ticker} buybackLevel=${dz?.state?.buybackLevel} rebuyLevel=${dz?.state?.rebuyLevel} bounces=${dz?.state?.bounces} chop=${dz?.state?.chopActive}")
-                    rotateStreamForRearm()
-                } else {
-                    ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
-                    nextExitPoll=if(f.quantity.signum()>0)0L else KalshiServerClock.nowMs()+exitPollMs
-                    if(exitRearmsServerSell(remaining.signum(),stopped()))rotateStreamForRearm() // re-arm sell for remainder, zero-fill included
-                }
             }
             ledger.pendingAccounting("TRADING_ACTIVE")
         }catch(ex:Exception){

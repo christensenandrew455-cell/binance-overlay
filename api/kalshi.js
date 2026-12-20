@@ -626,7 +626,8 @@ module.exports=async function handler(req,res){
         try{
           const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
           fast=new DeadZoneFastArm({claim:claims[0],anchorCents:a.anchorCents,
-            wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,mode:a.mode||"initial",kalshi,
+            wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,mode:a.mode||"initial",
+            bounces:Number.isSafeInteger(a.bounces)?a.bounces:null,autoBuyback:a.autoBuyback===true,kalshi,
             readFunds:market=>require("../lib/kalshi-pattern-funding")
               .readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index})});
         }catch{return reject(res,409,"FAST_ARM_INVALID");}
@@ -653,7 +654,9 @@ module.exports=async function handler(req,res){
         try{
           const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
           sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,qty:a.qty,
-            guardPassed:a.guardPassed===true,mode:a.mode,peakUnits:a.peakUnits,chop:a.chop,cycle:a.cycle,attempt:a.attempt,kalshi});
+            guardPassed:a.guardPassed===true,mode:a.mode,peakUnits:a.peakUnits,chop:a.chop,cycle:a.cycle,attempt:a.attempt,kalshi,
+            autoBuyback:a.autoBuyback===true,anchorCents:a.anchorCents,wagerCents:a.wagerCents,
+            percent:a.percent,bounces:Number.isSafeInteger(a.bounces)?a.bounces:null});
         }catch{return reject(res,409,"SELL_ARM_INVALID");}
       }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
@@ -666,8 +669,14 @@ module.exports=async function handler(req,res){
           attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,peakUnits:record.peakUnits,chop:record.chop,
           bidUnits:record.bidUnits,limitUnits:record.limitUnits,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
-        fast?.autoSell?(record,guardPassed)=>require("../lib/kalshi-deadzone-sell-fast")
-          .autoSellArm({claim:claims[0],record,cycle:fast.cycle,guardPassed,kalshi}):null);
+        fast?.autoSell?(record,guardPassed,arm)=>require("../lib/kalshi-deadzone-sell-fast")
+          .autoSellArm({claim:claims[0],record,cycle:arm?.cycle??fast.cycle,guardPassed,kalshi,
+            seed:arm?{autoBuyback:arm.autoBuyback,anchorCents:arm.anchorCents,
+              wagerCents:arm.wagerCents,percent:arm.percent,bounces:arm.bounces}:null}):null,
+        (record,sellArm,prevSample)=>require("../lib/kalshi-deadzone-fast")
+          .autoBuybackArm({claim:claims[0],record,cycle:sellArm.cycle,bounces:sellArm.bounces,
+            anchorCents:sellArm.anchorCents,wagerCents:sellArm.wagerCents,
+            percent:sellArm.percent,kalshi,prevSample}));
     }
     if(action==="pattern_stream") {
       authenticate(req);

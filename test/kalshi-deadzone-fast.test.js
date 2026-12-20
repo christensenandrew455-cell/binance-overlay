@@ -215,3 +215,69 @@ test("climbing rebuy arm: cross 40 does not fire, cross 42 fires limit 44",async
   a.stop();
   assert.throws(()=>arm({seed:{side:"NO",hitPrior,hit,rebuyUnits:4300}}),/FAST_ARM_SEED/);
 });
+
+test("autoBuybackArm: cross during sell round-trip fires within level+2",async()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const calls=[];
+  const kalshi=async(m,p,b)=>{calls.push([m,p,b]);
+    return{order:{order_id:"b1",client_order_id:b.client_order_id,fill_count:"3.00",remaining_count:"0.00"}};};
+  // 17:15 shape: peak 72, trail sell trigger ask 68, level 70.
+  const record={reason:"CHOP_TRAIL_SELL",receipt:{filled:"3.00"},rule:{side:"YES"},
+    peakUnits:7200,qtyUnits:300,
+    chop:{firstBuyAtMs:close-800000,crossings:13,above40:true,chopActive:true}};
+  const bb=autoBuybackArm({claim,record,cycle:3,bounces:0,anchorCents:5000,
+    wagerCents:234,percent:5,kalshi,prevSample:q(6700,6800)});
+  assert.ok(bb);assert.equal(bb.cycle,4);assert.equal(bb.levelUnits,7000);
+  assert.equal(bb.rebuyUnits,4000);assert.equal(bb.bounces,0); // peak>=48 reset
+  // Price already 72 at arm (crossed during sell): fires, limit 72.
+  const attempt=bb.observe(q(7100,7200));
+  assert.ok(attempt);assert.equal(attempt.rule.mode,"buyback");
+  const rec=await bb.submit(attempt);
+  assert.equal(rec.limitUnits,7200);assert.equal(rec.receipt.filled,"3.00");
+  assert.equal(calls.filter(c=>c[0]==="POST").length,1);
+  assert.equal(bb.observe(q(7200,7300)),null); // one attempt, no double-buy
+});
+test("autoBuybackArm: no chase above level+2, fresh cross required",async()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const kalshi=async()=>({order:{order_id:"b",fill_count:"1.00",remaining_count:"0.00"}});
+  const record={reason:"CHOP_TRAIL_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},
+    peakUnits:7200,qtyUnits:100,
+    chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}};
+  const bb=autoBuybackArm({claim,record,cycle:1,bounces:0,anchorCents:5000,
+    wagerCents:100,percent:2,kalshi,prevSample:q(6700,6800)});
+  assert.equal(bb.observe(q(7200,7300)),null); // 73 > level+2: no chase
+  assert.equal(bb.observe(q(7400,7500)),null);
+  assert.equal(bb.observe(q(6800,6900)),null); // dip below level
+  assert.ok(bb.observe(q(7000,7100))); // fresh cross fires
+});
+test("autoBuybackArm: cancel below 40 falls to climbing rebuy",async()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const kalshi=async()=>({order:{order_id:"b",fill_count:"1.00",remaining_count:"0.00"}});
+  // Peak 47 (<48): bounce, rebuy 42, level max(45,42)=45.
+  const record={reason:"CHOP_TRAIL_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},
+    peakUnits:4700,qtyUnits:100,
+    chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}};
+  const bb=autoBuybackArm({claim,record,cycle:2,bounces:0,anchorCents:5000,
+    wagerCents:100,percent:2,kalshi,prevSample:q(4100,4200)});
+  assert.equal(bb.levelUnits,4500);assert.equal(bb.rebuyUnits,4200);assert.equal(bb.bounces,1);
+  assert.equal(bb.observe(q(3800,3900)),null); // below 40 cancels buyback
+  assert.equal(bb.levelUnits,null);
+  assert.equal(bb.observe(q(4000,4100)),null); // below climbing 42
+  const attempt=bb.observe(q(4200,4300));
+  assert.ok(attempt);assert.equal(attempt.rule.mode,"initial");
+  assert.equal(attempt.rule.triggerUnits,4200);
+});
+test("autoBuybackArm: guard/lower/partial/zero/level>=90 never auto-arm",()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const kalshi=async()=>({});
+  const base={receipt:{filled:"3.00"},rule:{side:"YES"},peakUnits:7200,qtyUnits:300,
+    chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}};
+  const mk=r=>autoBuybackArm({claim,record:r,cycle:1,bounces:0,anchorCents:5000,
+    wagerCents:100,percent:2,kalshi});
+  assert.equal(mk({...base,reason:"DEADZONE_GUARD_SELL_40"}),null);
+  assert.equal(mk({...base,reason:"DEADZONE_LOWER_SELL_35"}),null);
+  assert.equal(mk({...base,reason:"CHOP_TRAIL_SELL",receipt:{filled:"1.00"}}),null); // partial
+  assert.equal(mk({...base,reason:"CHOP_TRAIL_SELL",receipt:{filled:"0.00"}}),null);
+  assert.equal(mk({...base,reason:"CHOP_TRAIL_SELL",peakUnits:9200}),null); // level 90 cap
+  assert.ok(mk({...base,reason:"CHOP_TRAIL_SELL",peakUnits:9100})); // level 89 ok
+});
