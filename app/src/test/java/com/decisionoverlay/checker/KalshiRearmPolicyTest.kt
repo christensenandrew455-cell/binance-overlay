@@ -92,7 +92,7 @@ class KalshiRearmPolicyTest {
         assertEquals("WAITING",feedLabel(false,Long.MAX_VALUE))
         assertEquals("WAITING",feedLabel(false,121_000L))
     }
-    @Test fun takeoverStreamAlwaysWantedPhoneGated(){
+    @Test fun takeoverStreamAlwaysWantedPhoneWatchGated(){
         // Server Only: armed from market start, before any hit-20, and
         // stays on below 34 (no phone-watch gating at all).
         assertTrue(streamWanted(true,false,false,false,false,false))

@@ -105,15 +105,15 @@ internal fun settlementRetryDelayMs(failures:Int):Long=when{
 internal fun balanceTooLowAlert(active:Boolean,exposure:Boolean,entryAllowed:Boolean,stakeCents:Long):Boolean=
     active&&!exposure&&entryAllowed&&stakeCents<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
 
-/** Adaptive takeover: server keeps the server stream armed the whole
+/** Manual switch: Server Only keeps the server stream armed the whole
  * market (server detects first hit-20 itself, no phone-watch gating,
  * no below-34 shutoff). Regular: stream only after hit-20 + recovery
  * to 35, or while exposure/pending/review needs the sell trigger. */
 internal fun streamWanted(serverTakeover:Boolean,exposure:Boolean,pending:Boolean,
-    review:Boolean,sideLocked:Boolean,phoneWatchOn:Boolean,reverseActive:Boolean=false):Boolean=
-    serverTakeover||exposure||pending||review||reverseActive||(sideLocked&&phoneWatchOn)
+    review:Boolean,sideLocked:Boolean,phoneWatchOn:Boolean,chopActive:Boolean=false):Boolean=
+    serverTakeover||exposure||pending||review||chopActive||(sideLocked&&phoneWatchOn)
 
-/** During takeover phone fallback buys never fire (live
+/** Server Only means server only: phone fallback buys never fire (live
  * 2026-12-18 build 1009: after each flat, queued stale crosses made
  * phone BUY_ATTEMPTs that momentum/429-rejected and sealed cooldowns).
  * Phone sell fallback only if server sell arm fault-suppressed. */
@@ -223,12 +223,9 @@ internal class KalshiPatternLiveWorker(
     private var lastPhoneAsk:java.math.BigDecimal?=null
     private var offPhoneAsk:java.math.BigDecimal?=null
     private var phoneWatchOffAtMs=0L
-    // Adaptive single mode (Andrew 2026-12-20): phone watches normally
-    // (no Vercel time); if phone quotes go stale/fail (Wi-Fi out), the
-    // server stream takes over full watching/trading automatically and
-    // hands back after the phone polls clean again. No mode choice.
     @Volatile private var serverTakeover=false
-    private var phoneOkStreak=0
+    private var takeoverProbeOk=0
+    private var lastTakeoverProbeMs=0L
     private var rearmNotBeforeMs=0L
     private var streamOffDeadlineMs=0L
     private var streamRetryAt=0L
@@ -305,16 +302,6 @@ internal class KalshiPatternLiveWorker(
     }
     @Synchronized private fun maintainLiveStream(now:Long){
         drainFastEvents()
-        // Phone dead (no Wi-Fi): no successful public-quote poll for 8s
-        // while flat/unstreamed -> server takes over within seconds,
-        // instead of just alerting no-quotes (Andrew 2026-12-20).
-        if(!serverTakeover&&active()&&liveStream==null&&markets.isNotEmpty()&&
-            lastPhonePollOkMs>0L&&now-lastPhonePollOkMs>8_000L&&phonePollFailures>=2){
-            serverTakeover=true;phoneOkStreak=0
-            ledger.log("SERVER_TAKEOVER","phone quotes stale ${now-lastPhonePollOkMs}ms failures=$phonePollFailures; server stream watching/trading until phone recovers")
-            plainNotify("takeover:${now/3_600_000L}","Server took over",
-                "Phone lost price quotes (Wi-Fi?) — server is watching and trading instead. No action needed.")
-        }
         if(liveStream==null||!liveStreamArmed)streamOffDeadlineMs=0L
         if(autoSellDeadlineMs>0L&&now>=autoSellDeadlineMs&&!sellStreamArmed&&
             (position!=null||pendingEntry!=null)&&pendingExit==null&&!stopped()){
@@ -379,6 +366,20 @@ internal class KalshiPatternLiveWorker(
         // a side first hits 20 (phone public-quote poll) AND that same side
         // recovers to 35+. Off again below 34 (hysteresis vs flapping).
         // Holding/pending/review always keeps the server on for the sell.
+        // Adaptive takeover (Andrew 2026-12-20): phone quotes stale/no
+        // Wi-Fi -> server takes over full watching/trading automatically;
+        // hand back after 3 clean phone probes. No double orders: phone
+        // fallback blocked during takeover, probes never feed state.
+        if(!serverTakeover&&active()&&liveStream==null&&markets.isNotEmpty()&&
+            lastPhonePollOkMs>0L&&now-lastPhonePollOkMs>8_000L&&phonePollFailures>=2){
+            serverTakeover=true;takeoverProbeOk=0;streamRetryAt=0L
+            ledger.log("SERVER_TAKEOVER","phone quotes stale ageMs=${now-lastPhonePollOkMs} failures=$phonePollFailures; server watching/trading")
+            alert("Phone lost quotes (Wi-Fi?). Server took over watching and trading. No action needed.")
+        }
+        if(serverTakeover&&phonePollFailures==0&&lastPhonePollOkMs>0L&&now-lastPhonePollOkMs<3_000L&&takeoverProbeOk>=3){
+            serverTakeover=false;takeoverProbeOk=0
+            ledger.log("SERVER_HANDBACK","phone quotes recovered; back to phone watch")
+        }
         val gateDz=eligible.singleOrNull()?.let{dzMarkets[it.ticker]}
         val gateAsk=gateDz?.watchAsk
         val latchOpen=phoneWatchRestartAllowed(phoneWatchServerOn,lastPhoneAsk,offPhoneAsk,now,phoneWatchOffAtMs)
@@ -512,9 +513,9 @@ internal class KalshiPatternLiveWorker(
         var armNoOrder=false // server fast_idle proof: arm never fired
         var unknownOrder=false // fast_unknown while flat: stand down, settle-verify
         var nextSellAt=0L
-        var lowSample:KalshiPhoneApi.PatternSample?=null
     }
     private val dzMarkets=linkedMapOf<String,Dz>()
+    private val marketStakes=hashMapOf<String,Long>() // stake $ pinned per market
     private data class PendingEntry(val market:KalshiPhoneApi.PatternMarket,val rule:KalshiPatternCatalog.Rule,val receipt:KalshiPhoneApi.PatternReceipt)
     private var pendingEntry:PendingEntry?=null
     private var pendingExit:KalshiPhoneApi.PatternReceipt?=null
@@ -585,6 +586,14 @@ internal class KalshiPatternLiveWorker(
             else->{force("FAST_ENTRY_REVIEW: EXCHANGE_VERIFICATION_INVALID");reviewMarket=null}
         }
     }
+    private fun chopJson(st:KalshiDeadZoneStrategy.State)=org.json.JSONObject()
+        .put("firstBuyAtMs",st.firstBuyAtMs).put("crossings",st.crossings)
+        .put("above40",st.above40?:org.json.JSONObject.NULL).put("chopActive",st.chopActive)
+    private fun seedChopFrame(st:KalshiDeadZoneStrategy.State,j:org.json.JSONObject?){
+        val c=j?.optJSONObject("chop")?:return
+        st.seedChop(c.optLong("firstBuyAtMs",0L),c.optInt("crossings",0),
+            if(c.isNull("above40"))null else c.optBoolean("above40"),c.optBoolean("chopActive",false))
+    }
     /** Pre-arm the server-side buy trigger for this stream. Size is the
      * phone's percent stake now; balance is rechecked after the trade,
      * never in the trigger path (Andrew 2026-12-18). */
@@ -605,7 +614,7 @@ internal class KalshiPatternLiveWorker(
             return blocked("ENTRY_NOT_ALLOWED active=${active()} review=${reviewMarket!=null} exposure=${exposure()}")
         if(ledger.fundingPending()!=null||m.exchangeIndex in unavailableShards)return blocked("FUNDING_PENDING")
         if(ledger.dailyCutoffReason()!=null)return blocked("DAILY_CUTOFF")
-        val budget=desiredBudget();val anchor=ledger.status().anchor
+        val budget=desiredBudget(m.ticker);val anchor=ledger.status().anchor
         if(budget<=0L||anchor<=0L)return blocked("BUDGET_NOT_READY budget=$budget")
         val dz=dzMarkets.getOrPut(m.ticker){Dz(m)}
         if(dz.state.holding||dz.rejectedAttempts>=3)return blocked("HOLDING_OR_STOOD_DOWN")
@@ -619,22 +628,22 @@ internal class KalshiPatternLiveWorker(
         val arm=org.json.JSONObject().put("anchorCents",anchor).put("wagerCents",budget)
             .put("percent",ledger.selectedPercent()).put("cycle",armedCycle).put("autoSell",true)
         val side=dz.state.side
-        if(dz.state.everBought&&side!=null){
-            // Reverse buyback arm: seed locked side + low ask since sell
-            // (fallback: last watch ask). Server tracks low from here.
-            val low=dz.state.lowAsk?:dz.watchAsk?:java.math.BigDecimal(40)
-            arm.put("mode","reverse").put("side",side)
-                .put("lowUnits",low.movePointRight(2).toInt())
+        arm.put("chop",chopJson(dz.state))
+        val level=dz.state.buybackLevel
+        if(level!=null&&side!=null){
+            // Chop buyback arm: seed locked side + old peak-2 level.
+            arm.put("mode","buyback").put("side",side)
+                .put("levelUnits",level.movePointRight(2).toInt())
         }else if(side!=null&&dz.hitPrior!=null&&dz.hit!=null&&dz.hit!!.proof!="PHONE_WATCH")
             arm.put("side",side).put("hitPrior",dz.hitPrior!!.proof).put("hit",dz.hit!!.proof)
         else if(side!=null&&dz.hitAtMs>0L)
             arm.put("phoneSeed",org.json.JSONObject().put("side",side).put("hitAtMs",dz.hitAtMs))
-        ledger.log("DEADZONE_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} mode=${if(dz.state.everBought)"reverse low=${dz.state.lowAsk}" else "initial"} stakeCents=$budget")
+        ledger.log("DEADZONE_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} mode=${if(level!=null)"buyback level=$level" else "initial"} chop=${dz.state.chopActive} crossings=${dz.state.crossings} stakeCents=$budget")
         return arm
     }
     /** Pre-arm the server-side sell trigger while holding. Seeded with
      * side, remaining qty, peak bid and the signed buy receipt; the
-     * server fires on bid<=peak-5 with no reads
+     * server fires the chop/dead-zone exit with no reads
      * before the order. Phone dzSell is suppressed while armed. */
     private fun buildSellArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?{
         val m=eligible.singleOrNull()?:return null
@@ -659,11 +668,12 @@ internal class KalshiPatternLiveWorker(
         sellArmedTicker=m.ticker;sellArmedAttempt=dz.attempt+1
         val arm=org.json.JSONObject().put("position",token)
             .put("side",side).put("qty",qty.toPlainString())
-            .put("mode","reverse")
+            .put("mode","chop").put("guardPassed",dz.state.guardPassed)
             .put("peakUnits",(dz.state.peakBid?:java.math.BigDecimal(40)).movePointRight(2).toInt())
+            .put("chop",chopJson(dz.state))
             .put("cycle",dz.cycle)
             .put("attempt",sellArmedAttempt)
-        ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty peak=${dz.state.peakBid} attempt=$sellArmedAttempt provisional=${p==null}")
+        ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty peak=${dz.state.peakBid} guard=${dz.state.guardPassed} chop=${dz.state.chopActive} attempt=$sellArmedAttempt provisional=${p==null}")
         return arm
     }
     /** Zero-fill verification with delayed recheck: fills reads lag
@@ -718,7 +728,7 @@ internal class KalshiPatternLiveWorker(
                             dz.receipt=adopted;dz.totalBought+=verified.quantity;dz.attempt=0;dz.rejectedAttempts=0;noteFill()
                             pendingEntry=PendingEntry(m,rule,adopted)
                             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
-                            dz.state.seedSide(side);dz.state.onBuyFilled(if(e.optInt("peakUnits",0)>0)java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2) else dz.state.lastTrigger)
+                            dz.state.seedSide(side);seedChopFrame(dz.state,result);dz.state.onBuyFilled(if(e.optInt("peakUnits",0)>0)java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2) else dz.state.lastTrigger,KalshiServerClock.nowMs())
                             autoSellDeadlineMs=KalshiServerClock.nowMs()+2500L
                             recoverAccounting(KalshiServerClock.nowMs())
                             return
@@ -733,7 +743,7 @@ internal class KalshiPatternLiveWorker(
                     dz.receipt=receipt;dz.totalBought+=receipt.filled;dz.attempt=0;dz.rejectedAttempts=0;noteFill()
                     pendingEntry=PendingEntry(m,rule,receipt)
                     ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
-                    dz.state.seedSide(side);dz.state.onBuyFilled(if(e.optInt("peakUnits",0)>0)java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2) else dz.state.lastTrigger) // peak tracking starts at fill, not accounting
+                    dz.state.seedSide(side);seedChopFrame(dz.state,result);dz.state.onBuyFilled(if(e.optInt("peakUnits",0)>0)java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2) else dz.state.lastTrigger,KalshiServerClock.nowMs()) // peak tracking starts at fill, not accounting
                     // Server auto-arms the sell trigger in the same stream
                     // on fill (sell_armed frame follows). Rotating here
                     // would kill it; only fall back if it never arrives
@@ -833,13 +843,13 @@ internal class KalshiPatternLiveWorker(
             "sell_armed"->{
                 sellStreamArmed=true;sellArmedTicker=ticker
                 sellArmedAttempt=e.optInt("attempt",1);autoSellDeadlineMs=0L
-                if(e.optInt("peakUnits",0)>0)dzMarkets[ticker]?.state?.seedPeak(java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2))
+                dzMarkets[ticker]?.state?.let{st->if(e.optInt("peakUnits",0)>0)st.seedPeak(java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2));st.seedGuard(e.optBoolean("guardPassed",false));seedChopFrame(st,e)}
                 ledger.log("DEADZONE_SELL_ARM","market=$ticker side=${e.optString("side")} peakUnits=${e.optInt("peakUnits")} attempt=$sellArmedAttempt auto=true same-stream, no rotation gap")
             }
             "sell_result"->{
                 autoSellDeadlineMs=0L;sellStreamArmed=false;sellArmedTicker=null
                 var definiteReceipt:KalshiPhoneApi.PatternReceipt?=null
-                var sellReason="REVERSE_TRAIL_SELL"
+                var sellReason="CHOP_TRAIL_SELL"
                 try{
                     val result=e.getJSONObject("result")
                     val receipt=api.patternReceipt(result);definiteReceipt=receipt
@@ -849,6 +859,7 @@ internal class KalshiPatternLiveWorker(
                         dz.attempt=sellArmedAttempt
                         dz.pendingSell=KalshiDeadZoneStrategy.Signal.SELL
                         if(result.optInt("peakUnits",0)>0)dz.state.seedPeak(java.math.BigDecimal(result.optInt("peakUnits")).movePointLeft(2))
+                        dz.state.seedGuard(result.optBoolean("guardPassed",false));seedChopFrame(dz.state,result);dz.state.noteSellReason(reason)
                     }
                     val timing=result.optJSONObject("timing")
                     if(receipt.filled.signum()>0)noteFill()
@@ -877,7 +888,7 @@ internal class KalshiPatternLiveWorker(
                 val reason=e.optString("reason")
                 sellStreamArmed=false;sellArmedTicker=null
                 val dz=dzMarkets[ticker]
-                if(dz!=null){dz.attempt=sellArmedAttempt;if(e.optInt("peakUnits",0)>0)dz.state.seedPeak(java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2))}
+                if(dz!=null){dz.attempt=sellArmedAttempt;if(e.optInt("peakUnits",0)>0)dz.state.seedPeak(java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2));dz.state.seedGuard(e.optBoolean("guardPassed",false));seedChopFrame(dz.state,e)}
                 ledger.log("DEADZONE_FAST_SELL_REJECTED","market=$ticker reason=$reason attempt=$sellArmedAttempt");missed("sell",ticker,reason);if(reason.startsWith("FAST_DISARMED"))armFailure()
                 if(reason.startsWith("FAST_DISARMED"))sellArmSuppressedTicker=ticker
                 else if(position!=null&&!stopped())rotateStreamForRearm()
@@ -888,7 +899,7 @@ internal class KalshiPatternLiveWorker(
                 val reason=e.optString("reason")
                 sellStreamArmed=false;sellArmedTicker=null
                 val dz=dzMarkets[ticker]
-                if(dz!=null&&e.optInt("peakUnits",0)>0)dz.state.seedPeak(java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2))
+                if(dz!=null){if(e.optInt("peakUnits",0)>0)dz.state.seedPeak(java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2));dz.state.seedGuard(e.optBoolean("guardPassed",false));seedChopFrame(dz.state,e)}
                 if(fastIdleRearms(reason)){
                     ledger.log("DEADZONE_SELL_DISARM","market=$ticker reason=$reason no order sent; re-arm on next stream")
                 }else{
@@ -919,14 +930,13 @@ internal class KalshiPatternLiveWorker(
      * trigger stream-on at 35, never place orders themselves. */
     private fun phoneWatchPoll(now:Long){
         if(now-lastPhonePollMs<400L)return
-        val probeOnly=serverTakeover&&liveStream!=null // recovery probe; stream samples own state, no double-count
         lastPhonePollMs=now
         val m=markets.values.filter{now<it.close.toEpochMilli()}
             .minByOrNull{it.close}?:return
         val result=api.publicQuote(m.ticker)
         val q=result.bidAsk
         if(q==null){
-            phonePollFailures++;lastPhonePollError=result.error
+            phonePollFailures++;takeoverProbeOk=0;lastPhonePollError=result.error
             if(now-lastPhonePollFailLogMs>=30_000L){
                 lastPhonePollFailLogMs=now
                 ledger.log("PHONE_WATCH_POLL_FAIL",
@@ -938,14 +948,8 @@ internal class KalshiPatternLiveWorker(
             "market=${m.ticker} recoveredAfterFailures=$phonePollFailures")
         phonePollFailures=0;lastPhonePollError=null
         lastPhonePollOkMs=KalshiServerClock.nowMs()
+        if(serverTakeover){takeoverProbeOk++;return} // probe only: server owns state/trades
         lastQuoteMs=lastPhonePollOkMs
-        if(probeOnly){
-            if(++phoneOkStreak>=3){
-                serverTakeover=false;phoneOkStreak=0
-                ledger.log("SERVER_HANDBACK","phone quotes recovered; back to phone watch, server stream stays only if near trigger/exposure")
-            }
-            return
-        }
         val quote=KalshiPatternCatalog.Quote(m.ticker,java.time.Instant.ofEpochMilli(now),
             q.first,q.second,"phone-watch",++phonePollSeq)
         val sample=KalshiPhoneApi.PatternSample(quote,"PHONE_WATCH",m.close)
@@ -1001,9 +1005,6 @@ internal class KalshiPatternLiveWorker(
             ledger.log("DEADZONE_HIT20","market=${m.ticker} side=${dz.state.side} ask=${sample.quote.ask(dz.state.side!!)}")
         }
         dz.prev=sample
-        val lowNow=dz.state.lowAsk
-        if(dz.state.side!=null&&lowNow!=null&&
-            sample.quote.ask(dz.state.side!!).compareTo(lowNow)==0)dz.lowSample=sample
         when(signal){
             KalshiDeadZoneStrategy.Signal.BUY->dzBuy(m,dz,prior,sample)
             KalshiDeadZoneStrategy.Signal.SELL->dzSell(m,dz,sample,signal)
@@ -1015,7 +1016,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=UNKNOWN_ORDER_STANDDOWN");return}
         if(!phoneBuyAllowed(serverTakeover)){
             // No missed alert: server arm owns entry; re-arm for fresh cross.
-            if(rearmPendingTicker!=m.ticker)ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=TAKEOVER_NO_PHONE_BUY server arm owns entry")
+            if(rearmPendingTicker!=m.ticker)ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=SERVER_TAKEOVER_NO_PHONE_BUY server arm owns entry")
             rearmPendingTicker=m.ticker;return}
         if(liveStreamArmed&&armedTicker==m.ticker){
             ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=SERVER_ARMED");return}
@@ -1023,7 +1024,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=PHONE_WATCH_CROSS_BEFORE_SERVER server arm starting; level-triggered fill may follow, no missed alert");return}
         val rule=dz.state.rule()?:return
         val hitPrior=dz.hitPrior?:return;val hit=dz.hit?:return
-        val evidencePrior=if(dz.state.lastBuyWasReverse)dz.lowSample?:prior else prior
+        val evidencePrior=prior
         if(hit.proof=="PHONE_WATCH"||hitPrior.proof=="PHONE_WATCH"){
             // Hit was observed on unsigned phone quotes; server cannot
             // verify that proof (live PROOF rejections burned the market
@@ -1058,7 +1059,7 @@ internal class KalshiPatternLiveWorker(
                 ledger.log("DEADZONE_STANDDOWN","market=${m.ticker} reason=MAX_REJECTED_ATTEMPTS attempts=${dz.rejectedAttempts}")}
             return
         }
-        val budget=desiredBudget();val anchor=ledger.status().anchor
+        val budget=desiredBudget(m.ticker);val anchor=ledger.status().anchor
         if(budget<=0L||anchor<=0L){ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=BUDGET_NOT_READY");missed("buy",m.ticker,"BUDGET_NOT_READY");return}
         if(!dz.claimed){
             if(!ledger.claimPattern(m.ticker,rule)){skip("CLAIM_BLOCKED unresolved=${ledger.hasUnresolvedPattern()}");return}
@@ -1074,7 +1075,7 @@ internal class KalshiPatternLiveWorker(
                 "entryAsk=${entry.quote.ask(rule.side)}@${entry.quote.observedAt.toEpochMilli()}")
             val receipt=api.patternBuy(rule,hitPrior,hit,evidencePrior,entry,
                 dz.state.lastTrigger.movePointRight(2).toInt(),dz.cycle,ledger.selectedPercent(),anchor,budget,
-                if(dz.state.lastBuyWasReverse)"reverse" else "initial")
+                if(dz.state.lastBuyWasBuyback)"buyback" else "initial")
             ledger.log("DEADZONE_BUY","market=${m.ticker} side=${rule.side} trigger=${dz.state.lastTrigger} cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits}")
             if(receipt.filled.signum()==0){
                 val verified=verifyZeroFill(receipt)
@@ -1088,7 +1089,7 @@ internal class KalshiPatternLiveWorker(
                     dz.receipt=adopted;dz.totalBought+=verified.quantity;dz.attempt=0;dz.rejectedAttempts=0;noteFill()
                     pendingEntry=PendingEntry(m,rule,adopted)
                     ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
-                    dz.state.onBuyFilled(entry.quote.ask(rule.side));recoverAccounting(KalshiServerClock.nowMs())
+                    dz.state.onBuyFilled(entry.quote.ask(rule.side),entry.quote.observedAt.toEpochMilli());recoverAccounting(KalshiServerClock.nowMs())
                     if(pendingEntry!=null)rotateStreamForRearm()
                     return
                 }
@@ -1100,7 +1101,7 @@ internal class KalshiPatternLiveWorker(
             dz.receipt=receipt;dz.totalBought+=receipt.filled;dz.attempt=0;dz.rejectedAttempts=0;noteFill()
             pendingEntry=PendingEntry(m,rule,receipt)
             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
-            dz.state.onBuyFilled(entry.quote.ask(rule.side))
+            dz.state.onBuyFilled(entry.quote.ask(rule.side),entry.quote.observedAt.toEpochMilli())
             recoverAccounting(KalshiServerClock.nowMs())
             if(pendingEntry!=null)rotateStreamForRearm()
         }catch(ex:Exception){
@@ -1135,7 +1136,7 @@ internal class KalshiPatternLiveWorker(
         if(sample.proof=="PHONE_WATCH")return // unsigned watch quote; server sell arm owns exit
         if(sellRotationSuppress)return // rotating to (re-)arm server sell; first armed sample is level-triggered
         if((sellStreamArmed&&sellArmedTicker==m.ticker)||KalshiServerClock.nowMs()<autoSellDeadlineMs)return // server trigger owns the sell; no double-sell // STOP: no sell orders, position settles on Kalshi
-        if(!phoneSellAllowed(serverTakeover,sellArmSuppressedTicker==m.ticker))return // server sell arm owns exit during takeover
+        if(!phoneSellAllowed(serverTakeover,sellArmSuppressedTicker==m.ticker))return // server sell arm owns exit in Server Only
         // Sell signals are level-triggered; pace actual attempts so a
         // persistently rejected sell cannot spin orders/logs or burn the
         // server's attempt bound. Silent while pacing: the next due quote
@@ -1163,7 +1164,8 @@ internal class KalshiPatternLiveWorker(
         }
         dz.nextSellAt=nowMs+KalshiDeadZoneStrategy.SELL_RETRY_MS
         dz.pendingSell=signal;dz.attempt++
-        val reason="REVERSE_TRAIL_SELL"
+        val reason=dz.state.sellReason(sample.quote.bid(p.rule.side))?:dz.state.lastSellReason?:"DEADZONE_GUARD_SELL_40"
+        dz.state.noteSellReason(reason)
         ledger.log("DEADZONE_SELL","market=${m.ticker} side=${p.rule.side} bid=${sample.quote.bid(p.rule.side)} reason=$reason attempt=${dz.attempt}")
         ledger.patternExitPending(m.ticker,reason)
         try{
@@ -1315,7 +1317,7 @@ internal class KalshiPatternLiveWorker(
                     val dz=dzMarkets[p.market.ticker]
                     dz?.state?.onSold(dz.prev?.quote?.ask(p.rule.side));dz?.pendingSell=null;dz?.attempt=0
                     position=null;balanceRefreshNeeded=true;lastBalanceAttempt=now;lastFundingCheck=now
-                    ledger.log("DEADZONE_FLAT","market=${p.market.ticker} reverseLow=${dz?.state?.lowAsk}")
+                    ledger.log("DEADZONE_FLAT","market=${p.market.ticker} buybackLevel=${dz?.state?.buybackLevel} chop=${dz?.state?.chopActive}")
                     rotateStreamForRearm()
                 } else {
                     ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
@@ -1495,13 +1497,19 @@ internal class KalshiPatternLiveWorker(
             q.quote.observedAt.toEpochMilli(),p.market.close.toEpochMilli())
         managePosition(q)
     }
-    private fun desiredBudget():Long {
+    private fun desiredBudget(ticker:String?=null):Long {
         val s=ledger.status()
         val equity=s.equity?:return 0L
         val cash=s.cash?:return 0L
         if(s.anchor<=0L||equity<=s.anchor/2L||!entryAllowed())return 0L
-        // Percent-of-selected-balance stake, recomputed each cycle for rebuys.
-        return minOf(ledger.dailyStake(),cash,ledger.liveBalance()).takeIf{it>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}?:0L
+        // Andrew: compounding per MARKET. Stake $ pinned at first arm/buy
+        // of a market (contracts vary by price); % recalculated only for
+        // the next market from the updated balance (balance itself only
+        // updates at market settlement in the ledger).
+        if(ticker!=null)marketStakes[ticker]?.let{if(it>0L)return it}
+        val stake=minOf(ledger.dailyStake(),cash,ledger.liveBalance()).takeIf{it>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}?:0L
+        if(ticker!=null&&stake>0L)marketStakes[ticker]=stake
+        return stake
     }
     private fun needsFunding(m:KalshiPhoneApi.PatternMarket):Boolean {
         val budget=desiredBudget()
@@ -1601,9 +1609,9 @@ internal class KalshiPatternLiveWorker(
         if(now/60000L==lastAuditMinute)return
         lastAuditMinute=now/60000L
         val m=markets.values.firstOrNull()
-        if(active()&&now-lastQuoteMs>120_000L&&liveStream==null)
+        if(active()&&liveStream==null&&!serverTakeover&&now-lastQuoteMs>120_000L)
             plainNotify("no-quotes:${now/3_600_000L}","No price quotes",
-                "No price quotes for over 2 minutes and server stream not up — check Wi-Fi / internet connection"+
+                "No price quotes for over 2 minutes — check Wi-Fi / internet connection"+
                 (lastPhonePollError?.let{" — phone quote check failing: $it"}?:""))
         if(KalshiPhoneApi.inRateLimitCooldown()){
             if(cooldownSinceMs==0L)cooldownSinceMs=now
@@ -1623,7 +1631,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("NO_TRADES_ALERT","reason=$reason")
             runCatching{noTradeAlert(reason)}
         }
-        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget()} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} entryWindowStart=${m?.close?.minusSeconds(240)} feed=${feedLabel(liveStream?.closed==false,if(lastPhonePollOkMs==0L)Long.MAX_VALUE else now-lastPhonePollOkMs,serverTakeover)} mode=ADAPTIVE${if(serverTakeover)"+TAKEOVER" else ""} pollFailures=$phonePollFailures")
+        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget()} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} entryWindowStart=${m?.close?.minusSeconds(240)} feed=${feedLabel(liveStream?.closed==false,if(lastPhonePollOkMs==0L)Long.MAX_VALUE else now-lastPhonePollOkMs,serverTakeover)} mode=ADAPTIVE takeover=$serverTakeover pollFailures=$phonePollFailures")
     }
     private fun auditQuote(now:Long){
         if(!auditHours(now)||exposure()||now-lastAuditQuote<15000L)return
@@ -1644,7 +1652,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","CHOP TRAIL5 PEAK-2 BTC only; first side to 20c locks; first buy cross up 40c; guard45 sell40/no-guard sell35; chop trail sell peak-5 buyback peak-2 <90c; repeat; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch to 35, server stream on after / on phone-quote failure; 160 contracts maximum; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","CHOP TRAIL5 PEAK-2 BTC only; first side to 20c locks; first buy cross up 40c; dead-zone exits guard45->sell40/no-guard sell35; chop (>=3 crossings of 40 in first 3m) trail sell bid<=peak-5c peak>=45, buyback cross old peak-2c <90c cancelled below 40; repeat; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch normally, server stream at 35/exposure, server takeover if phone quotes stale; 160 contracts maximum; -10%/+25% daily cutoffs")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
@@ -1699,11 +1707,11 @@ internal class KalshiPatternLiveWorker(
                 flushMinute(now)
                 trace?.market(markets.values.firstOrNull()?.ticker,markets.values.firstOrNull()?.close?.toEpochMilli())
                 trace?.policy(ledger.dailyStake(),when{!active()->"STOPPED"; exposure()->"EXPOSURE_PENDING";ledger.dailyCutoffReason()!=null->ledger.dailyCutoffReason()!!;ledger.dailyStake()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS->"INSUFFICIENT_STAKE";balanceRefreshNeeded->"BALANCE_PENDING";else->"MONITORING"})
-                if(!exposure()&&ledger.refreshDailyStake(Instant.ofEpochMilli(now))){
+                if(!exposure()&&ledger.refreshDailyStake()){
                     // Midnight resets the daily cutoff, not the last verified account balance.
                     if(!balanceRefreshNeeded)wager=ledger.status().wager.takeIf{it>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}
                     if(active())ledger.pendingAccounting("TRADING_ACTIVE")
-                    ledger.log("DAILY_RESET","Eastern day=${KalshiDeadZoneStrategy.day()} openingBalanceCents=${ledger.liveBalance()}")
+                    ledger.log("DAILY_RESET","Eastern day=${KalshiDeadZoneStrategy.day()} openingBalanceCents=${ledger.liveBalance()}; daily counters/cutoff reset at ET midnight")
                 }
                 if(!exposure()&&ledger.dailyProfitReached()&&active())ledger.pendingAccounting(ledger.dailyCutoffReason()?:"DAILY_CUTOFF")
                 maintainLiveStream(now)
@@ -1729,8 +1737,9 @@ internal class KalshiPatternLiveWorker(
                     // minutes live 2026-12-18. Other branches run on
                     // iterations where the poll is not due.
                     active() && markets.isNotEmpty() &&
-                        now-lastPhonePollMs>=(if(serverTakeover&&liveStream!=null)2_000L else 400L) &&
-                        (liveStream==null||serverTakeover) -> phoneWatchPoll(now)
+                        ((liveStream==null&&!serverTakeover&&now-lastPhonePollMs>=400L)||
+                         (serverTakeover&&now-lastTakeoverProbeMs>=2_000L)) -> {
+                        if(serverTakeover)lastTakeoverProbeMs=now;phoneWatchPoll(now)}
                     !exposure() && balanceRefreshNeeded && now-lastBalanceAttempt>=15000L -> {
                         lastBalanceAttempt=now
                         wager=ledger.checkRisk(api.balance())
@@ -1745,7 +1754,7 @@ internal class KalshiPatternLiveWorker(
                          markets.values.any{needsFunding(it)}) -> prepareFunding(now)
                     // Capture while a position is open even if entries are
                     // locked/paused, or the trail exit is never seen.
-                    active() && markets.isNotEmpty() && (liveStream==null||serverTakeover) -> phoneWatchPoll(now)
+                    !serverTakeover && active() && liveStream==null && markets.isNotEmpty() -> phoneWatchPoll(now)
                     (active()||position!=null) && liveStream!=null && markets.isNotEmpty() -> captureDeadZone()
                     !exposure() && now-lastDiscoveryCheck>=15000L -> {
                         lastDiscoveryCheck=now
@@ -1782,19 +1791,18 @@ internal class KalshiPatternLiveWorker(
                     ledger.log("PATTERN_LIVE_SCAN","reason=API_RATE_LIMIT_COOLDOWN")
                     sleep(5000);continue
                 }
-                if(errorCode(ex).contains("TRADING_SESSION_")||
-                    errorCode(ex).contains("TRADING_PASSWORD_REQUIRED")){force("PATTERN_WORKER_REVIEW");break}
-                // Transient upstream (502/503/504, settlement 409 pending):
-                // retry with backoff, never lock trading while flat just
-                // because an old market's settlement is still confirming
-                // (live 2026-12-20 02:30 force-stop on HTTP_502).
-                if(temporaryRead(ex)||errorCode(ex).contains("HTTP_502")||
-                    errorCode(ex).contains("HTTP_503")||errorCode(ex).contains("HTTP_504")||
-                    errorCode(ex).contains("SETTLEMENT")){
-                    ledger.log("WORKER_TRANSIENT_RETRY","code=${errorCode(ex)} streak=$workerErrorStreak; trading stays on")
+                // Transient upstream (502/503/504, settlement read): retry
+                // with backoff, never lock trading while flat just because
+                // a prior settlement is still confirming (live 2026-12-20
+                // 02:30 force-stop on HTTP_502 with exposure=false).
+                val code=errorCode(ex)
+                if(temporaryRead(ex)||code.contains("HTTP_502")||code.contains("HTTP_503")||
+                    code.contains("HTTP_504")||code.contains("SETTLEMENT")){
+                    ledger.log("WORKER_TRANSIENT_RETRY","code=$code streak=$workerErrorStreak")
                     sleep(minOf(30_000L,2000L*workerErrorStreak));continue
                 }
-                if(ledger.hasUnresolvedPattern()){force("PATTERN_WORKER_REVIEW");break}
+                if(ledger.hasUnresolvedPattern()||code.contains("TRADING_SESSION_")||
+                    code.contains("TRADING_PASSWORD_REQUIRED")){force("PATTERN_WORKER_REVIEW");break}
                 sleep(1000)
             }
             workerErrorStreak=0
