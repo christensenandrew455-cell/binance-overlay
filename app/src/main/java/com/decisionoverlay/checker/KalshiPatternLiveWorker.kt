@@ -978,8 +978,9 @@ internal class KalshiPatternLiveWorker(
             ledger.log("DEADZONE_HIT20","market=${m.ticker} side=${dz.state.side} ask=${sample.quote.ask(dz.state.side!!)}")
         }
         dz.prev=sample
-        if(dz.state.side!=null&&dz.state.lowAsk!=null&&
-            sample.quote.ask(dz.state.side!!).compareTo(dz.state.lowAsk)==0)dz.lowSample=sample
+        val lowNow=dz.state.lowAsk
+        if(dz.state.side!=null&&lowNow!=null&&
+            sample.quote.ask(dz.state.side!!).compareTo(lowNow)==0)dz.lowSample=sample
         when(signal){
             KalshiDeadZoneStrategy.Signal.BUY->dzBuy(m,dz,prior,sample)
             KalshiDeadZoneStrategy.Signal.SELL->dzSell(m,dz,sample,signal)

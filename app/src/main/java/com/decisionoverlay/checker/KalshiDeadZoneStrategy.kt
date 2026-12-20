@@ -133,8 +133,10 @@ internal object KalshiDeadZoneStrategy {
         fun seedSide(s: String) { if (side == null && (s == "YES" || s == "NO")) side = s }
         /** Server arm tracked a higher peak than phone quotes saw. */
         fun seedPeak(cents: BigDecimal) {
-            if (holding && (peakBid == null || cents > peakBid)) peakBid = cents
-            if (awaitingFill && (peakBeforeFill == null || cents > peakBeforeFill)) peakBeforeFill = cents
+            val p = peakBid
+            if (holding && (p == null || cents > p)) peakBid = cents
+            val pf = peakBeforeFill
+            if (awaitingFill && (pf == null || cents > pf)) peakBeforeFill = cents
         }
         fun sellDue(bid: BigDecimal): Boolean =
             holding && peakBid != null && bid <= peakBid!! - TRAIL
@@ -153,21 +155,24 @@ internal object KalshiDeadZoneStrategy {
             val pAsk = if (s == "YES") prevAskYes else prevAskNo
             prevAskYes = askYes; prevAskNo = askNo
             if (holding) {
+                val p = peakBid
                 if (bid > BigDecimal.ZERO && bid < BigDecimal(100) &&
-                    (peakBid == null || bid > peakBid)) peakBid = bid
+                    (p == null || bid > p)) peakBid = bid
                 if (sellDue(bid)) {
                     // Low tracking starts at the sell signal: quotes
                     // while the sell accounts still count toward low.
+                    val ls = lowSinceSellSignal
                     if (ask > BigDecimal.ZERO && ask < BigDecimal(100) &&
-                        (lowSinceSellSignal == null || ask < lowSinceSellSignal))
+                        (ls == null || ask < ls))
                         lowSinceSellSignal = ask
                     return Signal.SELL
                 }
                 return Signal.NONE
             }
             if (awaitingFill) {
+                val pf = peakBeforeFill
                 if (bid > BigDecimal.ZERO && bid < BigDecimal(100) &&
-                    (peakBeforeFill == null || bid > peakBeforeFill)) peakBeforeFill = bid
+                    (pf == null || bid > pf)) peakBeforeFill = bid
                 return Signal.NONE
             }
             if (!everBought) {
@@ -179,8 +184,9 @@ internal object KalshiDeadZoneStrategy {
                 return Signal.NONE
             }
             // Reverse flat: track low ask since sell.
+            val curLow = lowAsk
             if (ask > BigDecimal.ZERO && ask < BigDecimal(100) &&
-                (lowAsk == null || ask < lowAsk)) lowAsk = ask
+                (curLow == null || ask < curLow)) lowAsk = ask
             val low = lowAsk ?: return Signal.NONE
             val cross40 = pAsk != null && pAsk < BUY && ask >= BUY
             if (ask < CAP && (ask >= low + REVERSE || cross40)) {
