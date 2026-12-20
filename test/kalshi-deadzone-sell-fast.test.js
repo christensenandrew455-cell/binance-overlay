@@ -59,7 +59,7 @@ test("definite rejection vs unknown outcome",async()=>{
 });
 test("invalid arm params rejected definite",()=>{
   assert.throws(()=>arm({qty:"0.00"}),/SELL_ARM_PARAMS/);
-  assert.throws(()=>arm({qty:"101.00"}),/SELL_ARM_PARAMS/);
+  assert.throws(()=>arm({qty:"161.00"}),/SELL_ARM_PARAMS/);
   assert.throws(()=>arm({attempt:0}),/SELL_ARM_PARAMS/);
   assert.throws(()=>arm({side:"MAYBE"}),/SELL_ARM_PARAMS/);
 });

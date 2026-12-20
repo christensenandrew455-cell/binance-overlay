@@ -18,7 +18,7 @@ internal object KalshiDeadZoneStrategy {
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
     const val MIN_BUDGET_CENTS = 42L // 40c buy mark + 2c limit cushion, 1 contract
-    const val MAX_CONTRACTS = 100
+    const val MAX_CONTRACTS = 160
     val PERCENTS = listOf(1, 2, 5, 10)
     const val DEFAULT_PERCENT = 2
     val coins = setOf("BTC")

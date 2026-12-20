@@ -66,7 +66,7 @@ class KalshiDeadZoneStrategyTest {
     }
     @Test fun percentStake(){
         assertEquals(170L,KalshiDeadZoneStrategy.stake(8500,2))
-        assertEquals(9200L,KalshiDeadZoneStrategy.stake(10_000_000,10))
+        assertEquals(14720L,KalshiDeadZoneStrategy.stake(10_000_000,10))
         assertEquals(20L,KalshiDeadZoneStrategy.stake(1000,2))
         assertEquals(42L,KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
         assertEquals(0L,KalshiDeadZoneStrategy.stake(47,1))
@@ -102,7 +102,7 @@ class KalshiDeadZoneStrategyTest {
     }
     @Test fun stakeNonPositiveBalanceIsZeroNotThrow(){
         assertEquals(0L,KalshiDeadZoneStrategy.stake(0,2))
-        assertEquals(9200L,KalshiDeadZoneStrategy.stake(Long.MAX_VALUE,10))
+        assertEquals(14720L,KalshiDeadZoneStrategy.stake(Long.MAX_VALUE,10))
     }
     @Test fun noTradeAlertTimer(){
         val t=KalshiDeadZoneStrategy.NoTradeAlertTimer(0L)

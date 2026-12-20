@@ -88,21 +88,21 @@ test("exit-only bid does not require an opposite book",()=>{
  assert.equal(bookSample({no_dollars:[["0.52","19.89"]]}),null);
 });
 test("partial IOC exit retries only the actual remaining held quantity with a fresh bid",async()=>{
- const f=fake();f.setNextFill("100.00");
- const p=await enter({...base,wagerCents:6976,percent:10,kalshi:f.kalshi});
- assert.equal(p.receipt.requested,"100.00"); // MAX_CONTRACTS cap
- f.setPositions([{ticker,exchange_index:2,position_fp:"-100.00"}]);
+ const f=fake();f.setNextFill("160.00");
+ const p=await enter({...base,wagerCents:8000,percent:10,kalshi:f.kalshi});
+ assert.equal(p.receipt.requested,"160.00"); // MAX_CONTRACTS cap
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-160.00"}]);
  f.setNextFill("19.89");
  const q={...entry,...exitBookSample({no_dollars:[["0.35","19.89"]]},"NO"),observedAt:entryAt+60000};
  const first=await exit({kalshi:f.kalshi,position:p,quote:q,attempt:1,now:()=>q.observedAt+100});
  assert.equal(first.receipt.filled,"19.89");
- assert.equal(f.writes[1].count,"100.00");
- f.setPositions([{ticker,exchange_index:2,position_fp:"-80.11"}]);
- f.setNextFill("80.11");
+ assert.equal(f.writes[1].count,"160.00");
+ f.setPositions([{ticker,exchange_index:2,position_fp:"-140.11"}]);
+ f.setNextFill("140.11");
  const fresh={...q,...exitBookSample({no_dollars:[["0.34","80.11"]]},"NO"),observedAt:q.observedAt+3000};
  const second=await exit({kalshi:f.kalshi,position:p,quote:fresh,attempt:2,now:()=>fresh.observedAt+100});
- assert.equal(second.receipt.filled,"80.11");
- assert.equal(f.writes[2].count,"80.11");
+ assert.equal(second.receipt.filled,"140.11");
+ assert.equal(f.writes[2].count,"140.11");
  assert.equal(f.writes[1].price,"0.6800");
  assert.equal(f.writes[2].price,"0.6900");
  assert.equal(f.writes[2].reduce_only,true);
