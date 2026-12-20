@@ -78,7 +78,7 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(54,55)))
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(40,41)))
         s.onSold(BigDecimal(42))
-        assertEquals(BigDecimal(42),s.lowAsk)
+        assertEquals(BigDecimal(41),s.lowAsk) // ask41 seen while sell pending
     }
     @Test fun peakBeforeFillAndIdempotentFill(){
         val s=KalshiDeadZoneStrategy.State()
