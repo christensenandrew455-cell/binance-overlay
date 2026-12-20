@@ -157,3 +157,5 @@ test("chop buyback at 89 and trail sell at 94 settle (live 2026-12-20 409 wedge)
   {ticker,orderId:"buy-00000001",side:"YES"},now);
  a.equal(r.saleMicros,938000);a.equal(r.notionalMicros,890000);
 });
+
+// adaptive takeover rerun
