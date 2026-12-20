@@ -18,7 +18,7 @@ import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * On-phone Kalshi foreground trader, started after phone fingerprint unlock.
+ * On-phone Kalshi foreground trader, started after password START.
  * The Kalshi private key remains on the server, never imported to the APK.
  * No orders are submitted until account balance, risk and schedule checks pass.
  */

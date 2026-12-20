@@ -61,7 +61,7 @@ internal object KalshiLedgerRules {
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 8) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 9) {
     val traceDirectory=java.io.File(context.applicationContext.filesDir,"kalshi-live-traces")
     @Volatile var liveTrace:KalshiLivePriceTrace?=null
     private val zone = ZoneId.of("America/New_York")
@@ -114,8 +114,8 @@ internal class KalshiPhoneLedger(context: Context) :
             val saved=db.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
                 check(it.moveToFirst());Pair(it.getString(0),it.getLong(1))
             }
-            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=?,percent=? WHERE id=1",
-                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor,percent))
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=?,percent=?,session_started_ms=? WHERE id=1",
+                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor,percent,System.currentTimeMillis()))
             // Changing the session allocation must not clear the same-day cutoff.
             if(saved.first!=today||saved.second<=0L)setDayStake(db,today,balance)
             db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(balance,percent)))
@@ -142,7 +142,7 @@ internal class KalshiPhoneLedger(context: Context) :
         createDailySettings(db)
     }
     private fun createLiveSettings(db:SQLiteDatabase){
-        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT 2)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT 2,session_started_ms INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("INSERT OR IGNORE INTO live_settings(id,balance_cents,trail_cents) VALUES(1,?,?)",arrayOf(livePrefs.getLong("balanceCents",0L),livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)))
     }
     private fun createDailySettings(db:SQLiteDatabase){
@@ -244,6 +244,7 @@ internal class KalshiPhoneLedger(context: Context) :
         addColumnIfMissing(db,"daily_settings","paused","INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(db,"live_settings","session_anchor","INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(db,"live_settings","percent","INTEGER NOT NULL DEFAULT 2")
+        addColumnIfMissing(db,"live_settings","session_started_ms","INTEGER NOT NULL DEFAULT 0")
         if(old<7)db.execSQL("UPDATE daily_settings SET day='',opening_cents=0,paused=0 WHERE id=1")
     }
     private fun createFundingJournal(db:SQLiteDatabase){
@@ -943,10 +944,17 @@ internal class KalshiPhoneLedger(context: Context) :
     data class Today(val wins: Int, val losses: Int, val profit: Long, val loss: Long) {
         val net: Long get() = profit-loss
     }
+    /** Session counters (Andrew 2026-12-20): wins/losses/money persist
+     * across ET midnight for the whole START session instead of zeroing
+     * at midnight; the daily cutoff still resets at midnight. Falls back
+     * to the ET day when no session start is recorded. */
     @Synchronized fun today(): Today {
+        val started=runCatching{readableDatabase.rawQuery(
+            "SELECT session_started_ms FROM live_settings WHERE id=1",null)
+            .use{if(it.moveToFirst())it.getLong(0) else 0L}}.getOrDefault(0L)
         val date=KalshiServerClock.instant().atZone(zone).toLocalDate()
-        val from=date.atStartOfDay(zone).toInstant().toEpochMilli()
-        val to=date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val from=if(started>0L)started else date.atStartOfDay(zone).toInstant().toEpochMilli()
+        val to=Long.MAX_VALUE
         var w=0;var l=0;var pos=0L;var neg=0L
         readableDatabase.rawQuery(
             """SELECT pnl_cents FROM orders WHERE status='SETTLED' AND settled>=? AND settled<?

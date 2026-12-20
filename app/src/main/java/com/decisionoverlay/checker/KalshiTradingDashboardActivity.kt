@@ -23,8 +23,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.biometric.BiometricManager
-import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import java.math.BigDecimal
 import java.math.RoundingMode
@@ -49,7 +47,7 @@ internal fun canStartOrRecover(active:Boolean,locked:Boolean,reason:String,
     !active && ((!locked&&!uncertain)||hasPendingReview||hasRecoveryTarget||
         (locked&&KalshiLedgerRules.unlockableReviewReason(reason)&&!uncertain))
 
-/** Fingerprint-locked controls; the Kalshi private key stays in Vercel. */
+/** Password-gated START; the Kalshi private key stays in Vercel. */
 class KalshiTradingDashboardActivity:AppCompatActivity() {
     private val bg=Color.rgb(5,7,12)
     private val muted=Color.rgb(150,164,183)
@@ -57,8 +55,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private val green=Color.rgb(66,221,139)
     private val red=Color.rgb(239,94,106)
     private val handler=Handler(Looper.getMainLooper())
-    private var unlocked=false
-    private var prompting=false
+    private var unlocked=true // password only (Andrew 2026-12-20): no fingerprint anywhere
     private lateinit var root:LinearLayout
     private lateinit var state:TextView
     private lateinit var balance:TextView
@@ -139,8 +136,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         TradingNotifications.scheduleDailySummary(this)
         Thread({runCatching{TradingNotifications.maybeShowDailySummary(this,ledger)}},
             "KalshiDailySummaryCatchUp").start()
-        locked()
-        handler.postDelayed({if(!isFinishing) unlock()},350)
+        dashboard()
     }
     private fun dp(i:Int)=(i*resources.displayMetrics.density).toInt()
     private fun label(value:String,size:Float=16f,color:Int=white)=TextView(this).apply {
@@ -149,54 +145,6 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     }
     private fun button(value:String,onTap:()->Unit)=Button(this).apply {
         text=value;isAllCaps=false;setOnClickListener {onTap()}
-    }
-    private fun locked(message:String="Unlock Kalshi Trader with your fingerprint") {
-        unlocked=false
-        handler.removeCallbacks(refreshTimer)
-        handler.removeCallbacks(runtimeTimer)
-        root.removeAllViews()
-        root.gravity=Gravity.CENTER
-        root.addView(label("KALSHI",28f))
-        root.addView(label(message + "\nTap here to try fingerprint again",14f,muted)
-            .apply { setOnClickListener { unlock() } })
-    }
-    override fun onResume() {
-        super.onResume()
-        handler.postDelayed({if(!unlocked && !prompting && !isFinishing) unlock()},200)
-    }
-    private fun unlock(){
-        if(unlocked||prompting||isFinishing)return
-        authenticate(
-            onSuccess={unlocked=true;dashboard()},
-            onUnavailable={locked("Enroll a strong fingerprint in Android Settings.")},
-            onError={if(!unlocked)locked("Fingerprint required. Tap UNLOCK.")})
-    }
-    /** Fresh strong fingerprint. Required to open the dashboard AND again
-     * for every START, so an already-unlocked screen left open cannot
-     * start trading on password alone. */
-    private fun authenticate(onSuccess:()->Unit,onUnavailable:()->Unit,onError:()->Unit){
-        if(prompting||isFinishing||isDestroyed)return
-        if(BiometricManager.from(this).canAuthenticate(
-            BiometricManager.Authenticators.BIOMETRIC_STRONG)!=BiometricManager.BIOMETRIC_SUCCESS){
-            onUnavailable();return
-        }
-        prompting=true
-        BiometricPrompt(this,ContextCompat.getMainExecutor(this),
-            object:BiometricPrompt.AuthenticationCallback(){
-                override fun onAuthenticationSucceeded(result:BiometricPrompt.AuthenticationResult){
-                    super.onAuthenticationSucceeded(result)
-                    prompting=false
-                    if(!isFinishing&&!isDestroyed)onSuccess()
-                }
-                override fun onAuthenticationError(code:Int,message:CharSequence){
-                    super.onAuthenticationError(code,message)
-                    prompting=false;onError()
-                }
-            }).authenticate(BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Kalshi Trader")
-                .setSubtitle("Verify your fingerprint")
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                .setNegativeButtonText("Cancel").build())
     }
     private fun command(action:String){
         try {
@@ -220,14 +168,9 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             ledger.pendingFastReviews().isNotEmpty(),ledger.recoveryTargets().isNotEmpty())
     }
     private fun startDirect(){
-        if(!unlocked||isFinishing||authorizingStart||checkingBalance||KalshiPhoneTradingService.isWorkerRunning()||
+        if(isFinishing||authorizingStart||checkingBalance||KalshiPhoneTradingService.isWorkerRunning()||
             !canStartOrRecover())return
-        // Fingerprint + password for every START, in that order.
-        authenticate(
-            onSuccess={if(unlocked&&!authorizingStart&&
-                !KalshiPhoneTradingService.isWorkerRunning()&&canStartOrRecover())passwordDialog()},
-            onUnavailable={Toast.makeText(this,"Enroll a strong fingerprint in Android Settings.",Toast.LENGTH_LONG).show()},
-            onError={Toast.makeText(this,"Fingerprint required to start.",Toast.LENGTH_LONG).show()})
+        passwordDialog()
     }
     private fun passwordDialog(){
         val field=EditText(this).apply{
@@ -236,10 +179,17 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         }
         AlertDialog.Builder(this).setTitle("Trading password").setView(field)
             .setNegativeButton("Cancel",null).setPositiveButton("Continue"){_,_->
-                val password=field.text.toString();field.text.clear()
+                val password=<redacted>();field.text.clear()
                 if(password.isBlank())return@setPositiveButton
+                // Settings dialogs first, instantly (Andrew 2026-12-20):
+                // no network wait between password/custom/amount/percent/
+                // mode. Authorization + balance check run once, at the end.
                 authorizingStart=true
                 val request=++startRequestId
+                chooseBudget(password,request)
+            }.show()
+    }
+    private fun authorizeAndStart(password:String,request:Int,customCents:Long?,percent:Int,serverOnly:Boolean){
                 refresh()
                 Thread({
                     val api=KalshiPhoneApi(this)
@@ -310,12 +260,25 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                         funds
                     }
                     runOnUiThread{
-                        if(request!=startRequestId||isFinishing||isDestroyed||!unlocked){
+                        if(request!=startRequestId||isFinishing||isDestroyed){
                             if(!KalshiPhoneTradingService.isWorkerRunning())api.clearSession()
                             return@runOnUiThread
                         }
-                        if(attempt.isSuccess)chooseBudget(attempt.getOrThrow(),request)
-                        else{
+                        if(attempt.isSuccess){
+                            val funds=attempt.getOrThrow()
+                            val maximum=minOf(funds.cashCents,funds.equityCents)
+                            val cents=customCents?:maximum
+                            val saved=runCatching{require(maximum>0L&&cents in 1L..maximum);ledger.saveLiveSettings(cents,percent,serverOnly)}
+                            if(saved.isFailure){
+                                ledger.log("START_REJECTED","INVALID_BUDGET_OR_UNRESOLVED_POSITION maximumCents=$maximum chosenCents=$cents")
+                                cancelStart()
+                                Toast.makeText(this,"Cannot start: amount above verified funds "+money(maximum)+". Check the logs.",Toast.LENGTH_LONG).show()
+                            }else{
+                                authorizingStart=false
+                                command(KalshiPhoneTradingService.ACTION_START)
+                                refresh()
+                            }
+                        }else{
                             val safe=KalshiApiErrors.safeCode(attempt.exceptionOrNull()?.message)
                             ledger.log("START_AUTH_FAILED",safe)
                             cancelStart()
@@ -323,41 +286,24 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                         }
                     }
                 },"KalshiStartAuthorization").start()
-            }.show()
     }
-    private fun chooseBudget(funds:KalshiPhoneApi.Funds,request:Int){
-        val maximum=minOf(funds.cashCents,funds.equityCents)
-        if(maximum<=0L){ledger.log("START_REJECTED","NO_AVAILABLE_FUNDS");cancelStart();return}
-        fun startWith(cents:Long,percent:Int,serverOnly:Boolean){
-            if(request!=startRequestId||!authorizingStart||isFinishing||isDestroyed)return
-            val saved=runCatching{require(cents in 1L..maximum);ledger.saveLiveSettings(cents,percent,serverOnly)}
-            if(saved.isFailure){
-                ledger.log("START_REJECTED","INVALID_BUDGET_OR_UNRESOLVED_POSITION")
-                cancelStart()
-                Toast.makeText(this,"Cannot start. Check the logs.",Toast.LENGTH_LONG).show()
-                return
-            }
-            authorizingStart=false
-            command(KalshiPhoneTradingService.ACTION_START)
-            refresh()
-        }
-        fun chooseMode(cents:Long,percent:Int){
-            // Manual switch: Regular = phone watches for hit-20, server
-            // turns on at 35 (cheap usage). Server Only = server stream
-            // armed all market, detects hit-20 itself (more Vercel usage).
+    private fun chooseBudget(password:String,request:Int){
+        // Provisional only, for the dialog text; the real verified
+        // maximum is checked in authorizeAndStart before any trade.
+        val provisional=maxOf(ledger.liveBalance(),ledger.status().equity?:0L)
+        fun chooseMode(cents:Long?,percent:Int){
             val labels=arrayOf(
-                "Regular — phone watch + server at 35 (less server usage)",
-                "Server Only — just server watches everything (more server usage)")
+                "Regular \u2014 phone watch + server at 35 (less server usage)",
+                "Server Only \u2014 just server watches everything (more server usage)")
             var chosenMode=if(ledger.serverOnly())1 else 0
             AlertDialog.Builder(this).setTitle("Watch mode")
                 .setSingleChoiceItems(labels,chosenMode){_,which->chosenMode=which}
                 .setNegativeButton("Cancel"){_,_->cancelStart()}
                 .setOnCancelListener{cancelStart()}
-                .setPositiveButton("Start"){_,_->startWith(cents,percent,chosenMode==1)}
+                .setPositiveButton("Start"){_,_->authorizeAndStart(password,request,cents,percent,chosenMode==1)}
                 .show()
         }
-        fun launchBudget(cents:Long){
-            // Every START asks percent, full or custom; 2% pre-selected.
+        fun launchBudget(cents:Long?){
             val labels=KalshiDeadZoneStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
             var chosen=KalshiDeadZoneStrategy.PERCENTS.indexOf(KalshiDeadZoneStrategy.DEFAULT_PERCENT)
             AlertDialog.Builder(this).setTitle("Percent of balance per trade")
@@ -368,7 +314,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 .show()
         }
         AlertDialog.Builder(this).setTitle("Trading balance")
-            .setMessage("Full: ${money(maximum)} in verified spendable funds. Custom: choose an amount below that balance.")
+            .setMessage(if(provisional>0L)"Full: all verified spendable funds (last known "+money(provisional)+"). Custom: choose an amount below that balance."
+                        else "Full: all verified spendable funds. Custom: choose an amount below that balance.")
             .setNegativeButton("Cancel"){_,_->cancelStart()}
             .setNeutralButton("Custom"){_,_->
                 val amount=EditText(this).apply{
@@ -377,18 +324,18 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 }
                 val dialog=AlertDialog.Builder(this).setTitle("Custom trading balance")
                     .setView(amount).setNegativeButton("Cancel"){_,_->cancelStart()}
-                    .setPositiveButton("Start",null).create()
+                    .setPositiveButton("Next",null).create()
                 dialog.setOnCancelListener{cancelStart()}
                 dialog.setOnShowListener{
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
                         val cents=runCatching{amount.text.toString().toBigDecimal().movePointRight(2).longValueExact()}.getOrNull()
-                        if(cents==null||cents<=0||cents>=maximum){amount.error="Enter an amount below ${money(maximum)}";return@setOnClickListener}
+                        if(cents==null||cents<=0){amount.error="Enter an amount above $0";return@setOnClickListener}
                         dialog.dismiss();launchBudget(cents)
                     }
                 }
                 dialog.show()
             }
-            .setPositiveButton("Full"){_,_->launchBudget(maximum)}
+            .setPositiveButton("Full"){_,_->launchBudget(null)}
             .setOnCancelListener{cancelStart()}.show()
     }
     private fun refreshKalshi(showToast:Boolean=true) {
@@ -522,8 +469,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         row.addView(stopButton,LinearLayout.LayoutParams(0,dp(54),1f))
         content.addView(row)
         counts=label("WINS —     LOSSES —",18f).also{content.addView(it)}
-        gainLabel=label("MONEY WON TODAY —",16f,green).also{content.addView(it)}
-        lossLabel=label("MONEY LOST TODAY —",16f,red).also{content.addView(it)}
+        gainLabel=label("MONEY WON THIS SESSION —",16f,green).also{content.addView(it)}
+        lossLabel=label("MONEY LOST THIS SESSION —",16f,red).also{content.addView(it)}
         content.addView(label("LOGS",17f))
         content.addView(button("COPY LOGS"){copyLogs()})
         exportStatusLabel=label(exportStatus,12f,muted).also{content.addView(it)}
@@ -558,7 +505,6 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             s.active&&KalshiPhoneApi.inRateLimitCooldown()->"API COOLDOWN"
             s.active&&!worker->"WORKER NOT RUNNING"
             s.active&&s.reason!="TRADING_ACTIVE"->s.reason
-            s.active&&System.currentTimeMillis()-s.updated>=90_000L->"BALANCE STALE · CHECK LOGS"
             s.active->""
             checkingBalance->"VERIFYING BALANCE"
             else->s.reason
@@ -578,8 +524,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         stopButton.isEnabled=true
         val t=ledger.today()
         counts.text="WINS ${t.wins}       LOSSES ${t.losses}"
-        gainLabel.text="MONEY WON TODAY  "+money(t.profit)
-        lossLabel.text="MONEY LOST TODAY  "+money(t.loss)
+        gainLabel.text="MONEY WON THIS SESSION  "+money(t.profit)
+        lossLabel.text="MONEY LOST THIS SESSION  "+money(t.loss)
         logs.text=ledger.recentEvents()
     }
     override fun onDestroy(){

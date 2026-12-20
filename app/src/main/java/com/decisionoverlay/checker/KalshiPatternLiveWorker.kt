@@ -1694,7 +1694,7 @@ internal class KalshiPatternLiveWorker(
                     // Midnight resets the daily cutoff, not the last verified account balance.
                     if(!balanceRefreshNeeded)wager=ledger.status().wager.takeIf{it>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}
                     if(active())ledger.pendingAccounting("TRADING_ACTIVE")
-                    ledger.log("DAILY_RESET","Eastern day=${KalshiDeadZoneStrategy.day()} openingBalanceCents=${ledger.liveBalance()}")
+                    ledger.log("DAILY_RESET","Eastern day=${KalshiDeadZoneStrategy.day(Instant.ofEpochMilli(now))} openingBalanceCents=${ledger.liveBalance()}; daily cutoff reset, session counters kept")
                 }
                 if(!exposure()&&ledger.dailyProfitReached()&&active())ledger.pendingAccounting(ledger.dailyCutoffReason()?:"DAILY_CUTOFF")
                 maintainLiveStream(now)
