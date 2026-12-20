@@ -468,6 +468,14 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(q.compareTo(receipt.filled)>=0 && q<=BigDecimal(1000) && n>=0 && f>=0)
         return PatternFill(q,n,f)
     }
+    data class AdoptedPosition(val side:String,val cycle:Int,val receipt:PatternReceipt)
+    fun patternAdoptPosition(ticker:String):AdoptedPosition {
+        require(Regex("^KXBTC15M-[A-Za-z0-9-]+$").matches(ticker))
+        val j=call(JSONObject().put("action","pattern_adopt_position").put("ticker",ticker))
+        require(j.getString("ticker")==ticker)
+        val side=j.getString("side");require(side in setOf("YES","NO"))
+        return AdoptedPosition(side,j.getInt("cycle").coerceIn(1,1000),patternReceipt(j))
+    }
     fun patternOpenPositions():List<Pair<String,BigDecimal>> {
         val j=call(JSONObject().put("action","pattern_open_position"))
         val a=j.getJSONArray("positions");val out=mutableListOf<Pair<String,BigDecimal>>()

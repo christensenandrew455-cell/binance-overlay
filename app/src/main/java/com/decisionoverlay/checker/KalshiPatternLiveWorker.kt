@@ -691,6 +691,39 @@ internal class KalshiPatternLiveWorker(
         ledger.log("DEADZONE_ZERO_FILL_RECHECK","order=${receipt.orderId} first=0 recheck=${second?.quantity}")
         return second
     }
+    /** Adopt a real open position whose buy receipt frame was lost
+     * (live 2026-12-20 14:30: server buy filled, phone closed the armed
+     * stream mid-submit, ledger flat, -5 NO stood down to settlement).
+     * Server rebuilds the signed receipt from the filled order; record
+     * it like a normal fill and arm the sell. False = keep standdown. */
+    private fun adoptExtraPosition(ticker:String):Boolean{
+        val m=markets[ticker]?:fastMarket?.takeIf{it.ticker==ticker}?:return false
+        val dz=dzMarkets[ticker]?:return false
+        if(position!=null||pendingEntry!=null||pendingExit!=null)return false
+        val adopted=runCatching{api.patternAdoptPosition(ticker)}.getOrElse{
+            ledger.log("DEADZONE_ADOPT_FAILED","market=$ticker reason=${errorCode(it)}");return false}
+        if(dz.receipt?.orderId==adopted.receipt.orderId){
+            ledger.log("DEADZONE_ADOPT_FAILED","market=$ticker order already recorded; keeping standdown");return false}
+        return runCatching{
+            val rule=KalshiPatternCatalog.Rule(KalshiDeadZoneStrategy.RULE_ID,adopted.side=="NO",20,40,0,15,adopted.side,0,24,0,0,0,KalshiDeadZoneStrategy.coins)
+            if(!dz.claimed){check(ledger.claimFastMarket(ticker)){"ADOPT_CLAIM_BLOCKED"};dz.claimed=true}
+            ledger.deadZoneFastOutcome(ticker,adopted.side)
+            ledger.patternReceiptRecorded(ticker,adopted.receipt)
+            dz.cycle=adopted.cycle;dz.receipt=adopted.receipt
+            dz.totalBought+=adopted.receipt.filled;dz.attempt=0;dz.rejectedAttempts=0;dz.unknownOrder=false;noteFill()
+            dz.state.seedSide(adopted.side)
+            dz.state.onBuyFilled(java.math.BigDecimal(40),KalshiServerClock.nowMs())
+            pendingEntry=PendingEntry(m,rule,adopted.receipt)
+            ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
+            autoSellDeadlineMs=KalshiServerClock.nowMs()+2500L
+            if(armSuppressedTicker==ticker)armSuppressedTicker=null
+            ledger.log("DEADZONE_POSITION_ADOPTED","market=$ticker side=${adopted.side} qty=${adopted.receipt.filled} cycle=${adopted.cycle} order=${adopted.receipt.orderId}; sell arm next stream")
+            plainNotify("adopted:$ticker","Position recovered",
+                "Found a filled buy the app had not recorded — it is adopted now and the sell trigger is armed.")
+            recoverAccounting(KalshiServerClock.nowMs())
+            true
+        }.getOrElse{ledger.log("DEADZONE_ADOPT_FAILED","market=$ticker reason=${errorCode(it)}");false}
+    }
     private fun drainFastEvents(){
         while(true){val e=fastEvents.poll()?:return;handleFastEvent(e)}
     }
@@ -777,6 +810,7 @@ internal class KalshiPatternLiveWorker(
                         ledger.log("DEADZONE_POSITION_RECHECK","market=$ticker recheck=$rechecks open=$open")
                     }
                     when{
+                        fillsExcess&&adoptExtraPosition(ticker)->Unit
                         fillsExcess->{dzMarkets[ticker]?.unknownOrder=true
                             ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker unmatched buy fill on last order while ledger flat; no new buys this market, held to settlement")
                             plainNotify("extra-position:$ticker","Extra position found",
@@ -785,6 +819,7 @@ internal class KalshiPatternLiveWorker(
                             ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker no real position after $rechecks recheck(s); stale read after sell cleared, re-arm after backoff")}
                         open==null->
                             ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker check failed; standing down this market, no missed-buy alert")
+                        open!=null&&adoptExtraPosition(ticker)->Unit
                         else->{dzMarkets[ticker]?.unknownOrder=true
                             ledger.log("DEADZONE_POSITION_RECONCILE","market=$ticker real position $open persisted through $rechecks recheck(s) while ledger flat; no new buys this market, held to settlement")
                             plainNotify("extra-position:$ticker","Extra position found",

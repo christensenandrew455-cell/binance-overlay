@@ -518,6 +518,18 @@ module.exports=async function handler(req,res){
       return res.status(200).json({positions:positions.map(x=>({ticker:x.ticker,
         quantity:String(x.position_fp),exchangeIndex:x.exchange_index??null}))});
     }
+    if(action==="pattern_adopt_position"){
+      authenticate(req);
+      if(!patternExecutionEnabled())return reject(res,409,"PATTERN_EXECUTION_DISABLED");
+      // Read-only adoption of a filled buy whose receipt frame was lost:
+      // returns a signed receipt for the real open position so the phone
+      // can record it and arm the sell instead of standing down.
+      const {adoptLivePosition}=require("../lib/kalshi-fast-claim-review");
+      const adopted=await adoptLivePosition(kalshi,body.ticker);
+      return res.status(200).json({ticker:adopted.ticker,side:adopted.side,cycle:adopted.cycle,
+        quantity:adopted.quantity,receipt:adopted.record.receipt,limitUnits:adopted.record.limitUnits,
+        token:patternProof(req,"receipt",adopted.record)});
+    }
     if(action==="pattern_review_fast_claim"){
       authenticate(req);
       // Read-only recovery of a prior lost arm. Never place a trade or infer a fill.

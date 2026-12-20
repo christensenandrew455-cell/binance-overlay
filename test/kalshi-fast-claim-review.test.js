@@ -47,3 +47,26 @@ test("dead-zone review rejects unresolved, duplicate, and mixed-side orders",asy
  const other={ticker,client_order_id:"f".repeat(32),status:"executed",remaining_count_fp:"0.00",fill_count_fp:"1.00",order_id:"other-123",book_side:"bid"};
  assert.equal((await reviewFastClaim(fake([other]),ticker,now)).state,"NO_FILL");
 });
+const {adoptLivePosition}=require("../lib/kalshi-fast-claim-review");
+function fakeLive(orders,positions){
+ return async(method,path)=>{
+  assert.equal(method,"GET");
+  if(path.startsWith("/markets/"))return {market:{ticker,close_time:new Date(close).toISOString(),status:"active",exchange_index:0}};
+  if(path.startsWith("/portfolio/orders?"))return {orders,cursor:""};
+  if(path.startsWith("/portfolio/positions?"))return {market_positions:positions,cursor:""};
+  throw Error("unexpected "+path);
+ };
+}
+test("adopt live lost-receipt position rebuilds signed receipt record",async()=>{
+ const o={...dzOrder(1,"5.00","ask"),yes_price_dollars:"0.5800"};
+ const r=await adoptLivePosition(fakeLive([o],[{ticker,position_fp:"-5.00",exchange_index:0}]),ticker,close-120000);
+ assert.equal(r.side,"NO");assert.equal(r.cycle,1);assert.equal(r.quantity,"5.00");
+ assert.equal(r.record.receipt.orderId,"dz-order-1");
+ assert.equal(r.record.order.reduce_only,false);
+ assert.equal(r.record.rule.side,"NO");
+});
+test("adopt refuses qty mismatch or extra positions",async()=>{
+ const o={...dzOrder(1,"5.00","ask"),yes_price_dollars:"0.5800"};
+ await assert.rejects(adoptLivePosition(fakeLive([o],[{ticker,position_fp:"-2.00",exchange_index:0}]),ticker,close-120000),/ADOPT_POSITION_MISMATCH/);
+ await assert.rejects(adoptLivePosition(fakeLive([o],[{ticker,position_fp:"-5.00",exchange_index:0},{ticker:"KXBTC15M-OTHER",position_fp:"1.00",exchange_index:0}]),ticker,close-120000),/ADOPT_NO_POSITION/);
+});
