@@ -61,18 +61,13 @@ internal object KalshiLedgerRules {
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 9) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 8) {
     val traceDirectory=java.io.File(context.applicationContext.filesDir,"kalshi-live-traces")
     @Volatile var liveTrace:KalshiLivePriceTrace?=null
     private val zone = ZoneId.of("America/New_York")
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
     @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
     @Synchronized fun selectedPercent():Int=readableDatabase.rawQuery("SELECT percent FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)}
-    /** Manual watch-mode switch (Andrew 2026-12-18): false=Regular
-     * (phone watches, server on at 35), true=Server Only (server stream
-     * armed all market, detects hit-20 itself). Persisted preference,
-     * default Regular, survives STOP so the switch stays where he left it. */
-    fun serverOnly():Boolean=livePrefs.getBoolean("serverOnly",false)
     /** STOP reset, always: percent/anchor/wager forgotten; next START asks
      * full/custom + percent fresh (2% pre-selected). If a position is still
      * unresolved its pattern_orders record AND balance_cents are kept so
@@ -101,7 +96,7 @@ internal class KalshiPhoneLedger(context: Context) :
             log("STOP_POSITION_LEFT_OPEN","market=${t.ticker} side=${t.side} status=${t.status} remaining=${t.remaining} paidMicros=${t.paidMicros} feesMicros=${t.feeMicros} returnedMicros=${t.returnedMicros}; no further orders; settles on Kalshi on its own; reconcile at next START")
         if(fundingPending()!=null)log("STOP_FUNDING_LEFT_PENDING","funding transfer record kept; reconcile at next START; no new orders")
     }
-    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiDeadZoneStrategy.DEFAULT_PERCENT,serverOnly:Boolean=serverOnly()){
+    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiDeadZoneStrategy.DEFAULT_PERCENT){
         require(percent in KalshiDeadZoneStrategy.PERCENTS)
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
         require(balance in 1L..9_007_199_254_740_991L)
@@ -110,19 +105,18 @@ internal class KalshiPhoneLedger(context: Context) :
         try{
             val previous=liveBalance()
             val anchor=sessionAnchor()
-            val today=KalshiDeadZoneStrategy.day()
+            val today=KalshiDeadZoneStrategy.day(KalshiServerClock.instant())
             val saved=db.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
                 check(it.moveToFirst());Pair(it.getString(0),it.getLong(1))
             }
-            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=?,percent=?,session_started_ms=? WHERE id=1",
-                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor,percent,System.currentTimeMillis()))
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=?,percent=? WHERE id=1",
+                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor,percent))
             // Changing the session allocation must not clear the same-day cutoff.
             if(saved.first!=today||saved.second<=0L)setDayStake(db,today,balance)
             db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(balance,percent)))
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
-        livePrefs.edit().putBoolean("serverOnly",serverOnly).apply()
-        log("SESSION_BUDGET","selectedCents=$balance percent=$percent mode=${if(serverOnly)"SERVER_ONLY" else "REGULAR"} nextStakeCents=${KalshiDeadZoneStrategy.stake(balance,percent)}")
+        log("SESSION_BUDGET","selectedCents=$balance percent=$percent mode=ADAPTIVE nextStakeCents=${KalshiDeadZoneStrategy.stake(balance,percent)}")
     }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
@@ -142,7 +136,7 @@ internal class KalshiPhoneLedger(context: Context) :
         createDailySettings(db)
     }
     private fun createLiveSettings(db:SQLiteDatabase){
-        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT 2,session_started_ms INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT 2)")
         db.execSQL("INSERT OR IGNORE INTO live_settings(id,balance_cents,trail_cents) VALUES(1,?,?)",arrayOf(livePrefs.getLong("balanceCents",0L),livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)))
     }
     private fun createDailySettings(db:SQLiteDatabase){
@@ -153,9 +147,9 @@ internal class KalshiPhoneLedger(context: Context) :
         db.execSQL("UPDATE daily_settings SET day=?,opening_cents=?,paused=0 WHERE id=1",arrayOf(day,opening))
         db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(opening,selectedPercent())))
     }
-    @Synchronized fun dailyStake(now:Instant=Instant.now()):Long =
+    @Synchronized fun dailyStake(now:Instant=KalshiServerClock.instant()):Long =
         KalshiDeadZoneStrategy.stake(liveBalance(),selectedPercent())
-    @Synchronized fun refreshDailyStake(now:Instant=Instant.now()):Boolean {
+    @Synchronized fun refreshDailyStake(now:Instant=KalshiServerClock.instant()):Boolean {
         val today=KalshiDeadZoneStrategy.day(now)
         val db=writableDatabase
         db.beginTransaction()
@@ -168,11 +162,11 @@ internal class KalshiPhoneLedger(context: Context) :
         }finally{db.endTransaction()}
     }
     @Synchronized fun sessionAnchor():Long=readableDatabase.rawQuery("SELECT session_anchor FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-    @Synchronized fun dailyProfitReached(now:Instant=Instant.now()):Boolean =
+    @Synchronized fun dailyProfitReached(now:Instant=KalshiServerClock.instant()):Boolean =
         readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());it.getString(0)==KalshiDeadZoneStrategy.day(now)&&it.getInt(1)!=0
         }
-    @Synchronized fun dailyCutoffReason(now:Instant=Instant.now()):String? {
+    @Synchronized fun dailyCutoffReason(now:Instant=KalshiServerClock.instant()):String? {
         val today=KalshiDeadZoneStrategy.day(now)
         val row=readableDatabase.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
@@ -193,7 +187,7 @@ internal class KalshiPhoneLedger(context: Context) :
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long,settledAt:Long=System.currentTimeMillis()){
         if(!KalshiLedgerRules.appliesToLiveBalance(ruleId))return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-        val now=Instant.now()
+        val now=KalshiServerClock.instant()
         val day=KalshiDeadZoneStrategy.day(now)
         val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
@@ -244,7 +238,6 @@ internal class KalshiPhoneLedger(context: Context) :
         addColumnIfMissing(db,"daily_settings","paused","INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(db,"live_settings","session_anchor","INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(db,"live_settings","percent","INTEGER NOT NULL DEFAULT 2")
-        addColumnIfMissing(db,"live_settings","session_started_ms","INTEGER NOT NULL DEFAULT 0")
         if(old<7)db.execSQL("UPDATE daily_settings SET day='',opening_cents=0,paused=0 WHERE id=1")
     }
     private fun createFundingJournal(db:SQLiteDatabase){
@@ -944,11 +937,8 @@ internal class KalshiPhoneLedger(context: Context) :
     data class Today(val wins: Int, val losses: Int, val profit: Long, val loss: Long) {
         val net: Long get() = profit-loss
     }
-    /** Daily counters reset at actual ET midnight by the phone clock
-     * (Andrew 2026-12-20: keep the reset, fix it firing at 23:59 phone
-     * time because the server clock runs ~55s ahead of the phone). */
     @Synchronized fun today(): Today {
-        val date=java.time.Instant.now().atZone(zone).toLocalDate()
+        val date=KalshiServerClock.instant().atZone(zone).toLocalDate()
         val from=date.atStartOfDay(zone).toInstant().toEpochMilli()
         val to=date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
         var w=0;var l=0;var pos=0L;var neg=0L

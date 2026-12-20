@@ -96,15 +96,15 @@ test("NO side buy/sell aggregates with inverted yes prices",async()=>{
  a.equal(r.notionalMicros,800000);a.equal(r.saleMicros,800000);
 });
 
-test("external filled order, sell above 40, duplicate fill, fee mismatch all refuse",async()=>{
+test("external filled order, buy above 92, duplicate fill, fee mismatch all refuse",async()=>{
  const buy=order("entry",1,{id:"buy-00000001",qty:"2.00",limit:"0.4200"});
  const buyFill=fill("f1","buy-00000001",{qty:"2.00",price:"0.4000"});
  const ext={...order("entry",9,{id:"ext-00000001",qty:"1.00",limit:"0.4200"}),client_order_id:"manual-order"};
  await a.rejects(recoverDeadZone(fake({orders:[buy,ext],fills:[buyFill]}),
   {ticker,orderId:"buy-00000001",side:"YES"},now),/DEADZONE_EXTERNAL_ORDER/);
- const sell41=order("exit",1,{id:"sell-0000001",qty:"2.00",limit:"0.4100"});
- await a.rejects(recoverDeadZone(fake({orders:[buy,sell41],
-  fills:[buyFill,fill("f2","sell-0000001",{qty:"2.00",price:"0.4100",buy:false})]}),
+ const buy93=order("entry",2,{id:"buy-00000002",qty:"1.00",limit:"0.9300"});
+ await a.rejects(recoverDeadZone(fake({orders:[buy,buy93],
+  fills:[buyFill,fill("f2","buy-00000002",{qty:"1.00",price:"0.9300"})]}),
   {ticker,orderId:"buy-00000001",side:"YES"},now),/DEADZONE_ORDER_LIMIT_MISMATCH/);
  await a.rejects(recoverDeadZone(fake({orders:[buy],
   fills:[fill("f1","buy-00000001",{qty:"1.00",price:"0.4000"}),
@@ -144,4 +144,16 @@ test("fast-exit attempt 21+ is own order (audit 2026-12-19)",async()=>{
  const r=await recoverDeadZone(fake({orders,fills,result:"no"}),
   {ticker,orderId:"buy-00000001",side:"YES"},now);
  a.equal(r.exitQuantity,"1.00");
+});
+
+test("chop buyback at 89 and trail sell at 94 settle (live 2026-12-20 409 wedge)",async()=>{
+ const orders=[
+  order("entry",1,{id:"buy-00000001",qty:"1.00",limit:"0.9100"}),
+  order("exit",1,{id:"sell-0000001",qty:"1.00",limit:"0.9100"})];
+ const fills=[
+  fill("f1","buy-00000001",{qty:"1.00",price:"0.8900"}),
+  fill("f2","sell-0000001",{qty:"1.00",price:"0.9380",buy:false})];
+ const r=await recoverDeadZone(fake({orders,fills,result:"no"}),
+  {ticker,orderId:"buy-00000001",side:"YES"},now);
+ a.equal(r.saleMicros,938000);a.equal(r.notionalMicros,890000);
 });
