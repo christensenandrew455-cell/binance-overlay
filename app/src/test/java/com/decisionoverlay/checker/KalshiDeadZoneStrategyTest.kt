@@ -90,14 +90,15 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(53,54)))
     }
     @Test fun noFillReverseResetsLow(){
-        val s=holding()
-        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(35,36)))
-        s.onSold(BigDecimal(36))
-        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(38,39)))
-        s.onBuyNoFill(BigDecimal(39))
-        assertEquals(BigDecimal(39),s.lowAsk)
-        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(40,41)))
-        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(41,42)))
+        val s=holding();s.observe(q(60,61))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(55,56)))
+        s.onSold(BigDecimal(56))
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(50,51)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(53,54)))
+        s.onBuyNoFill(BigDecimal(54))
+        assertEquals(BigDecimal(54),s.lowAsk)
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(55,56))) // needs 57
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(56,57)))
     }
     @Test fun stakeNonPositiveBalanceIsZeroNotThrow(){
         assertEquals(0L,KalshiDeadZoneStrategy.stake(0,2))
