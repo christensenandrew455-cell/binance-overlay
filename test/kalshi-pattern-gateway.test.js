@@ -69,16 +69,16 @@ test("blocked or stale entries do not submit",async()=>{
  await assert.rejects(enter({...base,kalshi:f.kalshi}),/OPEN_POSITION_EXISTS/);
  assert.equal(f.writes.length,0);
 });
-test("no exit may open an opposing or oversized position, or sell above 40c",async()=>{
+test("no exit may open an opposing or oversized position; trail sell above 40c allowed",async()=>{
  const f=fake();const p=await enter({...base,kalshi:f.kalshi});
  f.setPositions([{ticker,exchange_index:2,position_fp:"2.00"}]);
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:1,now:()=>exitQuote.observedAt+100}),/PATTERN_POSITION_MISMATCH/);
  f.setPositions([{ticker,exchange_index:2,position_fp:"-3.00"}]);
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:1,now:()=>exitQuote.observedAt+100}),/PATTERN_POSITION_MISMATCH/);
  f.setPositions([{ticker,exchange_index:2,position_fp:"-2.00"}]);
- const above={...exitQuote,yesBid:5300,yesAsk:5500}; // NO bid 4500, guard line: no sell
- await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:above,attempt:1,now:()=>above.observedAt+100}),/DEADZONE_SELL_ABOVE_40/);
- assert.equal(f.writes.length,1);
+ const above={...exitQuote,yesBid:5300,yesAsk:5500}; // NO bid 4500: reverse trail sell above 40
+ const sale=await exit({kalshi:f.kalshi,position:p,quote:above,attempt:1,now:()=>above.observedAt+100});
+ assert.equal(sale.receipt.filled,"2.00");assert.equal(f.writes.length,2);
 });
 
 test("exit-only bid does not require an opposite book",()=>{
@@ -245,22 +245,22 @@ test("dead-zone book fetch begins while funds are pending and the exact cap rema
  assert.equal(books,1);assert.equal(result.limitUnits,4200);assert.equal(f.writes.length,1);
 });
 
-test("dead-zone sell re-checks live bid: bounce above 40c after quote cannot fill above 40c",async()=>{
+test("reverse sell re-checks live bid exists; bounce above 40c still sells (trail)",async()=>{
  const f=fake();const p=await enter({...base,kalshi:f.kalshi});
  f.setPositions([{ticker,exchange_index:2,position_fp:"-2.00"}]);
- // Signed quote NO bid 3500, but live book NO bid is now 4500 (guard line).
+ // Signed quote NO bid 3500, live book NO bid 4500: trail sell fills.
  f.setBook({yes_dollars:[["0.54","200.00"]],no_dollars:[["0.45","200.00"]]});
- await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:1,now:()=>exitQuote.observedAt+100}),/DEADZONE_SELL_ABOVE_40/);
- assert.equal(f.writes.length,1); // only the buy
+ const bounce=await exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:1,now:()=>exitQuote.observedAt+100});
+ assert.equal(bounce.receipt.filled,"2.00");assert.equal(f.writes.length,2);
  // Live bid gone entirely: no sell either.
  f.setBook({yes_dollars:[["0.64","200.00"]],no_dollars:[]});
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:2,now:()=>exitQuote.observedAt+100}),/PATTERN_EXIT_NO_BID/);
- assert.equal(f.writes.length,1);
- // Live bid back at/below 40c sells with bid-3c floor, reduce-only.
+ assert.equal(f.writes.length,2);
+ // Live bid back sells with bid-3c floor, reduce-only.
  f.setBook({yes_dollars:[["0.59","200.00"]],no_dollars:[["0.40","200.00"]]});
  const sale=await exit({kalshi:f.kalshi,position:p,quote:exitQuote,attempt:3,now:()=>exitQuote.observedAt+100});
  assert.equal(sale.receipt.filled,"2.00");
- assert.equal(f.writes[1].price,"0.6800");assert.equal(f.writes[1].reduce_only,true);
+ assert.equal(f.writes[2].price,"0.6800");assert.equal(f.writes[2].reduce_only,true);
 });
 test("order transport failure is uncertain, definite rejection stays definite",async()=>{
  const f=fake();

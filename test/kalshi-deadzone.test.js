@@ -6,7 +6,7 @@ test("hit 20 then cross up 40 evidence, percent stake",()=>{
  const hitPrior=q(2400,2500,close-800000),hit=q(1900,2000,close-799000),
   prior=q(3800,3900,close-700000),entry=q(3900,4000,close-699000);
  assert.deepEqual(s.evidence(hitPrior,hit,prior,entry,{id:95,mirrored:false,markUnits:4000,cycle:1,percent:2}),
-  {id:95,mirrored:false,side:"YES",limitUnits:4000,markUnits:4000,cycle:1,percent:2});
+  {id:95,mirrored:false,side:"YES",mode:"initial",triggerUnits:4000,limitUnits:4000,markUnits:4000,cycle:1,percent:2});
  assert.equal(s.evidence(hitPrior,hit,prior,entry,{id:94,mirrored:false,markUnits:4000,cycle:1,percent:2}),null);
  assert.equal(s.evidence(hitPrior,hit,prior,q(4300,4400,close-699000),{id:95,mirrored:false,markUnits:4000,cycle:1,percent:2}),null);
  assert.equal(s.stake(8500,2),170);assert.equal(s.stake(8500,10),850);
@@ -27,7 +27,7 @@ test("live 2026-12-17 regression: NO hit/cross pairs in same millisecond",()=>{
   prior=nq(3800,t+90000,500),entry=nq(4100,t+90000,501);
  assert.deepEqual(
   s.evidence(hitPrior,hit,prior,entry,{id:95,mirrored:true,markUnits:4000,cycle:1,percent:2}),
-  {id:95,mirrored:true,side:"NO",limitUnits:4000,markUnits:4000,cycle:1,percent:2});
+  {id:95,mirrored:true,side:"NO",mode:"initial",triggerUnits:4000,limitUnits:4000,markUnits:4000,cycle:1,percent:2});
  // Same-ms without streamSeq (across rotations) also orders by non-decreasing time.
  const strip=q=>{const{streamId,streamSeq,...rest}=q;return rest;};
  assert.ok(s.evidence(strip(hitPrior),strip(hit),strip(prior),strip(entry),
@@ -67,4 +67,25 @@ test("sentinel ask, out-of-window hit and any 45c mark are rejected",()=>{
  // Old rule ids stay rejected with a specific reason.
  for(const id of [91,94,1,0])assert.deepEqual(
   s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,id}),{reason:"RULE"});
+});
+
+test("reverse buyback evidence: low+3 trigger, 90c cap, NO orientation",()=>{
+ const hitPrior=q(2400,2500,close-800000),hit=q(1900,2000,close-799000);
+ // YES low ask 5000, entry 5300 = low+3
+ const low=q(4900,5000,close-600000),entry=q(5200,5300,close-599000);
+ assert.deepEqual(s.evidence(hitPrior,hit,low,entry,
+  {id:95,mirrored:false,markUnits:5300,cycle:2,percent:2,mode:"reverse"}),
+  {id:95,mirrored:false,side:"YES",mode:"reverse",triggerUnits:5300,limitUnits:5300,markUnits:5300,cycle:2,percent:2});
+ // Entry at/above 90 cap rejected even past trigger.
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,low,q(8900,9000,close-599000),
+  {id:95,mirrored:false,markUnits:5300,cycle:2,percent:2,mode:"reverse"}),{reason:"REVERSE_BUY"});
+ // Entry below low+3 rejected.
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,low,q(5100,5200,close-599000),
+  {id:95,mirrored:false,markUnits:5300,cycle:2,percent:2,mode:"reverse"}),{reason:"REVERSE_BUY"});
+ // NO side: NO ask=10000-yesBid; low NO 3000 (yesBid7000), entry NO 3300 (yesBid6700)
+ const nHitPrior=q(7400,7500,close-800000),nHit=q(8000,8100,close-799000);
+ const nLow=q(7000,7100,close-600000),nEntry=q(6700,6800,close-599000);
+ assert.equal(s.evidence(nHitPrior,nHit,nLow,nEntry,
+  {id:95,mirrored:true,markUnits:3300,cycle:3,percent:2,mode:"reverse"}).side,"NO");
+ assert.equal(s.VERSION,"btc-reverse-trail5-buy3-cap90-v5");
 });

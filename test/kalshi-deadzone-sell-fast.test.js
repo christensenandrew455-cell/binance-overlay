@@ -92,18 +92,30 @@ test("autoSellArm: crash during buy gap level-fires at line, no double sell",asy
   const {autoSellArm}=require("../lib/kalshi-deadzone-sell-fast");
   const calls=[];
   const kalshi=async(m,p,b)=>{calls.push([m,p,b]);return{order:{order_id:"s1",client_order_id:b.client_order_id,fill_count:"2.00",remaining_count:"0.00"}};};
-  const record={receipt:{filled:"2.00"},rule:{side:"YES"}};
-  const a=autoSellArm({claim,record,cycle:6,guardPassed:false,kalshi});
-  assert.ok(a);assert.equal(a.attempt,1);assert.equal(a.cycle,6);
-  // Freshest sample already crashed through 35 during buy round-trip.
+  const record={receipt:{filled:"2.00"},rule:{side:"YES",limitUnits:4000},peakUnits:4000};
+  const a=autoSellArm({claim,record,cycle:6,kalshi});
+  assert.ok(a);assert.equal(a.attempt,1);assert.equal(a.cycle,6);assert.equal(a.mode,"reverse");
+  // Peak 40: bid 36 holds (above 35 trail line), crash to 26 sells.
+  assert.equal(a.observe(q(3600,3700)),null);
   const attempt=a.observe(q(2600,2700));
-  assert.equal(attempt.reason,"DEADZONE_LOWER_SELL_35");assert.equal(attempt.bidUnits,2600);
+  assert.equal(attempt.reason,"REVERSE_TRAIL_SELL");assert.equal(attempt.bidUnits,2600);
   const rec=await a.submit(attempt);
   assert.equal(rec.receipt.filled,"2.00");assert.equal(calls.length,1);
   assert.equal(a.observe(q(2500,2600)),null); // one attempt, no double-sell
-  // Guard seen during buy submit seeds guard sell at 40.
-  const g=autoSellArm({claim,record,cycle:2,guardPassed:true,kalshi});
-  assert.equal(g.observe(q(4000,4100)).reason,"DEADZONE_GUARD_SELL_40");
+  // Peak rises to 70, sell at exactly 65 (peak-5), not before.
+  const g=autoSellArm({claim,record:{...record,peakUnits:6000},cycle:2,kalshi});
+  assert.equal(g.observe(q(7000,7100)),null);assert.equal(g.peakUnits,7000);
+  assert.equal(g.observe(q(6600,6700)),null);
+  assert.equal(g.observe(q(6500,6600)).reason,"REVERSE_TRAIL_SELL");
   // Zero-fill buy never auto-arms a sell.
   assert.equal(autoSellArm({claim,record:{receipt:{filled:"0.00"},rule:{side:"YES"}},cycle:1,kalshi}),null);
+});
+
+test("reverse sell arm: NO orientation, peak seed validation",()=>{
+  const a=new DeadZoneSellArm({claim,side:"NO",qty:"1.00",mode:"reverse",peakUnits:6000,cycle:1,attempt:1,
+    kalshi:async()=>({order:{order_id:"o",fill_count:"1.00",remaining_count:"0.00"}})});
+  // YES ask 3500 => NO bid 6500, peak rises; YES ask 4000 => NO bid 6000 <=6500-500 sells
+  assert.equal(a.observe(q(3400,3500)),null);assert.equal(a.peakUnits,6500);
+  assert.equal(a.observe(q(3900,4000)).reason,"REVERSE_TRAIL_SELL");
+  assert.throws(()=>new DeadZoneSellArm({claim,side:"YES",qty:"1.00",mode:"reverse",cycle:1,attempt:1,kalshi:async()=>{}}),/SELL_ARM_PARAMS/);
 });

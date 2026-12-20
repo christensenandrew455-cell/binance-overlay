@@ -160,3 +160,41 @@ test("zero-fill fills read lags: delayed re-read adopts hidden fill (live 2026-1
   assert.equal(fillReads,2);
   a.stop();
 });
+test("reverse buyback arm: low+3 fires, cap90 blocks, cross40 first, sizing by price",async()=>{
+  // YES side, seeded low 50c, wager $1: buyback at 53 limit55 count=floor(10000/5700)=1
+  const{a,calls}=arm({mode:"reverse",seed:{side:"YES",lowUnits:5000},cycle:2});
+  assert.equal(a.observe(q(4800,4900)),null); // low drops to 49
+  assert.equal(a.lowUnits,4900);
+  assert.ok(a.observe(q(5100,5200))); // 52 = low49+3 exactly fires
+  a.stop();
+});
+test("reverse buyback exact trigger and submit",async()=>{
+  const{a,calls}=arm({mode:"reverse",seed:{side:"YES",lowUnits:5000},cycle:2,wagerCents:200});
+  assert.equal(a.observe(q(5100,5200)),null); // below 53
+  const attempt=a.observe(q(5200,5300));
+  assert.ok(attempt);assert.equal(attempt.rule.mode,"reverse");
+  assert.equal(attempt.rule.triggerUnits,5300);
+  const record=await a.submit(attempt);
+  assert.equal(record.limitUnits,5500);assert.equal(record.peakUnits,5300);
+  const post=calls.find(c=>c[0]==="POST");
+  assert.equal(post[2].count,"3.00"); // floor(200*100/(5500+200))=3
+  a.stop();
+  // Cap: low 88, ask 90+ never fires; ask 89.99 would (low+3=91>ask, no)
+  const b=arm({mode:"reverse",seed:{side:"YES",lowUnits:8600},cycle:3}).a;
+  assert.equal(b.observe(q(9000,9100)),null);
+  assert.equal(b.fired,false);b.stop();
+  // Cross-40 before low+3: low 38.50, ask crosses 39.90->40.10 fires at 40
+  const c=arm({mode:"reverse",seed:{side:"YES",lowUnits:3850},cycle:4}).a;
+  assert.equal(c.observe(q(3890,3990)),null);
+  const att=c.observe(q(3910,4010));
+  assert.ok(att);assert.equal(att.rule.triggerUnits,4000);c.stop();
+  // NO orientation: NO ask=10000-yesBid; low NO 30, entry NO 33
+  const d=arm({mode:"reverse",seed:{side:"NO",lowUnits:3000},cycle:5}).a;
+  assert.equal(d.observe(q(6800,6900)),null); // NO ask 3200
+  assert.ok(d.observe(q(6700,6800)));d.stop();
+  // Stake too small for 1 contract at buyback price: definite, no order
+  const e=arm({mode:"reverse",seed:{side:"YES",lowUnits:8000},cycle:6,wagerCents:50});
+  const att2=e.a.observe(q(8200,8300));
+  await assert.rejects(e.a.submit(att2),/PATTERN_BUDGET_UNAVAILABLE/);
+  assert.equal(e.calls.filter(c=>c[0]==="POST").length,0);e.a.stop();
+});

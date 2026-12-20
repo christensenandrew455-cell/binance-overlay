@@ -544,7 +544,7 @@ module.exports=async function handler(req,res){
         if(!hitPrior||!hit||!prior||!entry)return reject(res,409,"PATTERN_NOT_MATCHED_PROOF");
         const started=Date.now();
         const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});
-        const record=await gateway.enter({kalshi,marketFunds:readFastFunds,hitPrior,hit,prior,entry,id:body.ruleId,mirrored:body.mirrored,markUnits:body.markUnits,cycle:body.cycle,percent:body.percent,
+        const record=await gateway.enter({kalshi,marketFunds:readFastFunds,hitPrior,hit,prior,entry,id:body.ruleId,mirrored:body.mirrored,markUnits:body.markUnits,cycle:body.cycle,percent:body.percent,mode:body.mode,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
         console.info("PATTERN_ENTRY_TIMING",JSON.stringify({ticker:entry.ticker,serverMs:Date.now()-started,preflight:record.preflight,timing:record.timing}));
         return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,token:patternProof(req,"receipt",record)});
@@ -601,7 +601,9 @@ module.exports=async function handler(req,res){
           return reject(res,409,"FAST_ARM_INVALID");
         const a=body.fastArm;
         let seed=null;
-        if(a.phoneSeed!=null){
+        if(a.mode==="reverse"){
+          seed={side:a.side,lowUnits:a.lowUnits};
+        }else if(a.phoneSeed!=null){
           seed={side:a.phoneSeed.side,phoneSeed:true,hitAtMs:a.phoneSeed.hitAtMs};
         }else if(a.side!=null){
           const hitPrior=readPatternProof(req,a.hitPrior,"quote"),
@@ -612,7 +614,7 @@ module.exports=async function handler(req,res){
         try{
           const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
           fast=new DeadZoneFastArm({claim:claims[0],anchorCents:a.anchorCents,
-            wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,kalshi,
+            wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,mode:a.mode||"initial",kalshi,
             readFunds:market=>require("../lib/kalshi-pattern-funding")
               .readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index})});
         }catch{return reject(res,409,"FAST_ARM_INVALID");}
@@ -639,7 +641,7 @@ module.exports=async function handler(req,res){
         try{
           const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
           sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,qty:a.qty,
-            guardPassed:a.guardPassed===true,mode:a.mode,cycle:a.cycle,attempt:a.attempt,kalshi});
+            guardPassed:a.guardPassed===true,mode:a.mode,peakUnits:a.peakUnits,cycle:a.cycle,attempt:a.attempt,kalshi});
         }catch{return reject(res,409,"SELL_ARM_INVALID");}
       }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
@@ -649,7 +651,7 @@ module.exports=async function handler(req,res){
           timing:record.timing,token:patternProof(req,"receipt",record)}),
         sellArm,
         record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
-          attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,
+          attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,peakUnits:record.peakUnits,
           bidUnits:record.bidUnits,limitUnits:record.limitUnits,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
         fast?.autoSell?(record,guardPassed)=>require("../lib/kalshi-deadzone-sell-fast")

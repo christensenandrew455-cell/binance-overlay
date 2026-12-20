@@ -446,12 +446,12 @@ internal class KalshiPhoneApi(private val context: Context) {
     fun patternFundingStatus(clientId:String):JSONObject =
         call(JSONObject().put("action","pattern_funding_status").put("clientId",clientId))
 
-    fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Int,anchor:Long,wager:Long):PatternReceipt {
+    fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Int,anchor:Long,wager:Long,mode:String="initial"):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
         return patternReceipt(callSerial(JSONObject().put("action","pattern_buy")
             .put("hitPrior",hitPrior.proof).put("hit",hit.proof)
             .put("prior",prior.proof).put("entry",entry.proof).put("ruleId",rule.id)
-            .put("mirrored",rule.mirrored).put("markUnits",markUnits).put("cycle",cycle).put("percent",percent)
+            .put("mirrored",rule.mirrored).put("markUnits",markUnits).put("cycle",cycle).put("percent",percent).put("mode",mode)
             .put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true),urgent=true))
     }
     fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int):PatternReceipt {
