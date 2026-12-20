@@ -92,7 +92,7 @@ class KalshiRearmPolicyTest {
         assertEquals("WAITING",feedLabel(false,Long.MAX_VALUE))
         assertEquals("WAITING",feedLabel(false,121_000L))
     }
-    @Test fun serverOnlyStreamAlwaysWantedRegularGated(){
+    @Test fun takeoverStreamAlwaysWantedPhoneGated(){
         // Server Only: armed from market start, before any hit-20, and
         // stays on below 34 (no phone-watch gating at all).
         assertTrue(streamWanted(true,false,false,false,false,false))
@@ -106,7 +106,7 @@ class KalshiRearmPolicyTest {
         assertTrue(streamWanted(false,true,false,false,false,false))
         assertTrue(streamWanted(false,false,true,false,false,false))
         assertTrue(streamWanted(false,false,false,true,false,false))
-        assertEquals("SERVER_ONLY",feedLabel(false,Long.MAX_VALUE,true))
+        assertEquals("SERVER_TAKEOVER",feedLabel(false,Long.MAX_VALUE,true))
         assertEquals("CONNECTED",feedLabel(true,Long.MAX_VALUE,true))
     }
     @Test fun balanceAlertNotFiredDuringReviewExposure(){
@@ -116,7 +116,7 @@ class KalshiRearmPolicyTest {
         assertTrue(balanceTooLowAlert(true,false,true,20L))
     }
 
-    @Test fun serverOnlyNoPhoneFallback(){
+    @Test fun takeoverNoPhoneFallback(){
         assertFalse(phoneBuyAllowed(true));assertTrue(phoneBuyAllowed(false))
         assertFalse(phoneSellAllowed(true,false))
         assertTrue(phoneSellAllowed(true,true)) // sell-arm fault only
