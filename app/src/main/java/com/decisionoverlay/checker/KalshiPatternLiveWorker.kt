@@ -1690,11 +1690,11 @@ internal class KalshiPatternLiveWorker(
                 flushMinute(now)
                 trace?.market(markets.values.firstOrNull()?.ticker,markets.values.firstOrNull()?.close?.toEpochMilli())
                 trace?.policy(ledger.dailyStake(),when{!active()->"STOPPED"; exposure()->"EXPOSURE_PENDING";ledger.dailyCutoffReason()!=null->ledger.dailyCutoffReason()!!;ledger.dailyStake()<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS->"INSUFFICIENT_STAKE";balanceRefreshNeeded->"BALANCE_PENDING";else->"MONITORING"})
-                if(!exposure()&&ledger.refreshDailyStake(Instant.ofEpochMilli(now))){
+                if(!exposure()&&ledger.refreshDailyStake()){
                     // Midnight resets the daily cutoff, not the last verified account balance.
                     if(!balanceRefreshNeeded)wager=ledger.status().wager.takeIf{it>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}
                     if(active())ledger.pendingAccounting("TRADING_ACTIVE")
-                    ledger.log("DAILY_RESET","Eastern day=${KalshiDeadZoneStrategy.day(Instant.ofEpochMilli(now))} openingBalanceCents=${ledger.liveBalance()}; daily cutoff reset, session counters kept")
+                    ledger.log("DAILY_RESET","Eastern day=${KalshiDeadZoneStrategy.day()} openingBalanceCents=${ledger.liveBalance()}; daily counters/cutoff reset at ET midnight")
                 }
                 if(!exposure()&&ledger.dailyProfitReached()&&active())ledger.pendingAccounting(ledger.dailyCutoffReason()?:"DAILY_CUTOFF")
                 maintainLiveStream(now)

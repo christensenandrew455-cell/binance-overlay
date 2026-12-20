@@ -469,8 +469,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         row.addView(stopButton,LinearLayout.LayoutParams(0,dp(54),1f))
         content.addView(row)
         counts=label("WINS —     LOSSES —",18f).also{content.addView(it)}
-        gainLabel=label("MONEY WON THIS SESSION —",16f,green).also{content.addView(it)}
-        lossLabel=label("MONEY LOST THIS SESSION —",16f,red).also{content.addView(it)}
+        gainLabel=label("MONEY WON TODAY —",16f,green).also{content.addView(it)}
+        lossLabel=label("MONEY LOST TODAY —",16f,red).also{content.addView(it)}
         content.addView(label("LOGS",17f))
         content.addView(button("COPY LOGS"){copyLogs()})
         exportStatusLabel=label(exportStatus,12f,muted).also{content.addView(it)}
@@ -524,8 +524,8 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         stopButton.isEnabled=true
         val t=ledger.today()
         counts.text="WINS ${t.wins}       LOSSES ${t.losses}"
-        gainLabel.text="MONEY WON THIS SESSION  "+money(t.profit)
-        lossLabel.text="MONEY LOST THIS SESSION  "+money(t.loss)
+        gainLabel.text="MONEY WON TODAY  "+money(t.profit)
+        lossLabel.text="MONEY LOST TODAY  "+money(t.loss)
         logs.text=ledger.recentEvents()
     }
     override fun onDestroy(){

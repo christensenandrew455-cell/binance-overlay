@@ -110,7 +110,7 @@ internal class KalshiPhoneLedger(context: Context) :
         try{
             val previous=liveBalance()
             val anchor=sessionAnchor()
-            val today=KalshiDeadZoneStrategy.day(KalshiServerClock.instant())
+            val today=KalshiDeadZoneStrategy.day()
             val saved=db.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
                 check(it.moveToFirst());Pair(it.getString(0),it.getLong(1))
             }
@@ -153,9 +153,9 @@ internal class KalshiPhoneLedger(context: Context) :
         db.execSQL("UPDATE daily_settings SET day=?,opening_cents=?,paused=0 WHERE id=1",arrayOf(day,opening))
         db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(opening,selectedPercent())))
     }
-    @Synchronized fun dailyStake(now:Instant=KalshiServerClock.instant()):Long =
+    @Synchronized fun dailyStake(now:Instant=Instant.now()):Long =
         KalshiDeadZoneStrategy.stake(liveBalance(),selectedPercent())
-    @Synchronized fun refreshDailyStake(now:Instant=KalshiServerClock.instant()):Boolean {
+    @Synchronized fun refreshDailyStake(now:Instant=Instant.now()):Boolean {
         val today=KalshiDeadZoneStrategy.day(now)
         val db=writableDatabase
         db.beginTransaction()
@@ -168,11 +168,11 @@ internal class KalshiPhoneLedger(context: Context) :
         }finally{db.endTransaction()}
     }
     @Synchronized fun sessionAnchor():Long=readableDatabase.rawQuery("SELECT session_anchor FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-    @Synchronized fun dailyProfitReached(now:Instant=KalshiServerClock.instant()):Boolean =
+    @Synchronized fun dailyProfitReached(now:Instant=Instant.now()):Boolean =
         readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());it.getString(0)==KalshiDeadZoneStrategy.day(now)&&it.getInt(1)!=0
         }
-    @Synchronized fun dailyCutoffReason(now:Instant=KalshiServerClock.instant()):String? {
+    @Synchronized fun dailyCutoffReason(now:Instant=Instant.now()):String? {
         val today=KalshiDeadZoneStrategy.day(now)
         val row=readableDatabase.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
@@ -193,7 +193,7 @@ internal class KalshiPhoneLedger(context: Context) :
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long,settledAt:Long=System.currentTimeMillis()){
         if(!KalshiLedgerRules.appliesToLiveBalance(ruleId))return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-        val now=KalshiServerClock.instant()
+        val now=Instant.now()
         val day=KalshiDeadZoneStrategy.day(now)
         val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
@@ -944,17 +944,13 @@ internal class KalshiPhoneLedger(context: Context) :
     data class Today(val wins: Int, val losses: Int, val profit: Long, val loss: Long) {
         val net: Long get() = profit-loss
     }
-    /** Session counters (Andrew 2026-12-20): wins/losses/money persist
-     * across ET midnight for the whole START session instead of zeroing
-     * at midnight; the daily cutoff still resets at midnight. Falls back
-     * to the ET day when no session start is recorded. */
+    /** Daily counters reset at actual ET midnight by the phone clock
+     * (Andrew 2026-12-20: keep the reset, fix it firing at 23:59 phone
+     * time because the server clock runs ~55s ahead of the phone). */
     @Synchronized fun today(): Today {
-        val started=runCatching{readableDatabase.rawQuery(
-            "SELECT session_started_ms FROM live_settings WHERE id=1",null)
-            .use{if(it.moveToFirst())it.getLong(0) else 0L}}.getOrDefault(0L)
-        val date=KalshiServerClock.instant().atZone(zone).toLocalDate()
-        val from=if(started>0L)started else date.atStartOfDay(zone).toInstant().toEpochMilli()
-        val to=Long.MAX_VALUE
+        val date=java.time.Instant.now().atZone(zone).toLocalDate()
+        val from=date.atStartOfDay(zone).toInstant().toEpochMilli()
+        val to=date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
         var w=0;var l=0;var pos=0L;var neg=0L
         readableDatabase.rawQuery(
             """SELECT pnl_cents FROM orders WHERE status='SETTLED' AND settled>=? AND settled<?
