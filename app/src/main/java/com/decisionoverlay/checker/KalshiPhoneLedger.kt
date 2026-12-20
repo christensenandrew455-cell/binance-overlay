@@ -324,11 +324,22 @@ internal class KalshiPhoneLedger(context: Context) :
         readableDatabase.rawQuery("SELECT ticker FROM pattern_orders WHERE rule_id IN (94,${KalshiDeadZoneStrategy.RULE_ID}) AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL AND outcome IN ('PENDING','YES','NO')",null).use{while(it.moveToNext())out.add(it.getString(0))}
         return out
     }
-    @Synchronized fun confirmLiveFastNoOrder(ticker:String){
-        check(KalshiPhoneTradingService.isWorkerRunning()&&ticker in pendingFastReviews())
+    /** Returns false when the claim row is already gone/accounted
+     * (settlement released it first): caller decides if that is a
+     * phantom review to clear. Never check()-wedge the worker. */
+    @Synchronized fun confirmLiveFastNoOrder(ticker:String):Boolean{
+        if(!KalshiPhoneTradingService.isWorkerRunning()||ticker !in pendingFastReviews()){
+            log("PATTERN_NO_FILL_ALREADY_ACCOUNTED","market=$ticker claim row not pending review; no update")
+            return false
+        }
         val st=writableDatabase.compileStatement("UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND rule_id IN (94,${KalshiDeadZoneStrategy.RULE_ID}) AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL")
-        st.use{it.bindString(1,ticker);check(it.executeUpdateDelete()==1)}
+        val updated=st.use{it.bindString(1,ticker);it.executeUpdateDelete()}
+        if(updated!=1){
+            log("PATTERN_NO_FILL_ALREADY_ACCOUNTED","market=$ticker claim row changed before update; no update")
+            return false
+        }
         log("PATTERN_NO_FILL","market=$ticker reason=EXCHANGE_REVIEW_CONFIRMED_NO_FILL")
+        return true
     }
     @Synchronized fun confirmFastNoOrder(ticker:String){
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&ticker in pendingFastReviews())

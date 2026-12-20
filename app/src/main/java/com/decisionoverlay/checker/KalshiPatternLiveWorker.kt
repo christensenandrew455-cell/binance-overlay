@@ -46,6 +46,22 @@ internal fun noBuyClaimReleasable(claimed:Boolean,boughtZero:Boolean,receiptNull
     armNoOrder:Boolean,pending:Boolean,nowMs:Long,closeMs:Long):Boolean=
     claimed&&boughtZero&&receiptNull&&armNoOrder&&!pending&&nowMs>=closeMs
 
+/** Stream-disconnect review owns its market until exchange review
+ * confirms no fill. Settlement must not release that claim first
+ * (live 2026-12-20 18:45: takeover arm, stream disconnect, settlement
+ * deleted the claimed-no-buy row, then confirmLiveFastNoOrder check()
+ * failed every 20s forever; reviewMarket never cleared, phantom
+ * exposure, availableStake=0, no trades). */
+internal fun settlementOwnsClaim(reviewTicker:String?,ticker:String):Boolean=
+    reviewTicker!=ticker
+
+/** Review is phantom once its claim row is gone and nothing is held or
+ * pending: exchange NO_FILL (or settlement) already accounted it, so
+ * clearing reviewMarket cannot orphan an order. */
+internal fun phantomReviewClearable(reviewTicker:String?,claimRowExists:Boolean,
+    hasPositionOrPending:Boolean):Boolean=
+    reviewTicker!=null&&!claimRowExists&&!hasPositionOrPending
+
 /** A definite buy rejection (momentum lost / price moved / 429) or a
  * cooldown-blocked cross should hand the next cross back to the
  * server trigger instead of retrying phone-side into the same wall. */
@@ -591,7 +607,13 @@ internal class KalshiPatternLiveWorker(
         }
         when(result.getString("state")){
             "NO_FILL"->{
-                ledger.confirmLiveFastNoOrder(m.ticker)
+                // Idempotent: settlement may already have released the
+                // claimed-no-buy row; that is accounted, not an error.
+                val confirmed=ledger.confirmLiveFastNoOrder(m.ticker)
+                if(!confirmed&&!phantomReviewClearable(m.ticker,ledger.hasPatternMarket(m.ticker),
+                        position!=null||pendingEntry!=null||pendingExit!=null)){
+                    force("FAST_ENTRY_REVIEW: CLAIM_ROW_STATE_UNKNOWN");reviewMarket=null;return
+                }
                 reviewMarket=null
                 fundedShards.clear();fastArms.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
                 balanceRefreshNeeded=true;lastBalanceAttempt=0L
@@ -1312,7 +1334,8 @@ internal class KalshiPatternLiveWorker(
     private fun releaseExpiredNoBuyClaims(now:Long){
         if(position!=null||pendingEntry!=null||pendingExit!=null)return
         for(dz in dzMarkets.values.toList()){
-            if(noBuyClaimReleasable(dz.claimed,dz.totalBought.signum()==0,dz.receipt==null,
+            if(settlementOwnsClaim(reviewMarket?.ticker,dz.market.ticker)&&
+                noBuyClaimReleasable(dz.claimed,dz.totalBought.signum()==0,dz.receipt==null,
                 dz.armNoOrder&&!dz.unknownOrder,false,now,dz.market.close.toEpochMilli())){
                 ledger.log("SETTLEMENT_NO_TRADE","market=${dz.market.ticker} claimed with no buy; claim released at close, no settlement needed")
                 runCatching{ledger.deadZoneNoFill(dz.market.ticker)}
@@ -1461,7 +1484,7 @@ internal class KalshiPatternLiveWorker(
     }
     private fun checkSettlement(now:Long){
         if(stopped())return
-        val flat=dzMarkets.values.firstOrNull{it.claimed&&position==null&&pendingEntry==null&&pendingExit==null&&(now>=it.market.close.toEpochMilli()+60_000L||noBuyClaimReleasable(it.claimed,it.totalBought.signum()==0,it.receipt==null,it.armNoOrder,false,now,it.market.close.toEpochMilli()))}
+        val flat=dzMarkets.values.firstOrNull{it.claimed&&settlementOwnsClaim(reviewMarket?.ticker,it.market.ticker)&&position==null&&pendingEntry==null&&pendingExit==null&&(now>=it.market.close.toEpochMilli()+60_000L||noBuyClaimReleasable(it.claimed,it.totalBought.signum()==0,it.receipt==null,it.armNoOrder,false,now,it.market.close.toEpochMilli()))}
         if(position==null&&flat!=null){
             if(now<nextSettlementAt)return;lastSettlement=now
             val dz=flat;val side=dz.state.side?:return
@@ -1512,6 +1535,10 @@ internal class KalshiPatternLiveWorker(
             fundedShards.clear();fastArms.clear();unavailableShards.clear();fundingPlan=null;lastFundingCheck=0L
             settled(dz.market.ticker,pnl,dz.market.close.toEpochMilli());return
         }
+        // Stamp even when nothing is settleable (e.g. review owns the
+        // claimed market) so the run-loop due-gate cannot spin here
+        // and starve phone-watch/review branches.
+        if(position==null&&flat==null){lastSettlement=now;return}
         val p=position?:return
         val wait=60_000L
         if(now<nextSettlementAt)return
@@ -1866,6 +1893,18 @@ internal class KalshiPatternLiveWorker(
                     ledger.log("PATTERN_WORKER_ERROR","attempt=$workerErrorStreak exposure=${exposure()} "+errorDetail(ex))}
                 if(exposure()){
                     wager=null
+                    // Phantom review: claim row already accounted and
+                    // nothing held/pending. Clear it instead of retrying
+                    // a check() that can never pass (live 2026-12-20).
+                    val reviewTicker=reviewMarket?.ticker
+                    if(ex is IllegalStateException&&phantomReviewClearable(reviewTicker,
+                            reviewTicker?.let{runCatching{ledger.hasPatternMarket(it)}.getOrDefault(true)}?:true,
+                            position!=null||pendingEntry!=null||pendingExit!=null)){
+                        reviewMarket=null;workerErrorStreak=0
+                        ledger.pendingAccounting("TRADING_ACTIVE")
+                        ledger.log("FAST_STREAM_RESUMED","market=$reviewTicker review claim already accounted; phantom exposure cleared, monitoring resumed")
+                        continue
+                    }
                     if(temporaryRead(ex)){
                         // Retry with backoff (3s -> 30s cap); never force-stop
                         // the trader for a transient settlement/accounting

@@ -22,6 +22,20 @@ class KalshiRearmPolicyTest {
         assertFalse(noBuyClaimReleasable(true,true,false,true,false,1000L,1000L)) // receipt
         assertFalse(noBuyClaimReleasable(true,true,true,true,true,1000L,1000L)) // pending
     }
+    @Test fun streamReviewOwnsClaimSettlementMustNotReleaseFirst(){
+        // Live 2026-12-20 18:45 build 1039: takeover arm, stream
+        // disconnect -> reviewMarket; settlement deleted claimed-no-buy
+        // row; review confirm check() failed every 20s, phantom
+        // exposure, availableStake=0, no trades.
+        assertFalse(settlementOwnsClaim("KXBTC15M-26DEC201845-45","KXBTC15M-26DEC201845-45"))
+        assertTrue(settlementOwnsClaim("KXBTC15M-26DEC201845-45","KXBTC15M-26DEC201900-00"))
+        assertTrue(settlementOwnsClaim(null,"KXBTC15M-26DEC201845-45"))
+        // Phantom review clears only when claim gone + nothing held.
+        assertTrue(phantomReviewClearable("KXBTC15M-26DEC201845-45",false,false))
+        assertFalse(phantomReviewClearable("KXBTC15M-26DEC201845-45",true,false)) // row exists: review must confirm
+        assertFalse(phantomReviewClearable("KXBTC15M-26DEC201845-45",false,true)) // position/pending: never clear
+        assertFalse(phantomReviewClearable(null,false,false))
+    }
     @Test fun zeroFillSellRearmsServerTrigger(){
         assertTrue(exitRearmsServerSell(1,false)) // remainder incl. zero-fill
         assertFalse(exitRearmsServerSell(0,false)) // flat: buy arm path instead
