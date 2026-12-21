@@ -89,7 +89,7 @@ test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
  const nHitPrior=q(7400,7500,close-800000),nHit=q(8000,8100,close-799000);
  assert.equal(s.evidence(nHitPrior,nHit,q(4300,4400,close-600000),q(4200,4300,close-599000),
   {id:95,mirrored:true,markUnits:5800,cycle:3,percent:2,mode:"buyback"}).side,"NO");
- assert.equal(s.VERSION,"btc-buy40-stop30-trail48-peak2-fillrel-v9");
+ assert.equal(s.VERSION,"btc-buy40-stop30-asktrail48-peak2-noreset-v10");
 });
 test("chop removed: observeChop inert",()=>{const c=s.validChop({firstBuyAtMs:100000,crossings:0,above40:true,chopActive:false},1000000);s.observeChop(c,3900,101000);assert.equal(c.crossings,0);});
 test("buyLimit floors trigger+2c onto valid tick",()=>{

@@ -25,7 +25,7 @@ test("guard pass then bid 40 fires sell immediately, no reads before order",asyn
   assert.ok(attempt);assert.equal(attempt.reason,"CHOP_TRAIL_SELL");
   const record=await a.submit(attempt);
   assert.equal(record.receipt.filled,"1.00");
-  assert.equal(record.limitUnits,4100); // bid-3c floor, fill at resting bid
+  assert.equal(record.limitUnits,4200); // floor peak50-5-3=42
   assert.equal(calls.length,1);assert.equal(calls[0][0],"POST"); // no GETs at all
   assert.equal(calls[0][2].reduce_only,true);
   assert.equal(a.observe(q(4300,4400)),null); // one attempt per arm
@@ -34,17 +34,17 @@ test("no guard: bid 38 holds, bid 35 lower-sells; seeded guard sells at 40 first
   const{a}=arm();
   assert.equal(a.observe(q(3800,3900)),null);
   assert.equal(a.observe(q(3100,3200)),null);
-  const attempt=a.observe(q(3000,3100));
+  const attempt=a.observe(q(2900,3000));
   assert.equal(attempt.reason,"DEADZONE_STOP_SELL");
   const b=arm({guardPassed:true,peakUnits:6000,fillUnits:4000}).a;
-  assert.equal(b.observe(q(5500,5600)).reason,"CHOP_TRAIL_SELL");
+  assert.equal(b.observe(q(5400,5500)).reason,"CHOP_TRAIL_SELL");
   const c=arm().a;
   assert.equal(c.observe(q(2900,3000)).reason,"DEADZONE_STOP_SELL");
 });
 test("NO side bid is inverted from YES ask",async()=>{
   const{a,calls}=arm({side:"NO",guardPassed:true,peakUnits:6000,fillUnits:4000});
-  const attempt=a.observe(q(4400,4500));
-  assert.ok(attempt);assert.equal(attempt.bidUnits,5500);
+  const attempt=a.observe(q(4500,4600));
+  assert.ok(attempt);assert.equal(attempt.bidUnits,5400);assert.equal(attempt.askUnits,5500);
   await a.submit(attempt);
   assert.equal(calls[0][2].side,"bid"); // sell NO = bid YES book side... verify payload mapping
 });
@@ -73,7 +73,7 @@ test("absent bid sentinel does not fire or consume arm",async()=>{
   const{a}=arm();
   assert.equal(a.observe(q(0,4100)),null); // YES bid absent
   assert.equal(a.fired,false);
-  assert.equal(a.observe(q(3000,3100)).reason,"DEADZONE_STOP_SELL");
+  assert.equal(a.observe(q(2900,3000)).reason,"DEADZONE_STOP_SELL");
   const b=arm({side:"NO"}).a;
   assert.equal(b.observe(q(9900,10000)),null); // NO bid absent (yesAsk sentinel)
   assert.equal(b.fired,false);
@@ -84,7 +84,7 @@ test("sell zero-fill receipt verified against fills",async()=>{
     if(path.startsWith("/portfolio/fills"))return{fills:[{fill_id:"f1",order_id:"o1",ticker:claim.ticker,exchange_index:0,book_side:"ask",count_fp:"1.00",
       yes_price_dollars:"0.3000",no_price_dollars:"0.7000",fee_cost:"0.016000"}],cursor:""};
     throw Error("unexpected "+path);}});
-  const record=await a.submit(a.observe(q(3000,3100)));
+  const record=await a.submit(a.observe(q(2900,3000)));
   assert.equal(record.receipt.filled,"1.00");
   assert.equal(record.receipt.zeroFillCorrected,true);
 });
@@ -105,15 +105,15 @@ test("autoSellArm: crash during buy gap level-fires at line, no double sell",asy
   // Peak rises to 70, sell at exactly 65 (peak-5), not before.
   // Non-chop peak 70: trail does NOT sell at 65; guard sell at 40.
   const g=autoSellArm({claim,record:{...record,peakUnits:4000,fillUnits:4000},cycle:2,kalshi});
-  assert.equal(g.observe(q(7000,7100)),null);assert.equal(g.peakUnits,7000);
-  assert.equal(g.observe(q(6600,6700)),null);
-  assert.equal(g.observe(q(6500,6600)).reason,"CHOP_TRAIL_SELL");
+  assert.equal(g.observe(q(6900,7000)),null);assert.equal(g.peakUnits,7000);
+  assert.equal(g.observe(q(6500,6600)),null);
+  assert.equal(g.observe(q(6400,6500)).reason,"CHOP_TRAIL_SELL");
   // Chop peak 70: trail sells at exactly 65, not before.
   const h=autoSellArm({claim,record:{...record,peakUnits:4000,fillUnits:4000,
     chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}},cycle:3,kalshi});
-  assert.equal(h.observe(q(7000,7100)),null);
-  assert.equal(h.observe(q(6600,6700)),null);
-  const ha=h.observe(q(6500,6600));
+  assert.equal(h.observe(q(6900,7000)),null);
+  assert.equal(h.observe(q(6500,6600)),null);
+  const ha=h.observe(q(6400,6500));
   assert.equal(ha.reason,"CHOP_TRAIL_SELL");assert.equal(ha.peakUnits,7000);
   // Zero-fill buy never auto-arms a sell.
   assert.equal(autoSellArm({claim,record:{receipt:{filled:"0.00"},rule:{side:"YES"}},cycle:1,kalshi}),null);
@@ -123,8 +123,8 @@ test("legacy reverse sell arm: NO orientation, peak seed validation",()=>{
   const a=new DeadZoneSellArm({claim,side:"NO",qty:"1.00",mode:"reverse",peakUnits:6000,cycle:1,attempt:1,
     kalshi:async()=>({order:{order_id:"o",fill_count:"1.00",remaining_count:"0.00"}})});
   // YES ask 3500 => NO bid 6500, peak rises; YES ask 4000 => NO bid 6000 <=6500-500 sells
-  assert.equal(a.observe(q(3400,3500)),null);assert.equal(a.peakUnits,6500);
-  assert.equal(a.observe(q(3900,4000)).reason,"REVERSE_TRAIL_SELL");
+  assert.equal(a.observe(q(3400,3500)),null);assert.equal(a.peakUnits,6600);
+  assert.equal(a.observe(q(4000,4100)).reason,"REVERSE_TRAIL_SELL");
   assert.throws(()=>new DeadZoneSellArm({claim,side:"YES",qty:"1.00",mode:"reverse",cycle:1,attempt:1,kalshi:async()=>{}}),/SELL_ARM_PARAMS/);
 });
 
@@ -132,12 +132,12 @@ test("trail sell arm: fill42 stop32 arm50 trail5",()=>{
   const a=new DeadZoneSellArm({claim,side:"YES",qty:"1.00",mode:"chop",peakUnits:4200,fillUnits:4200,
     cycle:1,attempt:1,kalshi:async()=>({order:{order_id:"o",fill_count:"1.00",remaining_count:"0.00"}})});
   assert.equal(a.observe(q(3300,3400)),null);
-  assert.equal(a.observe(q(5000,5100)),null);
-  assert.equal(a.observe(q(4600,4700)),null);
-  assert.equal(a.observe(q(4500,4600)).reason,"CHOP_TRAIL_SELL");
+  assert.equal(a.observe(q(4900,5000)),null);
+  assert.equal(a.observe(q(4500,4600)),null);
+  assert.equal(a.observe(q(4400,4500)).reason,"CHOP_TRAIL_SELL");
   const b=new DeadZoneSellArm({claim,side:"YES",qty:"1.00",mode:"chop",peakUnits:4200,fillUnits:4200,
     cycle:1,attempt:1,kalshi:async()=>({})});
-  assert.equal(b.observe(q(3200,3300)).reason,"DEADZONE_STOP_SELL");
+  assert.equal(b.observe(q(3100,3200)).reason,"DEADZONE_STOP_SELL");
 });
 
 test("sell arm still works after 5th buy (cap blocks buys only)",()=>{
@@ -147,4 +147,20 @@ test("sell arm still works after 5th buy (cap blocks buys only)",()=>{
     chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}};
   const a=autoSellArm({claim,record,cycle:5,kalshi});
   assert.ok(a);assert.equal(a.cycle,5);
+});
+
+test("bid dip / ask steady: NO sell (spread noise, Andrew 2026-12-21)",()=>{
+  const{a}=arm({guardPassed:true,peakUnits:5900,fillUnits:4000});
+  assert.equal(a.observe(q(5400,5900)),null);
+  assert.equal(a.observe(q(5300,5800)),null);
+  assert.equal(a.observe(q(5000,5400)).reason,"CHOP_TRAIL_SELL");
+});
+test("sell floor: retry never chases bid to 16",async()=>{
+  const{a}=arm({floorUnits:2700,peakUnits:4000,fillUnits:4000});
+  const attempt=a.observe(q(1600,3000));
+  assert.equal(attempt.reason,"DEADZONE_STOP_SELL");
+  const record=await a.submit(attempt);
+  assert.equal(record.floorUnits,2700);
+  assert.equal(record.limitUnits,2700);
+  assert.equal(record.askUnits,3000);assert.equal(record.peakUnits,4000);
 });

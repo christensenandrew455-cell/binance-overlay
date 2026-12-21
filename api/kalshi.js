@@ -565,7 +565,7 @@ module.exports=async function handler(req,res){
       if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");
       if(action==="pattern_fills")return res.status(200).json(await gateway.fills(kalshi,position));
       const q=readPatternProof(req,body.quote,"exit_quote")||readPatternProof(req,body.quote,"quote");
-      const record=await gateway.exit({kalshi,position,quote:q,attempt:body.attempt});
+      const record=await gateway.exit({kalshi,position,quote:q,attempt:body.attempt,floorUnits:Number.isSafeInteger(body.floorUnits)?body.floorUnits:null});
       return res.status(200).json({receipt:record.receipt,token:patternProof(req,"receipt",record)});
     }
     if(action==="pattern_brti_stream"){
@@ -656,7 +656,7 @@ module.exports=async function handler(req,res){
           sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,qty:a.qty,
             guardPassed:a.guardPassed===true,mode:a.mode,peakUnits:a.peakUnits,chop:a.chop,cycle:a.cycle,attempt:a.attempt,kalshi,
             autoBuyback:a.autoBuyback===true,anchorCents:a.anchorCents,wagerCents:a.wagerCents,
-            percent:a.percent,bounces:Number.isSafeInteger(a.bounces)?a.bounces:null,fillUnits:Number.isSafeInteger(a.fillUnits)?a.fillUnits:null});
+            percent:a.percent,bounces:Number.isSafeInteger(a.bounces)?a.bounces:null,fillUnits:Number.isSafeInteger(a.fillUnits)?a.fillUnits:null,floorUnits:Number.isSafeInteger(a.floorUnits)?a.floorUnits:null});
         }catch{return reject(res,409,"SELL_ARM_INVALID");}
       }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
@@ -667,7 +667,7 @@ module.exports=async function handler(req,res){
         sellArm,
         record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
           attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,peakUnits:record.peakUnits,chop:record.chop,
-          bidUnits:record.bidUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,
+          bidUnits:record.bidUnits,askUnits:record.askUnits,floorUnits:record.floorUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
         fast?.autoSell?(record,guardPassed,arm)=>require("../lib/kalshi-deadzone-sell-fast")
           .autoSellArm({claim:claims[0],record,cycle:arm?.cycle??fast.cycle,guardPassed,kalshi,

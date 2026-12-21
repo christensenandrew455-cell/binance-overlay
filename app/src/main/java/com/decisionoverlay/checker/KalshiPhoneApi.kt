@@ -454,10 +454,10 @@ internal class KalshiPhoneApi(private val context: Context) {
             .put("mirrored",rule.mirrored).put("markUnits",markUnits).put("cycle",cycle).put("percent",percent).put("mode",mode)
             .put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true),urgent=true))
     }
-    fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int):PatternReceipt {
+    fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int,floorUnits:Int?=null):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
         return patternReceipt(callSerial(JSONObject().put("action","pattern_sell")
-            .put("position",position.token).put("quote",quote.proof).put("attempt",attempt),urgent=true))
+            .put("position",position.token).put("quote",quote.proof).put("attempt",attempt).put("floorUnits",floorUnits?:org.json.JSONObject.NULL),urgent=true))
     }
     fun patternFills(receipt:PatternReceipt):PatternFill {
         val j=call(JSONObject().put("action","pattern_fills").put("position",receipt.token))
