@@ -553,6 +553,8 @@ internal class KalshiPatternLiveWorker(
     private data class PendingEntry(val market:KalshiPhoneApi.PatternMarket,val rule:KalshiPatternCatalog.Rule,val receipt:KalshiPhoneApi.PatternReceipt)
     private var pendingEntry:PendingEntry?=null
     private var pendingExit:KalshiPhoneApi.PatternReceipt?=null
+    private var pendingExitTicker:String?=null
+    private var fillReadFailures=0
     private var lastFillRead=0L
     private val noTradeTimer=KalshiDeadZoneStrategy.NoTradeAlertTimer(KalshiServerClock.nowMs())
     private var noTradeRejected=0; private var noTradeErrors=0
@@ -934,6 +936,7 @@ internal class KalshiPatternLiveWorker(
                 }
             }
             "buyback_armed"->{
+                if(ledger.status().locked){ledger.log("DEADZONE_ARM_IGNORED_LOCKED","market=$ticker mode=buyback; force-stopped, no post-force trades");return}
                 // Server auto-armed buyback in-stream after trail sell:
                 // same stream, no drain/rotation gap. Sell accounting
                 // may still be pending; fast_result can follow at once.
@@ -943,6 +946,7 @@ internal class KalshiPatternLiveWorker(
                 ledger.log("DEADZONE_FAST_ARM","market=$ticker cycle=$armedCycle side=${e.optString("side")} mode=buyback level=${java.math.BigDecimal(e.optInt("levelUnits")).movePointLeft(2)} rebuyLevel=${java.math.BigDecimal(e.optInt("rebuyUnits")).movePointLeft(2)} bounces=${e.optInt("bounces")} auto=true same-stream, no rotation gap")
             }
             "sell_armed"->{
+                if(ledger.status().locked){ledger.log("DEADZONE_ARM_IGNORED_LOCKED","market=$ticker mode=sell; force-stopped");return}
                 sellStreamArmed=true;sellArmedTicker=ticker
                 sellArmedAttempt=e.optInt("attempt",1);autoSellDeadlineMs=0L
                 dzMarkets[ticker]?.state?.let{st->if(e.optInt("peakUnits",0)>0)st.seedPeak(java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2));st.seedGuard(e.optBoolean("guardPassed",false));seedChopFrame(st,e)}
@@ -977,14 +981,14 @@ internal class KalshiPatternLiveWorker(
                         ledger.log("DEADZONE_MAX_BUYS","market=$ticker buys=${dz.cycle} max=${KalshiDeadZoneStrategy.MAX_BUYS_PER_MARKET}; no buyback, sell/settlement unchanged")}
                     ledger.patternExitPending(ticker,reason)
                     ledger.patternReceiptRecorded(ticker,receipt,exit=true)
-                    pendingExit=receipt;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
+                    pendingExit=receipt;pendingExitTicker=ticker;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
                     recoverAccounting(KalshiServerClock.nowMs())
                 }catch(ex:Exception){
                     val r=definiteReceipt
                     if(r!=null&&r.filled.signum()>0){
                         // Sell definitely filled; ledger accounting lag is
                         // retryable, never a force-stop / stuck exposure.
-                        pendingExit=r;lastFillRead=0L
+                        pendingExit=r;pendingExitTicker=ticker;lastFillRead=0L
                         ledger.log("DEADZONE_FAST_SELL_ACCOUNTING_RETRY","market=$ticker order=${r.orderId} filled=${r.filled} reason=${errorCode(ex)}; reconciling, trading not locked")
                         runCatching{ledger.patternExitPending(ticker,sellReason)}
                         runCatching{ledger.patternReceiptRecorded(ticker,r,exit=true)}
@@ -1290,7 +1294,7 @@ internal class KalshiPatternLiveWorker(
             val receipt=api.patternSell(p.receipt,sample,dz.attempt)
             if(receipt.filled.signum()>0)noteFill() else missed("sell",m.ticker,"FILLED_0")
             ledger.patternReceiptRecorded(m.ticker,receipt,exit=true)
-            pendingExit=receipt;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
+            pendingExit=receipt;pendingExitTicker=m.ticker;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
             recoverAccounting(KalshiServerClock.nowMs())
         }catch(ex:Exception){
             val code=errorCode(ex)
@@ -1312,6 +1316,13 @@ internal class KalshiPatternLiveWorker(
     private var lastWorkerErrorLogMs=0L
     // Entry lock is not permission to abandon known exposure.
     private fun force(reason:String){
+        // Close the armed stream NOW (no drain: force can fire inside
+        // handleFastEvent; queued real-fill results still record via
+        // drainFastEvents, but buyback/sell arms are ignored while
+        // locked and the server arm dies with the stream).
+        runCatching{liveStream?.close()};liveStream=null
+        liveStreamArmed=false;armedTicker=null;sellStreamArmed=false;sellArmedTicker=null
+        autoBuybackArmedTicker=null;autoBuybackDeadlineMs=0L;rearmPendingTicker=null
         val s=ledger.status()
         if(!s.locked || s.reason!=reason.take(100))ledger.forceStop(reason)
         wager=null
@@ -1407,6 +1418,21 @@ internal class KalshiPatternLiveWorker(
             // while the trail sell's accounting is still pending, so
             // both can pend at once. Entry-first would overwrite the
             // old position and subtract the sell from the new qty.
+            if(x!=null&&pendingExit!=null&&position==null){
+                // Sell filled after buyback accounting cleared position
+                // (live 2026-12-21: checkNotNull looped 4h, exposure
+                // wedged). Reconcile from ledger remaining + real fill.
+                val ticker=pendingExitTicker?:pendingEntry?.market?.ticker
+                val f=fill(x)
+                if(ticker!=null){
+                    val rem=(ledger.ledgerRemaining(ticker)?:java.math.BigDecimal.ZERO)
+                        .subtract(f.quantity).max(java.math.BigDecimal.ZERO)
+                    runCatching{ledger.patternExitApplied(ticker,x,f,rem)}
+                        .onFailure{ledger.log("PATTERN_EXIT_RECONCILE_SKIP","market=$ticker reason=${errorCode(it as Exception)}")}
+                }
+                ledger.log("PATTERN_EXIT_RECONCILED_NO_POSITION","market=$ticker filled=${f.quantity}; pending exit cleared")
+                pendingExit=null;pendingExitTicker=null
+            }
             if(x!=null&&pendingExit!=null){
                 val p=checkNotNull(position)
                 val f=fill(x)
@@ -1414,7 +1440,7 @@ internal class KalshiPatternLiveWorker(
                 require(remaining.signum()>=0)
                 ledger.patternExitApplied(p.market.ticker,x,f,remaining)
                 p.remaining=remaining
-                pendingExit=null
+                pendingExit=null;pendingExitTicker=null
                 if(remaining.signum()==0){
                     val dz=dzMarkets[p.market.ticker]
                     dz?.state?.onSold(dz.prev?.quote?.ask(p.rule.side));dz?.pendingSell=null;dz?.attempt=0
@@ -1454,8 +1480,21 @@ internal class KalshiPatternLiveWorker(
                 nextExitPoll=0L
                 wager=null
             }
+            fillReadFailures=0
             ledger.pendingAccounting("TRADING_ACTIVE")
         }catch(ex:Exception){
+            fillReadFailures++
+            if(fillReadFailures>=30){
+                // Never wedge forever: ask the provider. Flat there =
+                // clear pending; settlement verifies aggregate fills.
+                val open=runCatching{api.patternOpenPositions()}.getOrNull()
+                if(open!=null&&open.isEmpty()){
+                    ledger.log("EXPOSURE_RECONCILED_FLAT","fill-read failed $fillReadFailures times (${errorCode(ex)}); provider shows no open position, pending cleared for settlement")
+                    pendingEntry=null;pendingExit=null;pendingExitTicker=null;position=null;fillReadFailures=0
+                    return
+                }
+                fillReadFailures=0 // re-check provider in another 30
+            }
             ledger.log("PATTERN_FILL_READ",errorCode(ex))
             if(temporaryRead(ex)){
                 ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")

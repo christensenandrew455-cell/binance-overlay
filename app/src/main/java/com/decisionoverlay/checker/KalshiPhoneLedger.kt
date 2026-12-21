@@ -309,7 +309,7 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun deadZoneFastOutcome(ticker:String,side:String){
         require(side in setOf("YES","NO"))
         val st=writableDatabase.compileStatement(
-            "UPDATE pattern_orders SET outcome=?,mirrored=? WHERE ticker=? AND status IN ('CLAIMED','OPEN') AND outcome IN ('PENDING',?)")
+            "UPDATE pattern_orders SET outcome=?,mirrored=? WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING') AND outcome IN ('PENDING',?)")
         st.use{it.bindString(1,side);it.bindLong(2,if(side=="NO")1L else 0L)
             it.bindString(3,ticker);it.bindString(4,side);check(it.executeUpdateDelete()==1){"FAST_OUTCOME_MISMATCH $ticker"}}
     }
@@ -549,6 +549,9 @@ internal class KalshiPhoneLedger(context: Context) :
             check(it.executeUpdateDelete()==1){"EXIT_PENDING_ROW_MISMATCH ticker=$ticker"}}
         log("PATTERN_EXIT_SENT","market=$ticker reason=$reason")
     }
+    @Synchronized fun ledgerRemaining(ticker:String):java.math.BigDecimal? =
+        readableDatabase.rawQuery("SELECT remaining FROM pattern_orders WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING')",arrayOf(ticker))
+            .use{if(it.moveToFirst()&&!it.isNull(0))it.getString(0)?.toBigDecimal() else null}
     /** Only call after a proven pre-submit rejection. No exchange order exists for this attempt. */
     @Synchronized fun patternExitRejected(ticker:String,reason:String){
         val st=writableDatabase.compileStatement("UPDATE pattern_orders SET status='OPEN' WHERE ticker=? AND status='EXIT_PENDING'")
@@ -603,7 +606,7 @@ internal class KalshiPhoneLedger(context: Context) :
         db.beginTransaction()
         try{
             var flatMismatch:String?=null
-            db.rawQuery("SELECT buy_order,quantity,remaining FROM pattern_orders WHERE ticker=? AND rule_id=? AND status='OPEN'",
+            db.rawQuery("SELECT buy_order,quantity,remaining FROM pattern_orders WHERE ticker=? AND rule_id=? AND status IN ('OPEN','EXIT_PENDING')",
                 arrayOf(ticker,KalshiDeadZoneStrategy.RULE_ID.toString())).use{
                 check(it.moveToFirst()){"SETTLEMENT_LEDGER_ROW_MISSING ticker=$ticker"}
                 val ledgerQty=it.getString(1)?.toBigDecimal()?:java.math.BigDecimal.ZERO
@@ -621,7 +624,7 @@ internal class KalshiPhoneLedger(context: Context) :
             // Verified aggregate overwrites paid/fees/returned wholesale:
             // sell proceeds already in returned_micros are not added again.
             val st=db.compileStatement("""UPDATE pattern_orders SET status='SETTLED',quantity=?,remaining='0',paid_micros=?,fees_micros=?,
-                returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND rule_id=? AND status='OPEN'""")
+                returned_micros=?,settled=?,pnl_cents=? WHERE ticker=? AND rule_id=? AND status IN ('OPEN','EXIT_PENDING')""")
             st.use{
                 it.bindString(1,r.fill.quantity.toPlainString());it.bindLong(2,r.fill.notionalMicros)
                 it.bindLong(3,r.fill.feeMicros);it.bindLong(4,r.revenueMicros)
