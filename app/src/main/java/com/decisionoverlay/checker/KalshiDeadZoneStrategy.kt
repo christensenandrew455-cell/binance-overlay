@@ -11,7 +11,7 @@ import java.time.ZoneId
  * (guard 45 passed -> sell bid<=40; no guard -> sell bid<=35). Chop =
  * >=3 crossings of 40c (strict >40 state) in first 3m after first
  * buy, latched. In chop, holding also sells bid <= peak-5c (peak>=45);
- * after a trail sell only, buy back crossing up old peak-2c (level
+ * after EVERY sell (trail or stop), buy back crossing up peak-2c (level
  * <90c, cancelled below 40c, normal rebuy then applies). Climbing
  * rebuy (Andrew 2026-12-20): bounce = sold cycle peaking <48c;
  * normal rebuy level = 40+2*bounces capped 48c, reset on a cycle
@@ -19,7 +19,7 @@ import java.time.ZoneId
  * Repeat; hold to settlement if no sell.
  */
 internal object KalshiDeadZoneStrategy {
-    const val VERSION = "btc-buy40-stop30-asktrail48-peak2-noreset-v10"
+    const val VERSION = "btc-buy40-stop30-asktrail48-peak2-noreset-v11"
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
     const val MIN_BUDGET_CENTS = 42L // 40c buy mark + 2c limit cushion, 1 contract
@@ -137,7 +137,7 @@ internal object KalshiDeadZoneStrategy {
         var crossings: Int = 0; private set
         var firstBuyAtMs: Long = 0L; private set
         var above40: Boolean? = null; private set
-        // Armed after a chop trail sell only: max(old peak-2, escalated), <90c.
+        // Armed after every sell (trail or stop): old peak-2, <90c.
         var buybackLevel: BigDecimal? = null; private set
         var bounces: Int = 0; private set
         val rebuyLevel: BigDecimal get() = BUY
@@ -277,10 +277,13 @@ internal object KalshiDeadZoneStrategy {
             // Climbing rebuy: bounce (peak <48) raises next line +2c;
             // a cycle peaking >=48 resets it to 40.
             bounces = 0
-            buybackLevel = if (lastSellReason == "CHOP_TRAIL_SELL" && peak != null) {
+            // Andrew 2026-12-21: buyback after EVERY sell, stop included
+            // (peak 41, stop sell at 30, buyback crossing up 39). Same
+            // peak-2 rule as trail sells; >=90 done, no reset to 40.
+            buybackLevel = if (peak != null) {
                 val level = peak - BigDecimal(2)
-                if (level < CAP) level else null // >=90: done this market
-            } else null // stop sell: no rebuy
+                if (level > BigDecimal.ZERO && level < CAP) level else null
+            } else null
             lastSellReason = null
         }
         fun rule(): KalshiPatternCatalog.Rule? = side?.let {

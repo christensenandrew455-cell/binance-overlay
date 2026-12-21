@@ -76,8 +76,9 @@ test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
  assert.deepEqual(s.evidence(hitPrior,hit,prior,entry,
   {id:95,mirrored:false,markUnits:5800,cycle:2,percent:2,mode:"buyback"}),
   {id:95,mirrored:false,side:"YES",mode:"buyback",triggerUnits:5800,limitUnits:5800,markUnits:5800,cycle:2,percent:2});
- // Level at/above 90 rejected (model cap), level below 43 impossible.
- for(const markUnits of [9000,9200,4200])assert.deepEqual(
+ // Level at/above 90 rejected (model cap). Low levels are valid now:
+ // stop sell at peak 41 arms buyback 39 (Andrew 2026-12-21).
+ for(const markUnits of [9000,9200])assert.deepEqual(
   s.evidenceWithReason(hitPrior,hit,prior,entry,{id:95,mirrored:false,markUnits,cycle:2,percent:2,mode:"buyback"}),
   {reason:"PARAMS"});
  // Entry gapped past level+2 rejected; entry below level rejected.
@@ -87,9 +88,13 @@ test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
   {id:95,mirrored:false,markUnits:5800,cycle:2,percent:2,mode:"buyback"}),{reason:"BUYBACK_CROSS"});
  // NO side: NO ask=10000-yesBid; prior NO 57 (yesBid4300), entry NO 58 (yesBid4200)
  const nHitPrior=q(7400,7500,close-800000),nHit=q(8000,8100,close-799000);
+ // Stop-sell buyback evidence: peak 41, level 39, prior 38, entry 39.
+ assert.deepEqual(s.evidence(hitPrior,hit,q(3700,3800,close-600000),q(3800,3900,close-599000),
+  {id:95,mirrored:false,markUnits:3900,cycle:2,percent:2,mode:"buyback"}),
+  {id:95,mirrored:false,side:"YES",mode:"buyback",triggerUnits:3900,limitUnits:3900,markUnits:3900,cycle:2,percent:2});
  assert.equal(s.evidence(nHitPrior,nHit,q(4300,4400,close-600000),q(4200,4300,close-599000),
   {id:95,mirrored:true,markUnits:5800,cycle:3,percent:2,mode:"buyback"}).side,"NO");
- assert.equal(s.VERSION,"btc-buy40-stop30-asktrail48-peak2-noreset-v10");
+ assert.equal(s.VERSION,"btc-buy40-stop30-asktrail48-peak2-noreset-v11");
 });
 test("chop removed: observeChop inert",()=>{const c=s.validChop({firstBuyAtMs:100000,crossings:0,above40:true,chopActive:false},1000000);s.observeChop(c,3900,101000);assert.equal(c.crossings,0);});
 test("buyLimit floors trigger+2c onto valid tick",()=>{

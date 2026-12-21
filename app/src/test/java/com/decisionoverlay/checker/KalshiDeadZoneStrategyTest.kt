@@ -54,14 +54,40 @@ class KalshiDeadZoneStrategyTest {
         s.onSold(BigDecimal(56));assertEquals(BigDecimal(59),s.buybackLevel)
     }
     @Test fun stopSell30(){
-        val s=holding()
+        val s=holding() // bought 40, peak ask 40
+        s.observe(q(40,41)) // peak 41 (live 2026-12-21 14:15 shape)
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(30,31)))
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(29,30)))
         assertEquals("DEADZONE_STOP_SELL",s.lastSellReason)
-        s.onSold(BigDecimal(30));assertNull(s.buybackLevel)
-        // Stop sell = no rebuy, cross 40 does NOT buy
-        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(38,39)))
-        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(39,40)))
+        s.onSold(BigDecimal(30))
+        // Buyback after stop sell too: peak 41-2=39, cross UP only.
+        assertEquals(BigDecimal(39),s.buybackLevel)
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(24,25))) // falls: no buy
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(37,38))) // below: no buy
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(38,39))) // cross up 39
+        assertTrue(s.lastBuyWasBuyback);assertEquals(BigDecimal(39),s.lastTrigger)
+    }
+    @Test fun secondStopSellRearmsBuybackFromNewPeak(){
+        val s=holding();s.observe(q(40,41))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(29,30)))
+        s.onSold(BigDecimal(30));assertEquals(BigDecimal(39),s.buybackLevel)
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(37,38)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(38,39)))
+        s.onBuyFilled(BigDecimal(39)) // stop 29, peak 39
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(28,29)))
+        assertEquals("DEADZONE_STOP_SELL",s.lastSellReason)
+        s.onSold(BigDecimal(29));assertEquals(BigDecimal(37),s.buybackLevel) // new peak 39-2
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(35,36)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(36,37)))
+    }
+    @Test fun stopBuybackFallingThroughLevelNoBuy(){
+        val s=holding();s.observe(q(40,41))
+        assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(29,30)))
+        s.onSold(BigDecimal(30));assertEquals(BigDecimal(39),s.buybackLevel)
+        // Price above level then falling down through it: no buy.
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(44,45)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(37,38)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(39,40))) // fresh cross up, within +2
     }
     @Test fun fill42MovesLines(){
         val s=KalshiDeadZoneStrategy.State();s.seedSide("YES");s.onBuyFilled(BigDecimal(42))
@@ -112,7 +138,7 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(20L,KalshiDeadZoneStrategy.stake(1000,2))
         assertEquals(42L,KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
         assertEquals(0L,KalshiDeadZoneStrategy.stake(47,1))
-        assertEquals("btc-buy40-stop30-asktrail48-peak2-noreset-v10",KalshiDeadZoneStrategy.VERSION)
+        assertEquals("btc-buy40-stop30-asktrail48-peak2-noreset-v11",KalshiDeadZoneStrategy.VERSION)
     }
     @Test fun sellRetriesLevelTriggered(){
         val s=chopHolding();s.observe(q(60,61))

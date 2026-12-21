@@ -273,7 +273,7 @@ test("autoBuybackArm: below 40 no reset, only peak-2",async()=>{
   assert.ok(attempt);assert.equal(attempt.rule.mode,"buyback");
   assert.equal(attempt.rule.triggerUnits,4800);
 });
-test("autoBuybackArm: guard/lower/partial/zero/level>=90 never auto-arm",()=>{
+test("autoBuybackArm: guard/lower/partial/zero/level>=90 never auto-arm, stop arms",()=>{
   const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
   const kalshi=async()=>({});
   const base={receipt:{filled:"3.00"},rule:{side:"YES"},peakUnits:7200,qtyUnits:300,
@@ -286,6 +286,9 @@ test("autoBuybackArm: guard/lower/partial/zero/level>=90 never auto-arm",()=>{
   assert.equal(mk({...base,reason:"CHOP_TRAIL_SELL",receipt:{filled:"0.00"}}),null);
   assert.equal(mk({...base,reason:"CHOP_TRAIL_SELL",peakUnits:9200}),null); // level 90 cap
   assert.ok(mk({...base,reason:"CHOP_TRAIL_SELL",peakUnits:9100})); // level 89 ok
+  assert.ok(mk({...base,reason:"DEADZONE_STOP_SELL",peakUnits:4100})); // stop: level 39
+  assert.equal(mk({...base,reason:"DEADZONE_STOP_SELL",peakUnits:9200}),null); // level 90 cap
+  assert.equal(mk({...base,reason:"DEADZONE_STOP_SELL",receipt:{filled:"1.00"}}),null); // partial stop
 });
 
 test("no buy cap: cycle 6+ arms and buybacks",()=>{
@@ -319,4 +322,68 @@ test("new buy arm supersedes old arm for same market (double-buy guard)",async()
   const record=await fresh.submit(attempt);
   assert.equal(record.receipt.filled,"2.00");
   old.stop();fresh.stop();
+});
+
+test("autoBuybackArm after stop sell: peak41 stop30 fall25 cross up 39 buys",async()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const kalshi=async(m,p,b)=>({order:{order_id:"b1",client_order_id:b.client_order_id,fill_count:"2.00",remaining_count:"0.00"}});
+  // Live 2026-12-21 14:15 shape: bought 40, peak ask 41, stop-sold ask 30.
+  const record={reason:"DEADZONE_STOP_SELL",receipt:{filled:"2.00"},rule:{side:"YES"},
+    peakUnits:4100,qtyUnits:200,
+    chop:{firstBuyAtMs:close-800000,crossings:0,above40:false,chopActive:false}};
+  const bb=autoBuybackArm({claim,record,cycle:1,bounces:0,anchorCents:5000,
+    wagerCents:100,percent:2,kalshi,prevSample:q(2900,3000)});
+  assert.ok(bb);assert.equal(bb.levelUnits,3900);assert.equal(bb.cycle,2);
+  assert.equal(bb.observe(q(2400,2500)),null); // falls to 25: no buy
+  assert.equal(bb.observe(q(3700,3800)),null); // 38 < 39: no buy
+  const attempt=bb.observe(q(3800,3900)); // cross UP 39
+  assert.ok(attempt);assert.equal(attempt.rule.mode,"buyback");
+  assert.equal(attempt.rule.triggerUnits,3900);
+  const rec=await bb.submit(attempt);
+  assert.equal(rec.limitUnits,4100);assert.equal(rec.receipt.filled,"2.00");
+  assert.equal(bb.observe(q(3900,4000)),null); // one attempt, no double-buy
+});
+test("stop buyback: falling through level / sitting below never buys",()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const kalshi=async()=>({order:{order_id:"b",fill_count:"1.00",remaining_count:"0.00"}});
+  const record={reason:"DEADZONE_STOP_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},
+    peakUnits:4100,qtyUnits:100,
+    chop:{firstBuyAtMs:close-800000,crossings:0,above40:false,chopActive:false}};
+  const bb=autoBuybackArm({claim,record,cycle:1,bounces:0,anchorCents:5000,
+    wagerCents:100,percent:2,kalshi,prevSample:q(4400,4500)});
+  assert.equal(bb.observe(q(3900,4000)),null); // falling 45->40, above level: no buy
+  assert.equal(bb.observe(q(3700,3800)),null); // crosses DOWN through 39: no buy
+  assert.equal(bb.observe(q(2400,2500)),null); // keeps falling: no buy
+  assert.equal(bb.observe(q(3700,3800)),null); // back to 38, still below: no buy
+  assert.ok(bb.observe(q(4000,4100))); // cross up through 39 (within +2): buy
+});
+test("stop buyback: no buys in last 2 minutes",()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const kalshi=async()=>({order:{order_id:"b",fill_count:"1.00",remaining_count:"0.00"}});
+  const record={reason:"DEADZONE_STOP_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},
+    peakUnits:4100,qtyUnits:100,
+    chop:{firstBuyAtMs:close-800000,crossings:0,above40:false,chopActive:false}};
+  const bb=autoBuybackArm({claim,record,cycle:1,bounces:0,anchorCents:5000,
+    wagerCents:100,percent:2,kalshi,prevSample:q(2900,3000,close-130000)});
+  assert.equal(bb.observe(q(3700,3800,close-125000)),null);
+  assert.equal(bb.observe(q(3800,3900,close-60000)),null); // cross up 39 but last 2min
+});
+test("second stop sell re-arms buyback from its own peak",()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const kalshi=async()=>({order:{order_id:"b",fill_count:"1.00",remaining_count:"0.00"}});
+  const chop={firstBuyAtMs:close-800000,crossings:0,above40:false,chopActive:false};
+  // Buyback filled at 39, peaked 40, stop-sold at 29: new level 38.
+  const bb=autoBuybackArm({claim,cycle:2,bounces:0,anchorCents:5000,wagerCents:100,
+    percent:2,kalshi,prevSample:q(2800,2900),
+    record:{reason:"DEADZONE_STOP_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},
+      peakUnits:4000,qtyUnits:100,chop}});
+  assert.ok(bb);assert.equal(bb.levelUnits,3800);assert.equal(bb.cycle,3);
+  assert.equal(bb.observe(q(3600,3700)),null);
+  assert.ok(bb.observe(q(3700,3800))); // cross up 38
+});
+test("phone-seeded buyback arm accepts low stop level 39, rejects >=90",()=>{
+  const{a}=arm({mode:"buyback",seed:{side:"YES",levelUnits:3900},cycle:2});
+  assert.equal(a.observe(q(2400,2500)),null);
+  assert.ok(a.observe(q(3800,3900)));a.stop();
+  assert.throws(()=>arm({mode:"buyback",seed:{side:"YES",levelUnits:9000},cycle:2}),/FAST_ARM_SEED/);
 });
