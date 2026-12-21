@@ -199,6 +199,12 @@ class KalshiRearmPolicyTest {
         assertTrue(fastUnknownDegrades(false))
         assertFalse(fastUnknownDegrades(true))
     }
+    @Test fun fastResultNoMarketFlatDegradesExposureLocks(){
+        // Live 2026-12-21 build 1044: buyback filled, result frame
+        // force-stopped NO_MARKET while flat. Degrade, never lock.
+        assertTrue(fastResultNoMarketDegrades(false))
+        assertFalse(fastResultNoMarketDegrades(true))
+    }
     @Test fun streamOffDefersWhileArmLiveAndInvalidMarketsAtCloseIsPlanned(){
         // Live 2026-12-19 16:27: cross filled 2 NO, price fell below 34,
         // phone closed armed stream, fast_result lost, -2.00 stood down.

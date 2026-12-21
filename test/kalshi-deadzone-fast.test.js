@@ -54,7 +54,7 @@ test("no buy above 42 ask, no second fire",async()=>{
 test("cached open position blocks definite, unknown order outcome not definite",async()=>{
   const hitPrior=q(7900,8000),hit=q(8000,8100);
   const{a}=arm({seed:{side:"NO",hitPrior,hit}});
-  a.cache={positions:[{ticker:"X"}],funds:{equityCents:1,cashCents:1,exchangeCashCents:1}};
+  a.cache={positions:[{ticker:claim.ticker}],funds:{equityCents:1,cashCents:1,exchangeCashCents:1}};
   a.cacheAt=Date.now();
   a.observe(q(6100,6200));
   const attempt=a.observe(q(6000,6100));
@@ -293,4 +293,30 @@ test("no buy cap: cycle 6+ arms and buybacks",()=>{
   assert.ok(arm({cycle:20}).a);
   const record={reason:"CHOP_TRAIL_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},peakUnits:7200,qtyUnits:100};
   assert.equal(autoBuybackArm({claim,record,cycle:20,bounces:0,anchorCents:5000,wagerCents:100,percent:2,kalshi:async()=>({})}).cycle,21);
+});
+
+test("other-market cached position does not block this cross (live 2026-12-21)",async()=>{
+  const hitPrior=q(7900,8000),hit=q(8000,8100);
+  const{a}=arm({seed:{side:"NO",hitPrior,hit}});
+  a.cache={positions:[{ticker:"KXBTC15M-OTHER"}],funds:{equityCents:5000,cashCents:5000,exchangeCashCents:5000}};
+  a.cacheAt=Date.now();
+  a.observe(q(6100,6200));
+  const attempt=a.observe(q(6000,6100));
+  const record=await a.submit(attempt);
+  assert.equal(record.receipt.filled,"2.00");
+  a.stop();
+});
+test("new buy arm supersedes old arm for same market (double-buy guard)",async()=>{
+  const hitPrior=q(7900,8000),hit=q(8000,8100);
+  const{a:old}=arm({seed:{side:"NO",hitPrior,hit}});old.start();
+  const{a:fresh}=arm({seed:{side:"NO",hitPrior,hit}});fresh.start();
+  assert.equal(old.disarmed,true);
+  old.observe(q(6100,6200));
+  assert.equal(old.observe(q(6000,6100)),null); // superseded: never fires
+  fresh.observe(q(6100,6200));
+  const attempt=fresh.observe(q(6000,6100));
+  assert.ok(attempt);
+  const record=await fresh.submit(attempt);
+  assert.equal(record.receipt.filled,"2.00");
+  old.stop();fresh.stop();
 });

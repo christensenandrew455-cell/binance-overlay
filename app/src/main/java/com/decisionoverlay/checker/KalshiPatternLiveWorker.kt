@@ -191,6 +191,14 @@ internal fun phoneWatchRestartAllowed(latchOn:Boolean,lastPhoneAsk:java.math.Big
  * never force-stop the whole trader (live 2026-12-19 00:43 flat). */
 internal fun fastUnknownDegrades(exposure:Boolean):Boolean=!exposure
 
+/** fast_result for a market the phone cannot resolve (live 2026-12-21
+ * 12:41 build 1044: buyback filled 1 @63, result frame force-stopped
+ * NO_MARKET, contract held unrecorded to settlement +$1). Flat with no
+ * exposure: stand that market down, settlement verifies; never lock
+ * the whole trader. With exposure the order outcome is truly unknown
+ * against a live position: force. */
+internal fun fastResultNoMarketDegrades(exposure:Boolean):Boolean=!exposure
+
 /**
  * Real-order foreground worker, never paper fills. One account-wide open position.
  * Exact minute observations from the authenticated bridge; no fabricated/backfilled quotes.
@@ -748,8 +756,17 @@ internal class KalshiPatternLiveWorker(
      * stream mid-submit, ledger flat, -5 NO stood down to settlement).
      * Server rebuilds the signed receipt from the filled order; record
      * it like a normal fill and arm the sell. False = keep standdown. */
+    /** markets/upcoming are keyed by COIN, not ticker: markets[ticker]
+     * always missed (root cause of the 2026-12-21 NO_MARKET force-stop
+     * after the auto-buyback fill, fastMarket having been cleared on
+     * sell rotation). Resolve by ticker value, then per-market state. */
+    private fun marketForTicker(ticker:String):KalshiPhoneApi.PatternMarket?=
+        markets.values.firstOrNull{it.ticker==ticker}
+            ?:upcoming.values.firstOrNull{it.ticker==ticker}
+            ?:dzMarkets[ticker]?.market
+            ?:fastMarket?.takeIf{it.ticker==ticker}
     private fun adoptExtraPosition(ticker:String):Boolean{
-        val m=markets[ticker]?:fastMarket?.takeIf{it.ticker==ticker}?:return false
+        val m=marketForTicker(ticker)?:return false
         val dz=dzMarkets[ticker]?:return false
         if(position!=null||pendingEntry!=null||pendingExit!=null)return false
         val adopted=runCatching{api.patternAdoptPosition(ticker)}.getOrElse{
@@ -783,11 +800,22 @@ internal class KalshiPatternLiveWorker(
         val ticker=e.optString("ticker")
         when(e.optString("type")){
             "fast_result"->{
-                val m=markets[ticker]?:fastMarket?:run{force("DEADZONE_FAST_RESULT_NO_MARKET");return}
+                val m=marketForTicker(ticker)?:run{
+                    if(fastResultNoMarketDegrades(exposure())){
+                        dzMarkets[ticker]?.unknownOrder=true;armSuppressedTicker=ticker
+                        liveStreamArmed=false;armedTicker=null
+                        ledger.log("DEADZONE_FAST_RESULT_NO_MARKET_DEGRADED","market=$ticker flat, no exposure; standing down this market only, settlement will verify any order, trading continues")
+                        plainNotify("fast-result-no-market:$ticker","Trade needs checking",
+                            "A buy result could not be matched to its market — no new buys in this market; it will be checked at settlement.")
+                    }else force("DEADZONE_FAST_RESULT_NO_MARKET")
+                    return}
                 val dz=dzMarkets.getOrPut(ticker){Dz(m)}
                 try{
                     val result=e.getJSONObject("result")
                     val receipt=api.patternReceipt(result)
+                    if(dz.receipt?.orderId==receipt.orderId){
+                        ledger.log("DEADZONE_FAST_BUY_DUPLICATE","market=$ticker order=${receipt.orderId} already recorded; ignoring duplicate result frame")
+                        return}
                     val side=e.getString("side")
                     val rule=KalshiPatternCatalog.Rule(KalshiDeadZoneStrategy.RULE_ID,side=="NO",20,40,0,15,side,0,24,0,0,0,KalshiDeadZoneStrategy.coins)
                     dz.cycle=armedCycle;dz.armNoOrder=false
@@ -944,7 +972,7 @@ internal class KalshiPatternLiveWorker(
                 // may still be pending; fast_result can follow at once.
                 autoBuybackArmedTicker=ticker;autoBuybackDeadlineMs=0L
                 liveStreamArmed=true;armedTicker=ticker;armedCycle=e.optInt("cycle",armedCycle+1)
-                if(fastMarket?.ticker!=ticker)fastMarket=markets[ticker]?:fastMarket
+                if(fastMarket?.ticker!=ticker)fastMarket=marketForTicker(ticker)?:fastMarket
                 ledger.log("DEADZONE_FAST_ARM","market=$ticker cycle=$armedCycle side=${e.optString("side")} mode=buyback level=${java.math.BigDecimal(e.optInt("levelUnits")).movePointLeft(2)} rebuyLevel=${java.math.BigDecimal(e.optInt("rebuyUnits")).movePointLeft(2)} bounces=${e.optInt("bounces")} auto=true same-stream, no rotation gap")
             }
             "sell_armed"->{
