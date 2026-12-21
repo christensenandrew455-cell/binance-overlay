@@ -19,7 +19,7 @@ import java.time.ZoneId
  * Repeat; hold to settlement if no sell.
  */
 internal object KalshiDeadZoneStrategy {
-    const val VERSION = "btc-buy40-stop30-asktrail48-peak2-noreset-v11"
+    const val VERSION = "btc-buy40-stop30-asktrail12-peak-noreset-v12"
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
     const val MIN_BUDGET_CENTS = 42L // 40c buy mark + 2c limit cushion, 1 contract
@@ -31,7 +31,7 @@ internal object KalshiDeadZoneStrategy {
     val coins = setOf("BTC")
     private val HIT = BigDecimal(20)
     private val BUY = BigDecimal(40)
-    private val TRAIL = BigDecimal(5)
+    private val TRAIL = BigDecimal(12) // trail12 Andrew 2026-12-21
     private val GUARD = BigDecimal(48)
     private val LOWER = BigDecimal(30)
     private val CAP = BigDecimal(90) // buyback level must be <90c (model)
@@ -137,7 +137,7 @@ internal object KalshiDeadZoneStrategy {
         var crossings: Int = 0; private set
         var firstBuyAtMs: Long = 0L; private set
         var above40: Boolean? = null; private set
-        // Armed after every sell (trail or stop): old peak-2, <90c.
+        // Armed after every sell (trail or stop): old peak, <90c.
         var buybackLevel: BigDecimal? = null; private set
         var bounces: Int = 0; private set
         val rebuyLevel: BigDecimal get() = BUY
@@ -145,7 +145,7 @@ internal object KalshiDeadZoneStrategy {
         val stopLevel: BigDecimal get() = fillPrice - BigDecimal(10)
         val trailArmLevel: BigDecimal get() = fillPrice + BigDecimal(8)
         var lastSellReason: String? = null; private set
-        // Trigger (cents) of the last BUY signal: 40 cross, peak-2 buyback.
+        // Trigger (cents) of the last BUY signal: 40 cross, at-peak buyback.
         var lastTrigger: BigDecimal = BUY; private set
         var lastBuyWasBuyback: Boolean = false; private set
         private var prevAskYes: BigDecimal? = null
@@ -226,13 +226,13 @@ internal object KalshiDeadZoneStrategy {
                 val pf = peakBeforeFill
                 if (ask > BigDecimal.ZERO && ask < BigDecimal(100) &&
                     (pf == null || ask > pf)) peakBeforeFill = ask
-                if (ask >= GUARD) guardBeforeFill = true
+                if (ask >= lastTrigger + BigDecimal(8)) guardBeforeFill = true // fill+8 arm, not absolute 48
                 return Signal.NONE
             }
             val level = buybackLevel
             if (level != null) {
-                // Only cross UP peak-2. Falls to 35 then cross 40: NO buy;
-                // must come back up through peak-2 (Andrew 2026-12-21).
+                // Only cross UP peak. Falls to 35 then cross 40: NO buy;
+                // must come back up through peak (Andrew 2026-12-21).
                 if (pAsk != null && pAsk < level && ask >= level &&
                     ask <= level + BigDecimal(2)) {
                     awaitingFill = true; peakBeforeFill = ask
@@ -268,7 +268,7 @@ internal object KalshiDeadZoneStrategy {
         fun onBuyNoFill(currentAsk: BigDecimal? = null) {
             awaitingFill = false; peakBeforeFill = null; guardBeforeFill = false
             // Buyback cross consumed with no fill: level stays armed,
-            // fresh cross up peak-2 required. Never cancels to 40.
+            // fresh cross up peak required. Never cancels to 40.
         }
         fun onSold(currentAsk: BigDecimal? = null) {
             val peak = peakAsk
@@ -278,10 +278,10 @@ internal object KalshiDeadZoneStrategy {
             // a cycle peaking >=48 resets it to 40.
             bounces = 0
             // Andrew 2026-12-21: buyback after EVERY sell, stop included
-            // (peak 41, stop sell at 30, buyback crossing up 39). Same
-            // peak-2 rule as trail sells; >=90 done, no reset to 40.
+            // (peak 41, stop sell at 30, buyback crossing up 41). Same
+            // at-peak rule as trail sells; peak>=90 done, no reset to 40.
             buybackLevel = if (peak != null) {
-                val level = peak - BigDecimal(2)
+                val level = peak // buyback at peak, Andrew 2026-12-21
                 if (level > BigDecimal.ZERO && level < CAP) level else null
             } else null
             lastSellReason = null

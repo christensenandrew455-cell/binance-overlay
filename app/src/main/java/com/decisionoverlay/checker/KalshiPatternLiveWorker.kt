@@ -1854,7 +1854,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BUY40 STOP30 TRAIL48 BTC only; first side to 20c locks; buy cross up 40c limit42; stop fill-10; trail arms fill+8 trail5 sell peak-5; buyback after EVERY sell incl stop, cross UP peak-2 <90, no reset to 40; trail/stop on ask; sell floor line-3; no buys last 2min; fill-relative lines; no buy cap; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch, server stream in position/takeover; 160 contracts max; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","BUY40 STOP30 TRAIL48 BTC only; first side to 20c locks; buy cross up 40c limit42; stop fill-10; trail arms fill+8 trail12 sell peak-12; buyback after EVERY sell incl stop, cross UP peak <90, no reset to 40; trail/stop on ask; sell floor line-3; no buys last 2min; fill-relative lines; no buy cap; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch, server stream in position/takeover; 160 contracts max; -10%/+25% daily cutoffs")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace

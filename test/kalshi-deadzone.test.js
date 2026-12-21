@@ -69,7 +69,7 @@ test("sentinel ask, out-of-window hit and any 45c mark are rejected",()=>{
   s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,id}),{reason:"RULE"});
 });
 
-test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
+test("buyback evidence: at-peak cross, level<90, NO orientation",()=>{
  const hitPrior=q(2400,2500,close-800000),hit=q(1900,2000,close-799000);
  // Peak was 60, level 58: prior ask 57, entry 58
  const prior=q(5600,5700,close-600000),entry=q(5700,5800,close-599000);
@@ -77,7 +77,7 @@ test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
   {id:95,mirrored:false,markUnits:5800,cycle:2,percent:2,mode:"buyback"}),
   {id:95,mirrored:false,side:"YES",mode:"buyback",triggerUnits:5800,limitUnits:5800,markUnits:5800,cycle:2,percent:2});
  // Level at/above 90 rejected (model cap). Low levels are valid now:
- // stop sell at peak 41 arms buyback 39 (Andrew 2026-12-21).
+ // stop sell at peak 41 arms buyback 41 (Andrew 2026-12-21).
  for(const markUnits of [9000,9200])assert.deepEqual(
   s.evidenceWithReason(hitPrior,hit,prior,entry,{id:95,mirrored:false,markUnits,cycle:2,percent:2,mode:"buyback"}),
   {reason:"PARAMS"});
@@ -94,7 +94,7 @@ test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
   {id:95,mirrored:false,side:"YES",mode:"buyback",triggerUnits:3900,limitUnits:3900,markUnits:3900,cycle:2,percent:2});
  assert.equal(s.evidence(nHitPrior,nHit,q(4300,4400,close-600000),q(4200,4300,close-599000),
   {id:95,mirrored:true,markUnits:5800,cycle:3,percent:2,mode:"buyback"}).side,"NO");
- assert.equal(s.VERSION,"btc-buy40-stop30-asktrail48-peak2-noreset-v11");
+ assert.equal(s.VERSION,"btc-buy40-stop30-asktrail12-peak-noreset-v12");assert.equal(s.TRAIL_UNITS,1200);assert.equal(s.BUYBACK_UNITS,0);
 });
 test("chop removed: observeChop inert",()=>{const c=s.validChop({firstBuyAtMs:100000,crossings:0,above40:true,chopActive:false},1000000);s.observeChop(c,3900,101000);assert.equal(c.crossings,0);});
 test("buyLimit floors trigger+2c onto valid tick",()=>{
