@@ -545,7 +545,7 @@ internal class KalshiPatternLiveWorker(
         var totalBought=BigDecimal.ZERO
         var pendingSell:KalshiDeadZoneStrategy.Signal?=null
         var armNoOrder=false // server fast_idle proof: arm never fired
-        var unknownOrder=false // fast_unknown while flat: stand down, settle-verify
+        var unknownOrder=false; var maxBuysLogged=false // fast_unknown while flat: stand down, settle-verify
         var nextSellAt=0L
     }
     private val dzMarkets=linkedMapOf<String,Dz>()
@@ -657,6 +657,10 @@ internal class KalshiPatternLiveWorker(
         val budget=desiredBudget(m.ticker);val anchor=ledger.status().anchor
         if(budget<=0L||anchor<=0L)return blocked("BUDGET_NOT_READY budget=$budget")
         val dz=dzMarkets.getOrPut(m.ticker){Dz(m)}
+        if(KalshiDeadZoneStrategy.buyCapReached(dz.cycle)){
+            if(!dz.maxBuysLogged){dz.maxBuysLogged=true
+                ledger.log("DEADZONE_MAX_BUYS","market=${m.ticker} buys=${dz.cycle} max=${KalshiDeadZoneStrategy.MAX_BUYS_PER_MARKET}; no more buys this market, sell/settlement unchanged")}
+            return blocked("MAX_BUYS buys=${dz.cycle}")}
         if(dz.state.holding||dz.rejectedAttempts>=3)return blocked("HOLDING_OR_STOOD_DOWN")
         if(!dz.claimed){
             if(!ledger.claimFastMarket(m.ticker))
@@ -715,7 +719,7 @@ internal class KalshiPatternLiveWorker(
             .put("chop",chopJson(dz.state))
             .put("cycle",dz.cycle)
             .put("attempt",sellArmedAttempt)
-            .put("autoBuyback",true).put("anchorCents",ledger.status().anchor)
+            .put("autoBuyback",!KalshiDeadZoneStrategy.buyCapReached(dz.cycle)).put("anchorCents",ledger.status().anchor)
             .put("wagerCents",marketStakes[m.ticker]?:ledger.dailyStake())
             .put("percent",ledger.selectedPercent()).put("bounces",dz.state.bounces)
         ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty peak=${dz.state.peakBid} guard=${dz.state.guardPassed} chop=${dz.state.chopActive} attempt=$sellArmedAttempt provisional=${p==null}")
@@ -818,7 +822,7 @@ internal class KalshiPatternLiveWorker(
                         if(dz.totalBought.signum()==0){ledger.deadZoneNoFill(ticker);dz.claimed=false}
                         // Buyback zero-fill before sell accounting: re-arm
                         // only once flat, never rotate over pending exit.
-                        if(pendingExit!=null)rearmPendingTicker=ticker else rotateStreamForRearm()
+                        if(KalshiDeadZoneStrategy.buyCapReached(dz.cycle)){if(!dz.maxBuysLogged){dz.maxBuysLogged=true;ledger.log("DEADZONE_MAX_BUYS","market=$ticker buys=${dz.cycle} max=${KalshiDeadZoneStrategy.MAX_BUYS_PER_MARKET}; zero-fill attempt counts, no more buys this market")}}else if(pendingExit!=null)rearmPendingTicker=ticker else rotateStreamForRearm()
                         return
                     }
                     ledger.deadZoneFastOutcome(ticker,side)
@@ -886,7 +890,7 @@ internal class KalshiPatternLiveWorker(
                 // Definite rejection, no order placed: re-arm server-side
                 // for the next fresh cross (same cycle idempotency key if
                 // no buy was recorded). FAST_DISARMED faults suppress.
-                if(!reason.startsWith("FAST_DISARMED")&&armSuppressedTicker!=ticker){rearmPendingTicker=ticker
+                if(!reason.startsWith("FAST_DISARMED")&&armSuppressedTicker!=ticker&&armedCycle<KalshiDeadZoneStrategy.MAX_BUYS_PER_MARKET){rearmPendingTicker=ticker
                     // Position-cache rejections must not re-arm every second
                     // (live thrash + missed-buy spam); wait for cache refresh.
                     if(reason.contains("OPEN_POSITION"))rearmNotBeforeMs=KalshiServerClock.nowMs()+15_000L}
@@ -964,8 +968,12 @@ internal class KalshiPatternLiveWorker(
                     // Full fill only: partial/zero trail sell never
                     // auto-arms buyback and must rotate to re-arm sell.
                     if(reason=="CHOP_TRAIL_SELL"&&receipt.filled.signum()>0&&
-                        (position==null||receipt.filled>=position!!.remaining))
+                        (position==null||receipt.filled>=position!!.remaining)&&
+                        dz?.let{!KalshiDeadZoneStrategy.buyCapReached(it.cycle)}==true)
                         autoBuybackDeadlineMs=KalshiServerClock.nowMs()+2500L
+                    if(dz!=null&&KalshiDeadZoneStrategy.buyCapReached(dz.cycle)&&!dz.maxBuysLogged){
+                        dz.maxBuysLogged=true
+                        ledger.log("DEADZONE_MAX_BUYS","market=$ticker buys=${dz.cycle} max=${KalshiDeadZoneStrategy.MAX_BUYS_PER_MARKET}; no buyback, sell/settlement unchanged")}
                     ledger.patternExitPending(ticker,reason)
                     ledger.patternReceiptRecorded(ticker,receipt,exit=true)
                     pendingExit=receipt;ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
@@ -1117,6 +1125,10 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun dzBuy(m:KalshiPhoneApi.PatternMarket,dz:Dz,prior:KalshiPhoneApi.PatternSample?,entry:KalshiPhoneApi.PatternSample){
+        if(KalshiDeadZoneStrategy.buyCapReached(dz.cycle)){
+            if(!dz.maxBuysLogged){dz.maxBuysLogged=true
+                ledger.log("DEADZONE_MAX_BUYS","market=${m.ticker} buys=${dz.cycle} max=${KalshiDeadZoneStrategy.MAX_BUYS_PER_MARKET}; no more buys this market, sell/settlement unchanged")}
+            return}
         if(dz.unknownOrder){ // stood-down market: never buy over a possible hidden fill
             ledger.log("DEADZONE_SKIP","market=${m.ticker} reason=UNKNOWN_ORDER_STANDDOWN");return}
         if(!phoneBuyAllowed(serverTakeover)){
@@ -1772,7 +1784,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","CHOP TRAIL5 PEAK-2 BTC only; first side to 20c locks; first buy cross up 40c; dead-zone exits guard45->sell40/no-guard sell35; chop (>=3 crossings of 40 in first 3m) trail sell bid<=peak-5c peak>=45, buyback cross max(old peak-2c,climbing rebuy) <90c cancelled below 40; climbing rebuy +2c per bounce peaking <48c capped 48c reset peak>=48c; repeat; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch normally, server stream at 35/exposure, server takeover if phone quotes stale; 160 contracts maximum; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","CHOP TRAIL5 PEAK-2 BTC only; first side to 20c locks; first buy cross up 40c; dead-zone exits guard45->sell40/no-guard sell35; chop (>=3 crossings of 40 in first 3m) trail sell bid<=peak-5c peak>=45, buyback cross max(old peak-2c,climbing rebuy) <90c cancelled below 40; climbing rebuy +2c per bounce peaking <48c capped 48c reset peak>=48c; max 5 buys per market; repeat next market; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch normally, server stream at 35/exposure, server takeover if phone quotes stale; 160 contracts maximum; -10%/+25% daily cutoffs")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace

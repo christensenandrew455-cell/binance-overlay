@@ -146,3 +146,12 @@ test("chop sell arm counts crossings, latches, then trails",()=>{
   assert.equal(b.observe(q(3900,4000)),null); // 44-5=39 but peak<45, no guard
   assert.equal(b.observe(q(3500,3600)).reason,"DEADZONE_LOWER_SELL_35");
 });
+
+test("sell arm still works after 5th buy (cap blocks buys only)",()=>{
+  const {autoSellArm}=require("../lib/kalshi-deadzone-sell-fast");
+  const kalshi=async()=>({});
+  const record={receipt:{filled:"1.00"},rule:{side:"YES"},peakUnits:4000,
+    chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}};
+  const a=autoSellArm({claim,record,cycle:5,kalshi});
+  assert.ok(a);assert.equal(a.cycle,5);
+});

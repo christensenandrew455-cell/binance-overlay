@@ -113,7 +113,7 @@ test("zero-fill receipt corrected from actual fills (live cycle7)",async()=>{
     if(path.startsWith("/portfolio/fills"))return{fills:[{fill_id:"f1",order_id:"o7",ticker:claim.ticker,exchange_index:0,
       book_side:"ask",count_fp:"1.00",yes_price_dollars:"0.6000",no_price_dollars:"0.4000",fee_cost:"0.016800"}],cursor:""};
     throw new Error("unexpected "+path);};
-  const{a}=arm({seed:{side:"NO",hitPrior,hit},cycle:7,kalshi});
+  const{a}=arm({seed:{side:"NO",hitPrior,hit},cycle:4,kalshi});
   a.observe(q(6100,6200));
   const record=await a.submit(a.observe(q(6000,6100)));
   assert.equal(record.receipt.filled,"1.00");
@@ -182,7 +182,7 @@ test("buyback arm: cross peak-2 fires, sizing by limit, NO orientation",async()=
   assert.equal(d.observe(q(4300,4400)),null); // NO ask 5700
   assert.ok(d.observe(q(4200,4300)));d.stop();
   // Stake too small for 1 contract at buyback limit: definite, no order
-  const e=arm({mode:"buyback",seed:{side:"YES",levelUnits:8800},cycle:6,wagerCents:50});
+  const e=arm({mode:"buyback",seed:{side:"YES",levelUnits:8800},cycle:5,wagerCents:50});
   e.a.observe(q(8600,8700));
   const att2=e.a.observe(q(8700,8800));
   await assert.rejects(e.a.submit(att2),/PATTERN_BUDGET_UNAVAILABLE/);
@@ -280,4 +280,27 @@ test("autoBuybackArm: guard/lower/partial/zero/level>=90 never auto-arm",()=>{
   assert.equal(mk({...base,reason:"CHOP_TRAIL_SELL",receipt:{filled:"0.00"}}),null);
   assert.equal(mk({...base,reason:"CHOP_TRAIL_SELL",peakUnits:9200}),null); // level 90 cap
   assert.ok(mk({...base,reason:"CHOP_TRAIL_SELL",peakUnits:9100})); // level 89 ok
+});
+
+test("max 5 buys: cycle 5 arms, cycle 6 rejected, no auto-buyback after 5th",()=>{
+  const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
+  const dz=require("../lib/kalshi-deadzone");
+  assert.equal(dz.MAX_BUYS_PER_MARKET,5);
+  assert.ok(arm({cycle:5}).a);
+  assert.throws(()=>arm({cycle:6}),/DEADZONE_MAX_BUYS/);
+  const kalshi=async()=>({});
+  const record={reason:"CHOP_TRAIL_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},
+    peakUnits:7200,qtyUnits:100,
+    chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}};
+  const mk=cycle=>autoBuybackArm({claim,record,cycle,bounces:0,anchorCents:5000,
+    wagerCents:100,percent:2,kalshi});
+  assert.equal(mk(4).cycle,5); // 4th sold -> 5th buyback allowed
+  assert.equal(mk(5),null);    // 5th sold -> no 6th buy
+  // Phone direct-buy evidence path also caps at 5.
+  const s=(bid,ask,seq)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,
+    observedAt:close-500000+seq*1000,streamId:"s",streamSeq:seq,yesBid:bid,yesAsk:ask});
+  const ev=cycle=>dz.evidenceWithReason(s(7900,8000,1),s(8000,8100,2),s(6100,6200,3),s(6000,6100,4),
+    {id:dz.RULE_ID,mirrored:true,markUnits:4000,cycle,percent:2});
+  assert.ok(ev(5).rule);
+  assert.equal(ev(6).reason,"MAX_BUYS");
 });

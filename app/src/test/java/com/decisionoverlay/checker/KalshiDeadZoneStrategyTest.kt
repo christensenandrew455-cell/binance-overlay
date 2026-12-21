@@ -136,7 +136,7 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(20L,KalshiDeadZoneStrategy.stake(1000,2))
         assertEquals(42L,KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)
         assertEquals(0L,KalshiDeadZoneStrategy.stake(47,1))
-        assertEquals("btc-chop-trail5-peak2-climb2-v7",KalshiDeadZoneStrategy.VERSION)
+        assertEquals("btc-chop-trail5-peak2-climb2-max5-v8",KalshiDeadZoneStrategy.VERSION)
     }
     @Test fun sellRetriesLevelTriggered(){
         val s=chopHolding();s.observe(q(60,61))
@@ -195,5 +195,11 @@ class KalshiDeadZoneStrategyTest {
         s.onBuyFilled(BigDecimal(40))
         // NO bid 35, no guard: lower sell.
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(64,65)))
+    }
+    @Test fun maxFiveBuysPerMarket(){
+        assertEquals(5,KalshiDeadZoneStrategy.MAX_BUYS_PER_MARKET)
+        assertFalse(KalshiDeadZoneStrategy.buyCapReached(4))
+        assertTrue(KalshiDeadZoneStrategy.buyCapReached(5))
+        assertTrue(KalshiDeadZoneStrategy.buyCapReached(6))
     }
 }

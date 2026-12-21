@@ -19,11 +19,13 @@ import java.time.ZoneId
  * Repeat; hold to settlement if no sell.
  */
 internal object KalshiDeadZoneStrategy {
-    const val VERSION = "btc-chop-trail5-peak2-climb2-v7"
+    const val VERSION = "btc-chop-trail5-peak2-climb2-max5-v8"
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
     const val MIN_BUDGET_CENTS = 42L // 40c buy mark + 2c limit cushion, 1 contract
     const val MAX_CONTRACTS = 160
+    const val MAX_BUYS_PER_MARKET = 5 // Andrew 2026-12-20; cycle=buy attempt, zero-fill counts
+    fun buyCapReached(cycle:Int)=cycle>=MAX_BUYS_PER_MARKET
     val PERCENTS = listOf(1, 2, 5, 10)
     const val DEFAULT_PERCENT = 2
     val coins = setOf("BTC")

@@ -89,7 +89,7 @@ test("buyback evidence: peak-2 cross, level<90, NO orientation",()=>{
  const nHitPrior=q(7400,7500,close-800000),nHit=q(8000,8100,close-799000);
  assert.equal(s.evidence(nHitPrior,nHit,q(4300,4400,close-600000),q(4200,4300,close-599000),
   {id:95,mirrored:true,markUnits:5800,cycle:3,percent:2,mode:"buyback"}).side,"NO");
- assert.equal(s.VERSION,"btc-chop-trail5-peak2-climb2-v7");
+ assert.equal(s.VERSION,"btc-chop-trail5-peak2-climb2-max5-v8");
 });
 test("chop counting: 3 crossings in 3m latch, window expires",()=>{
  const c=s.validChop({firstBuyAtMs:100000,crossings:0,above40:true,chopActive:false},100000+900000);
