@@ -656,18 +656,18 @@ module.exports=async function handler(req,res){
           sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,qty:a.qty,
             guardPassed:a.guardPassed===true,mode:a.mode,peakUnits:a.peakUnits,chop:a.chop,cycle:a.cycle,attempt:a.attempt,kalshi,
             autoBuyback:a.autoBuyback===true,anchorCents:a.anchorCents,wagerCents:a.wagerCents,
-            percent:a.percent,bounces:Number.isSafeInteger(a.bounces)?a.bounces:null});
+            percent:a.percent,bounces:Number.isSafeInteger(a.bounces)?a.bounces:null,fillUnits:Number.isSafeInteger(a.fillUnits)?a.fillUnits:null});
         }catch{return reject(res,409,"SELL_ARM_INVALID");}
       }
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,
         record=>({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,
           cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,chop:record.chop,
-          timing:record.timing,token:patternProof(req,"receipt",record)}),
+          timing:record.timing,fillLog:record.fillLog,fillUnits:record.fillUnits,token:patternProof(req,"receipt",record)}),
         sellArm,
         record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
           attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,peakUnits:record.peakUnits,chop:record.chop,
-          bidUnits:record.bidUnits,limitUnits:record.limitUnits,timing:record.timing,
+          bidUnits:record.bidUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
         fast?.autoSell?(record,guardPassed,arm)=>require("../lib/kalshi-deadzone-sell-fast")
           .autoSellArm({claim:claims[0],record,cycle:arm?.cycle??fast.cycle,guardPassed,kalshi,

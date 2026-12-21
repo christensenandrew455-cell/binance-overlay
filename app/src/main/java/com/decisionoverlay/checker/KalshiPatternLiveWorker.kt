@@ -714,12 +714,12 @@ internal class KalshiPatternLiveWorker(
         sellArmedTicker=m.ticker;sellArmedAttempt=dz.attempt+1
         val arm=org.json.JSONObject().put("position",token)
             .put("side",side).put("qty",qty.toPlainString())
-            .put("mode","chop").put("guardPassed",dz.state.guardPassed)
+            .put("mode","chop").put("guardPassed",dz.state.guardPassed).put("fillUnits",dz.state.fillPrice.movePointRight(2).toInt())
             .put("peakUnits",(dz.state.peakBid?:java.math.BigDecimal(40)).movePointRight(2).toInt())
             .put("chop",chopJson(dz.state))
             .put("cycle",dz.cycle)
             .put("attempt",sellArmedAttempt)
-            .put("autoBuyback",!KalshiDeadZoneStrategy.buyCapReached(dz.cycle)).put("anchorCents",ledger.status().anchor)
+            .put("autoBuyback",true).put("anchorCents",ledger.status().anchor)
             .put("wagerCents",marketStakes[m.ticker]?:ledger.dailyStake())
             .put("percent",ledger.selectedPercent()).put("bounces",dz.state.bounces)
         ledger.log("DEADZONE_SELL_ARM","market=${m.ticker} side=$side qty=$qty peak=${dz.state.peakBid} guard=${dz.state.guardPassed} chop=${dz.state.chopActive} attempt=$sellArmedAttempt provisional=${p==null}")
@@ -792,6 +792,7 @@ internal class KalshiPatternLiveWorker(
                         pendingBuyPeak=java.math.BigDecimal(e.optInt("peakUnits")).movePointLeft(2)
                     val timing=result.optJSONObject("timing")
                     ledger.log("DEADZONE_FAST_BUY","market=$ticker side=$side cycle=${dz.cycle} order=${receipt.orderId} filled=${receipt.filled} limitUnits=${receipt.limitUnits} triggerToOrderMs=${timing?.optLong("triggerToOrderMs")} orderRoundTripMs=${timing?.optLong("orderRoundTripMs")}")
+                    result.optJSONObject("fillLog")?.let{ledger.log("DEADZONE_FILL","market=$ticker triggerAskUnits=${it.optInt("triggerAskUnits")} triggerUnits=${it.optInt("triggerUnits")} limitUnits=${it.optInt("limitUnits")} filled=${it.optString("filled")} zeroFill=${it.optBoolean("zeroFill")}")}
                     liveStreamArmed=false;armedTicker=null
                     if(receipt.filled.signum()==0){
                         // Zero-fill receipt can lie (live cycle7 really
@@ -1281,7 +1282,7 @@ internal class KalshiPatternLiveWorker(
         }
         dz.nextSellAt=nowMs+KalshiDeadZoneStrategy.SELL_RETRY_MS
         dz.pendingSell=signal;dz.attempt++
-        val reason=dz.state.sellReason(sample.quote.bid(p.rule.side))?:dz.state.lastSellReason?:"DEADZONE_GUARD_SELL_40"
+        val reason=dz.state.sellReason(sample.quote.bid(p.rule.side))?:dz.state.lastSellReason?:"DEADZONE_STOP_SELL"
         dz.state.noteSellReason(reason)
         ledger.log("DEADZONE_SELL","market=${m.ticker} side=${p.rule.side} bid=${sample.quote.bid(p.rule.side)} reason=$reason attempt=${dz.attempt}")
         ledger.patternExitPending(m.ticker,reason)
@@ -1784,7 +1785,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","CHOP TRAIL5 PEAK-2 BTC only; first side to 20c locks; first buy cross up 40c; dead-zone exits guard45->sell40/no-guard sell35; chop (>=3 crossings of 40 in first 3m) trail sell bid<=peak-5c peak>=45, buyback cross max(old peak-2c,climbing rebuy) <90c cancelled below 40; climbing rebuy +2c per bounce peaking <48c capped 48c reset peak>=48c; max 5 buys per market; repeat next market; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch normally, server stream at 35/exposure, server takeover if phone quotes stale; 160 contracts maximum; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","BUY40 STOP30 TRAIL48 BTC only; first side to 20c locks; buy cross up 40c limit42; stop fill-10; trail arms fill+8 trail5 sell peak-5; buyback cross peak-2 <90 cancelled below 40; fill-relative lines; no buy cap; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch, server stream in position/takeover; 160 contracts max; -10%/+25% daily cutoffs")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace

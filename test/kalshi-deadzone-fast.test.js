@@ -202,18 +202,16 @@ test("buyback cancelled below 40, normal cross-40 rebuy same arm",async()=>{
   assert.equal(record.limitUnits,4200);a.stop();
 });
 
-test("climbing rebuy arm: cross 40 does not fire, cross 42 fires limit 44",async()=>{
+test("rebuy arm: cross 40 fires limit 42, climbing marks rejected",async()=>{
   const hitPrior=q(7900,8000),hit=q(8000,8100);
-  const{a}=arm({seed:{side:"NO",hitPrior,hit,rebuyUnits:4200},cycle:2});
-  assert.equal(a.observe(q(6100,6200)),null); // NO ask 39
-  assert.equal(a.observe(q(6000,6100)),null); // NO ask 40 < 42 line
-  assert.equal(a.observe(q(5900,6000)),null); // NO ask 41
-  const attempt=a.observe(q(5800,5900)); // NO ask 42 cross
-  assert.ok(attempt);assert.equal(attempt.rule.triggerUnits,4200);
+  const{a}=arm({seed:{side:"NO",hitPrior,hit,rebuyUnits:4000},cycle:9});
+  assert.equal(a.observe(q(6100,6200)),null);
+  const attempt=a.observe(q(6000,6100));
+  assert.ok(attempt);assert.equal(attempt.rule.triggerUnits,4000);
   const record=await a.submit(attempt);
-  assert.equal(record.limitUnits,4400);assert.equal(record.receipt.filled,"2.00");
+  assert.equal(record.limitUnits,4200);assert.equal(record.fillLog.triggerAskUnits,4000);
   a.stop();
-  assert.throws(()=>arm({seed:{side:"NO",hitPrior,hit,rebuyUnits:4300}}),/FAST_ARM_SEED/);
+  assert.throws(()=>arm({seed:{side:"NO",hitPrior,hit,rebuyUnits:4200}}),/FAST_ARM_SEED/);
 });
 
 test("autoBuybackArm: cross during sell round-trip fires within level+2",async()=>{
@@ -255,17 +253,17 @@ test("autoBuybackArm: cancel below 40 falls to climbing rebuy",async()=>{
   const kalshi=async()=>({order:{order_id:"b",fill_count:"1.00",remaining_count:"0.00"}});
   // Peak 47 (<48): bounce, rebuy 42, level max(45,42)=45.
   const record={reason:"CHOP_TRAIL_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},
-    peakUnits:4700,qtyUnits:100,
+    peakUnits:5000,qtyUnits:100,
     chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}};
   const bb=autoBuybackArm({claim,record,cycle:2,bounces:0,anchorCents:5000,
     wagerCents:100,percent:2,kalshi,prevSample:q(4100,4200)});
-  assert.equal(bb.levelUnits,4500);assert.equal(bb.rebuyUnits,4200);assert.equal(bb.bounces,1);
+  assert.equal(bb.levelUnits,4800);assert.equal(bb.rebuyUnits,4000);
   assert.equal(bb.observe(q(3800,3900)),null); // below 40 cancels buyback
   assert.equal(bb.levelUnits,null);
-  assert.equal(bb.observe(q(4000,4100)),null); // below climbing 42
-  const attempt=bb.observe(q(4200,4300));
+  assert.equal(bb.observe(q(3800,3900)),null);
+  const attempt=bb.observe(q(4000,4100));
   assert.ok(attempt);assert.equal(attempt.rule.mode,"initial");
-  assert.equal(attempt.rule.triggerUnits,4200);
+  assert.equal(attempt.rule.triggerUnits,4000);
 });
 test("autoBuybackArm: guard/lower/partial/zero/level>=90 never auto-arm",()=>{
   const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
@@ -282,25 +280,9 @@ test("autoBuybackArm: guard/lower/partial/zero/level>=90 never auto-arm",()=>{
   assert.ok(mk({...base,reason:"CHOP_TRAIL_SELL",peakUnits:9100})); // level 89 ok
 });
 
-test("max 5 buys: cycle 5 arms, cycle 6 rejected, no auto-buyback after 5th",()=>{
+test("no buy cap: cycle 6+ arms and buybacks",()=>{
   const {autoBuybackArm}=require("../lib/kalshi-deadzone-fast");
-  const dz=require("../lib/kalshi-deadzone");
-  assert.equal(dz.MAX_BUYS_PER_MARKET,5);
-  assert.ok(arm({cycle:5}).a);
-  assert.throws(()=>arm({cycle:6}),/DEADZONE_MAX_BUYS/);
-  const kalshi=async()=>({});
-  const record={reason:"CHOP_TRAIL_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},
-    peakUnits:7200,qtyUnits:100,
-    chop:{firstBuyAtMs:close-800000,crossings:3,above40:true,chopActive:true}};
-  const mk=cycle=>autoBuybackArm({claim,record,cycle,bounces:0,anchorCents:5000,
-    wagerCents:100,percent:2,kalshi});
-  assert.equal(mk(4).cycle,5); // 4th sold -> 5th buyback allowed
-  assert.equal(mk(5),null);    // 5th sold -> no 6th buy
-  // Phone direct-buy evidence path also caps at 5.
-  const s=(bid,ask,seq)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,
-    observedAt:close-500000+seq*1000,streamId:"s",streamSeq:seq,yesBid:bid,yesAsk:ask});
-  const ev=cycle=>dz.evidenceWithReason(s(7900,8000,1),s(8000,8100,2),s(6100,6200,3),s(6000,6100,4),
-    {id:dz.RULE_ID,mirrored:true,markUnits:4000,cycle,percent:2});
-  assert.ok(ev(5).rule);
-  assert.equal(ev(6).reason,"MAX_BUYS");
+  assert.ok(arm({cycle:20}).a);
+  const record={reason:"CHOP_TRAIL_SELL",receipt:{filled:"1.00"},rule:{side:"YES"},peakUnits:7200,qtyUnits:100};
+  assert.equal(autoBuybackArm({claim,record,cycle:20,bounces:0,anchorCents:5000,wagerCents:100,percent:2,kalshi:async()=>({})}).cycle,21);
 });
