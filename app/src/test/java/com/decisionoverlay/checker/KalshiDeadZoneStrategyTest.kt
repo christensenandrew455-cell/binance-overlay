@@ -84,8 +84,12 @@ class KalshiDeadZoneStrategyTest {
         val s=holding();s.observe(q(40,41))
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(29,30)))
         s.onSold(BigDecimal(30));assertEquals(BigDecimal(43),s.buybackLevel)
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(41,42))) // below level
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(42,43))) // cross UP 43
+        s.onBuyNoFill(BigDecimal(43)) // cross consumed, level stays armed
         // Price above level then falling down through it: no buy.
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(44,45)))
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(42,43))) // falling to 43
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(41,42)))
         assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(42,43))) // fresh cross up 43
     }
@@ -117,10 +121,13 @@ class KalshiDeadZoneStrategyTest {
         assertEquals(KalshiDeadZoneStrategy.Signal.SELL,s.observe(q(83,84))) // 96-12=84
         s.onSold(BigDecimal(84))
         assertEquals(BigDecimal(90),s.buybackLevel) // cap, not cancel
+        assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(88,89))) // below cap
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(89,90))) // cross UP 90
+        s.onBuyNoFill(BigDecimal(90)) // cross consumed, cap stays armed
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(90,91))) // above: no buy
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(89,90))) // falling to 90: no buy
         assertEquals(KalshiDeadZoneStrategy.Signal.NONE,s.observe(q(88,89)))
-        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(89,90))) // cross UP 90
+        assertEquals(KalshiDeadZoneStrategy.Signal.BUY,s.observe(q(89,90))) // fresh cross UP 90
     }
     @Test fun peak85Sell73Buyback87(){
         val s=holding();s.observe(q(84,85))

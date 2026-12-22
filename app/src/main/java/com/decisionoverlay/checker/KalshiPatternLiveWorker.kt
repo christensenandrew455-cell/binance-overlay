@@ -40,6 +40,16 @@ internal fun fastIdleRearms(reason:String):Boolean=
  * (live 2026-12-18 22:43 sell-armed overflow force-stopped holding). */
 internal fun streamOverflowRearms(failure:String?):Boolean=failure=="STREAM_OVERFLOW"
 
+/** Bad/unknown stream message is a LOCAL parse failure: frames are
+ * ordered, so every order outcome before it was already processed and
+ * position state is known. Reconnect and re-arm the sell (same
+ * attempt, idempotent client order id), never force-stop holding.
+ * Live 2026-12-22 10:09: new server fill_corrected frame hit the
+ * 1050 phone, STREAM_BAD_MESSAGE -> FORCE_STOP with 2 NO @39 left
+ * unmanaged. Unknown frames are now ignored in the stream reader;
+ * this is the belt-and-braces path if one still ends the stream. */
+internal fun streamBadMessageRearms(failure:String?):Boolean=failure=="STREAM_BAD_MESSAGE"
+
 /** Sell-arm stream end while holding (live 2026-12-19 04:44): market
  * rollover at close ended the stream (failure=null, markets set changed)
  * and force-stopped a position that then settled a winner. Planned
@@ -48,7 +58,8 @@ internal fun streamOverflowRearms(failure:String?):Boolean=failure=="STREAM_OVER
  * the market is open, else hold to settlement and resume next market.
  * Only an unplanned end while the market is still open can lock. */
 internal fun sellStreamEndHolds(failure:String?,marketCloseMs:Long,nowMs:Long):Boolean=
-    failure==null||fastIdleRearms(failure)||streamOverflowRearms(failure)||nowMs>=marketCloseMs
+    failure==null||fastIdleRearms(failure)||streamOverflowRearms(failure)||
+    streamBadMessageRearms(failure)||nowMs>=marketCloseMs
 
 /** Claimed-but-never-bought market may release its claim at close (not
  * close+60s) only with server proof no order was sent (fast_idle).
@@ -325,7 +336,10 @@ internal class KalshiPatternLiveWorker(
         drainFastEvents()
         fastMarket?.let{m->
             when(failure){
-                "STREAM_ROTATE","MARKET_CLOSED","MARKET_ROLL_OR_EXPOSURE","STREAM_OVERFLOW"->{
+                "STREAM_ROTATE","MARKET_CLOSED","MARKET_ROLL_OR_EXPOSURE","STREAM_OVERFLOW","STREAM_BAD_MESSAGE"->{
+                    // STREAM_BAD_MESSAGE with a known fill/position:
+                    // buy outcome already delivered in order; claim
+                    // stays, replacement stream re-arms the sell.
                     // Server arm dies with the stream; a fired order would
                     // have delivered fast_result/fast_unknown before end
                     // (submit defers stream finish). Claim stays for re-arm.
@@ -439,7 +453,7 @@ internal class KalshiPatternLiveWorker(
             }
         }
         if(current!=null&&(current.closed||current.markets.map{it.ticker}.toSet()!=eligible.map{it.ticker}.toSet())){
-            val failed=current.closed&&eligible.isNotEmpty()&&current.failure !in setOf("STREAM_ROTATE","MARKET_CLOSED")&&!streamOverflowRearms(current.failure)
+            val failed=current.closed&&eligible.isNotEmpty()&&current.failure !in setOf("STREAM_ROTATE","MARKET_CLOSED")&&!streamOverflowRearms(current.failure)&&!streamBadMessageRearms(current.failure)
             logThrottled("stream-end:"+(current.failure?:"ROLL"),"PATTERN_STREAM_END","reason="+(current.failure?:"MARKET_ROLL_OR_EXPOSURE"))
             if(failed&&liveStreamArmed&&exposure()&&now<((position?.market?.close?:pendingEntry?.market?.close)?.toEpochMilli()?:0L))alert("Managed order stream interrupted; stop/reentry no longer guaranteed. Existing exposure will be reconciled at settlement.")
             // Rotation/market-close must not lose quotes already received:

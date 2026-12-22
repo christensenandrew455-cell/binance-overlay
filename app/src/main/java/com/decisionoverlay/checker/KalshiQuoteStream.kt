@@ -78,7 +78,9 @@ internal class KalshiQuoteStream(val ticker:String,private val call:Call):AutoCl
                             latest=sample
                             if(!queue.offer(sample))error("STREAM_OVERFLOW")
                         }
-                        else -> error("STREAM_BAD_MESSAGE")
+                        // Unknown frame from a newer server: ignore,
+                        // never kill the quote stream (2026-12-22).
+                        else -> Unit
                     }
                 }
             }

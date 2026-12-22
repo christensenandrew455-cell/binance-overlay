@@ -87,7 +87,7 @@ internal class KalshiPatternStream(
                     if(!relayFresh)report(frame.getString("type"),at)
                     when(frame.getString("type")){
                         "heartbeat"->{ready=frame.optInt("ready",0);onHeartbeat()}
-                        "fast_result","fast_idle","fast_unknown","fast_cycle","fast_rejected","sell_result","sell_armed","buyback_armed","sell_idle","sell_unknown","sell_rejected"->synchronized(evaluationLock){
+                        "fast_result","fast_idle","fast_unknown","fast_cycle","fast_rejected","sell_result","sell_armed","buyback_armed","sell_idle","sell_unknown","sell_rejected","fill_corrected"->synchronized(evaluationLock){
                             if(!closed)onFastEvent(frame)
                         }
                         "end"->{
@@ -130,7 +130,13 @@ internal class KalshiPatternStream(
                                     droppedStaleFrames+=offerCoalescing(queue,received)
                             }
                         }
-                        else->error("STREAM_BAD_MESSAGE")
+                        // Unknown frame type = newer server than phone
+                        // (live 2026-12-22 10:09: server deployed
+                        // fill_corrected mid-run, 1050 phone killed the
+                        // stream, sell arm died, force-stop holding 2).
+                        // Ignore it; never kill a sell-armed stream for
+                        // a frame this build does not know yet.
+                        else->report("UNKNOWN_FRAME_IGNORED:"+frame.optString("type"),at)
                     }
                 }
             }

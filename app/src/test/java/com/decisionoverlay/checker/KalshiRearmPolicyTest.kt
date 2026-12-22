@@ -186,6 +186,20 @@ class KalshiRearmPolicyTest {
         assertFalse(sellStreamEndHolds("STREAM_DISCONNECTED",close,close-60_000L)) // unknown, still open
         assertFalse(sellStreamEndHolds("UPSTREAM_CLOSED",close,close-60_000L))
     }
+    @Test fun badMessageWhileSellArmedRearmsNeverForceStops(){
+        // Live 2026-12-22 10:09: server deployed fill_corrected
+        // mid-run; 1050 phone STREAM_BAD_MESSAGE -> FORCE_STOP,
+        // 2 NO @39 unmanaged. Bad message = local parse failure,
+        // outcomes before it already processed, position known:
+        // reconnect + re-arm sell same peak/lines, no force-stop.
+        val close=1_000_000L
+        assertTrue(streamBadMessageRearms("STREAM_BAD_MESSAGE"))
+        assertFalse(streamBadMessageRearms("STREAM_DISCONNECTED"))
+        assertFalse(streamBadMessageRearms(null))
+        assertTrue(sellStreamEndHolds("STREAM_BAD_MESSAGE",close,close-60_000L))
+        // Truly unknown disconnect while open still locks for review.
+        assertFalse(sellStreamEndHolds("STREAM_DISCONNECTED",close,close-60_000L))
+    }
     @Test fun phoneWatchRestartCooldownStopsOscillation(){
         // Live 2026-12-19: phone ask 35-38 vs stream 33-34 restarted
         // 2-3x in seconds. 35-37 waits 5s after off; >=38 immediate.
