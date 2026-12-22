@@ -355,6 +355,13 @@ module.exports=async function handler(req,res){
     });
     if(action==="start_session") return res.status(200).json({...startSession(body),serverTimeMs:Date.now()});
     if(action==="history_session") return res.status(200).json(startHistorySession());
+    // STOP signal (build 1048): distinct from a dropped connection, so
+    // an autonomous server arm knows to die instead of trading on.
+    if(action==="pattern_disarm"){
+      authenticate(req);
+      require("../lib/kalshi-disarm").disarm(req);
+      return res.status(200).json({ok:true,serverTimeMs:Date.now()});
+    }
     // Licensed index history is NOT exposed through the passwordless public history token.
     if(action==="index_history_session") return res.status(200).json(startSession(body,"kalshi-index-history-v1"));
     if(action==="index_history_hour"){
@@ -659,7 +666,57 @@ module.exports=async function handler(req,res){
             percent:a.percent,bounces:Number.isSafeInteger(a.bounces)?a.bounces:null,fillUnits:Number.isSafeInteger(a.fillUnits)?a.fillUnits:null,floorUnits:Number.isSafeInteger(a.floorUnits)?a.floorUnits:null});
         }catch{return reject(res,409,"SELL_ARM_INVALID");}
       }
-      return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),()=>authenticate(req),
+      const disarmLib=require("../lib/kalshi-disarm");
+      const verifySession=()=>{
+        authenticate(req);
+        if(disarmLib.isDisarmed(req))throw Object.assign(new Error("SESSION_DISARMED"),{status:403});
+      };
+      // Server autonomy (build 1048): only streams the phone opened as
+      // autonomous (takeover/holding) or a chain invocation continue
+      // past a phone disconnect. Chain = fresh invocation of this same
+      // endpoint with serialized arm state, forwarded session auth.
+      const autonomousEnabled=body.autonomous===true;
+      const chainAutonomous=async state=>{
+        if(disarmLib.isDisarmed(req))return false;
+        const host=String(req.headers?.host||"");
+        if(!/^[A-Za-z0-9.-]+(:[0-9]+)?$/.test(host))return false;
+        let markets=body.markets,fastArm=state.fastArm,sellArmBody=state.sellArm;
+        if(state.reason==="MARKET_CLOSED"){
+          // Rollover only when flat is known: a held/unknown position
+          // settles on Kalshi and the phone reconciles on reconnect;
+          // arming the next market over it could double-expose.
+          if(!state.flatKnown)return false;
+          const discovery=require("../lib/kalshi-pattern-discovery");
+          // Current open market at/after the old close is the next one.
+          const r=await kalshi("GET",discovery.marketPath("BTC",undefined,Date.now()));
+          const m=discovery.selectMarket(r,"BTC",undefined,Date.now());
+          if(m&&Date.parse(m.close_time)<=Date.parse(state.closeTime))return false;
+          if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return false;
+          const claim={ticker:m.ticker,closeTime:m.close_time,exchangeIndex:m.exchange_index};
+          markets=[patternProof(req,"market",claim)];
+          fastArm=require("../lib/kalshi-autonomous").rolloverFastArm(state);
+          sellArmBody=null;
+          if(!fastArm)return false;
+        }
+        if(!fastArm&&!sellArmBody)return false;
+        const payload={action:"pattern_live_stream",adaptive:true,autonomous:true,
+          markets,...(fastArm?{fastArm}:{}),...(sellArmBody?{sellArm:sellArmBody}:{})};
+        const ctrl=new AbortController();
+        const timeout=setTimeout(()=>ctrl.abort(),15000);
+        try{
+          const resp=await fetch(`https://${host}/api/kalshi`,{method:"POST",
+            headers:{"Content-Type":"application/json",
+              Authorization:String(req.headers?.authorization??req.headers?.Authorization??"")},
+            body:JSON.stringify(payload),signal:ctrl.signal});
+          const ok=resp.ok;
+          // Headers received = new invocation armed. Abort our side;
+          // that disconnect is exactly what autonomy continues past.
+          ctrl.abort();
+          return ok;
+        }catch{return false;}
+        finally{clearTimeout(timeout);}
+      };
+      return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),verifySession,
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,
         record=>({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,
           cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,chop:record.chop,
@@ -676,7 +733,9 @@ module.exports=async function handler(req,res){
         (record,sellArm,prevSample)=>require("../lib/kalshi-deadzone-fast")
           .autoBuybackArm({claim:claims[0],record,cycle:sellArm.cycle,bounces:sellArm.bounces,
             anchorCents:sellArm.anchorCents,wagerCents:sellArm.wagerCents,
-            percent:sellArm.percent,kalshi,prevSample}));
+            percent:sellArm.percent,kalshi,prevSample}),
+        autonomousEnabled?{enabled:true,chain:chainAutonomous,
+          positionToken:typeof body.sellArm?.position==="string"?body.sellArm.position:null}:null);
     }
     if(action==="pattern_stream") {
       authenticate(req);

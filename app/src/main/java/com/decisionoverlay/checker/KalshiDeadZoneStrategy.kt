@@ -109,8 +109,12 @@ internal object KalshiDeadZoneStrategy {
         "REVIEW" in code -> "trade needs manual review, trading locked"
         else -> "an error blocked it"
     }
-    fun noTradeReason(balanceTooLow: Boolean, rejected: Int, errors: Int): String = when {
+    fun noTradeReason(balanceTooLow: Boolean, rejected: Int, errors: Int,
+                      connectivityBlocked: Boolean = false): String = when {
         balanceTooLow -> "Balance too low to trade"
+        // Live 2026-12-21 20:42: wifi out, review/exposure zeroed the
+        // budget and the alert blamed balance ($51.07 vs $1.02 stake).
+        connectivityBlocked -> "Connection lost / trade under review — server trading autonomously if armed"
         rejected > 0 -> "Setups seen but orders were rejected"
         errors > 0 -> "Errors are blocking trades"
         else -> "No 20 to 40 recovery / buyback seen"

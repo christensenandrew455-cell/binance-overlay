@@ -227,4 +227,23 @@ class KalshiRearmPolicyTest {
         assertFalse(autoBuybackBlocksRotation(null,0L,1000L,"KXBTC15M-X"))
         assertFalse(autoBuybackBlocksRotation("KXBTC15M-Y",0L,1000L,"KXBTC15M-X"))
     }
+    @Test fun wifiOutageBackoffAndReviewScope(){
+        // Live 2026-12-21 20:38-20:53 wifi out: 8s stream churn,
+        // review blocked next market, false balance-too-low alert.
+        assertEquals(60_000L,streamRetryDelayMs("STREAM_DISCONNECTED",60_000L))
+        assertEquals(1_000L,streamRetryDelayMs("STREAM_DISCONNECTED",1_000L))
+        assertEquals(60_000L,streamRetryDelayMs("HTTP_429_KALSHI_RATE_LIMITED",1_000L))
+        // Closed-market review does not block the next market; same
+        // market and pre-close review still block; global gate blocks.
+        assertFalse(reviewBlocksEntry("KXBTC15M-A",1000L,"KXBTC15M-B",1000L))
+        assertTrue(reviewBlocksEntry("KXBTC15M-A",1000L,"KXBTC15M-A",2000L))
+        assertTrue(reviewBlocksEntry("KXBTC15M-A",1000L,"KXBTC15M-B",999L))
+        assertTrue(reviewBlocksEntry("KXBTC15M-A",1000L,null,2000L))
+        assertFalse(reviewBlocksEntry(null,0L,"KXBTC15M-B",2000L))
+        // Alert names connectivity, never balance, during wifi/review.
+        assertTrue(KalshiDeadZoneStrategy.noTradeReason(false,0,0,true)
+            .startsWith("Connection lost"))
+        assertEquals("Balance too low to trade",
+            KalshiDeadZoneStrategy.noTradeReason(true,0,0,true))
+    }
 }

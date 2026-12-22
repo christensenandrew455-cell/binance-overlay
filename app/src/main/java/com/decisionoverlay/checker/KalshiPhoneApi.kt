@@ -227,13 +227,16 @@ internal class KalshiPhoneApi(private val context: Context) {
         return http.newBuilder().readTimeout(20,TimeUnit.SECONDS).callTimeout(0,TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false).build().newCall(request)
     }
-    fun patternLiveStream(markets:List<PatternMarket>,fastArm:JSONObject?=null,sellArm:JSONObject?=null,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->},onHeartbeat:()->Unit={}):KalshiPatternStream {
+    fun patternLiveStream(markets:List<PatternMarket>,fastArm:JSONObject?=null,sellArm:JSONObject?=null,autonomous:Boolean=false,onFastEvent:(JSONObject)->Unit={},onDiagnostic:(String)->Unit={},onFrame:(KalshiPatternStream.Frame,Long)->Unit={_,_->},onHeartbeat:()->Unit={}):KalshiPatternStream {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker)=="BTC"})
         if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
         val body=JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
         if(fastArm!=null)body.put("fastArm",fastArm) // server-side buy trigger in-stream
         if(sellArm!=null)body.put("sellArm",sellArm) // server-side sell trigger in-stream
+        // Autonomous (takeover/holding): server keeps trading this
+        // market if the phone disconnects (wifi), chains at rotation.
+        if(autonomous)body.put("autonomous",true)
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")
@@ -262,6 +265,26 @@ internal class KalshiPhoneApi(private val context: Context) {
         if(!sessionGate.isCurrent(captured)) error("TRADING_SESSION_CLEARED")
         activeSessionExpiresAt=expires
         activeSession=token
+    }
+    /** STOP signal to the server (build 1048): autonomous arms survive
+     * a dropped connection, so STOP must say so explicitly. Best
+     * effort on its own thread with the captured token; never blocks
+     * STOP, never retries. */
+    fun disarmServerAsync() {
+        val token=activeSession?:return
+        Thread({
+            runCatching{
+                val req=Request.Builder().url(API_URL)
+                    .header("Accept","application/json")
+                    .header("Authorization","Bearer $token")
+                    .post(JSONObject().put("action","pattern_disarm").toString()
+                        .toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
+                http.newBuilder().connectTimeout(2,TimeUnit.SECONDS)
+                    .readTimeout(2,TimeUnit.SECONDS).callTimeout(3,TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(false).build()
+                    .newCall(req).execute().use{it.body?.string()}
+            }
+        },"kalshi-disarm").apply{isDaemon=true}.start()
     }
     fun clearSession() {
         sessionGate.invalidate()
