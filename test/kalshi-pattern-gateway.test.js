@@ -46,8 +46,8 @@ test("live gateway mock: buy NO at 40c mark, actual fills, reduce-only sell NO a
  const f=fake();
  const p=await enter({...base,kalshi:f.kalshi});
  assert.equal(f.writes.length,1);
- assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.5800"); // NO limit 4200
- assert.equal(p.limitUnits,4200);
+ assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.0100"); // NO no-limit 9900
+ assert.equal(p.limitUnits,9900);
  assert.equal(f.writes[0].count,"2.00");
  assert.equal(p.receipt.filled,"2.00");
  assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
@@ -117,7 +117,7 @@ test("IOC requests full budget and accepts 40 of 60 contracts, then exits actual
  assert.equal(p.receipt.requested,"60.00");assert.equal(p.receipt.filled,"40.00");
  assert.equal(f.writes.length,1);assert.equal(f.writes[0].count,"60.00");
  assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
- assert.equal(f.writes[0].price,"0.5800");
+ assert.equal(f.writes[0].price,"0.0100");
  f.setFills([{fill_id:"entry40",ticker,order_id:"order1",book_side:"ask",count_fp:"40.00",yes_price_dollars:"0.5900",fee_cost:"0.70"}]);
  assert.deepEqual(await fills(f.kalshi,p),{quantity:"40.00",notionalMicros:16400000,feeMicros:700000});
  f.setPositions([{ticker,exchange_index:2,position_fp:"-40.00"}]);f.setNextFill("10.00");
@@ -177,7 +177,7 @@ test("live entry quotes preserve one real ask and reject unavailable or invalid 
  assert.equal(bookSample({yes_dollars:[["0.90","1.00"]]}),null);
 });
 
-test("minimum budget submits both dead-zone entry sides with at most mark+2c limit",async()=>{
+test("minimum budget submits both dead-zone entry sides no-limit, count from trigger",async()=>{
  for(const mirrored of [false,true]){
   const f=fake();f.setNextFill("1.00");
   // YES side mirrors the NO fixtures around 50c.
@@ -186,9 +186,9 @@ test("minimum budget submits both dead-zone entry sides with at most mark+2c lim
   const args={...base,hitPrior:flip(hitPrior),hit:flip(hit),prior:flip(prior),entry:flip(entry),
    mirrored,wagerCents:47,requireFunded:true,kalshi:f.kalshi};
   const result=await enter(args);
-  assert.equal(result.budgetCents,47);assert.equal(result.limitUnits,4200);
+  assert.equal(result.budgetCents,47);assert.equal(result.limitUnits,9900);
   assert.equal(result.rule.side,mirrored?"NO":"YES");
-  assert.equal(f.writes[0].price,mirrored?"0.5800":"0.4200");
+  assert.equal(f.writes[0].price,mirrored?"0.0100":"0.9900");
   assert.equal(f.writes[0].count,"1.00");
   const g=fake();g.setBook(mirrored?entryBook:{yes_dollars:[["0.39","200.00"]],no_dollars:[["0.59","200.00"]]});
   await assert.rejects(enter({...args,wagerCents:43,kalshi:g.kalshi}),/PATTERN_BUDGET_UNAVAILABLE/);
@@ -196,8 +196,8 @@ test("minimum budget submits both dead-zone entry sides with at most mark+2c lim
  }
 });
 
-test("fresh pre-submit book rejects collapsed or runaway entry asks",async()=>{
- for(const [ask,expected] of [["0.0840","PATTERN_ENTRY_MOMENTUM_LOST"],["0.3900","PATTERN_ENTRY_MOMENTUM_LOST"],["0.4300","PATTERN_ENTRY_PRICE_MOVED"]]){
+test("fresh pre-submit book rejects collapsed entry asks; runaway ask buys (no limit)",async()=>{
+ for(const [ask,expected] of [["0.0840","PATTERN_ENTRY_MOMENTUM_LOST"],["0.3900","PATTERN_ENTRY_MOMENTUM_LOST"]]){
   for(const mirrored of [false,true]){
    const f=fake();f.setNextFill("1.00");
    const bid=(1-Number(ask)).toFixed(4);
@@ -218,22 +218,22 @@ test("market close during position lookup cannot send an exit",async()=>{
  assert.equal(f.writes.length,1);
 });
 
-test("dead-zone IOC caps price, count and percent-of-equity budget",async()=>{
+test("dead-zone IOC no price cap; count and percent-of-equity budget capped",async()=>{
  const f=fake();f.setNextFill("2.00");
  const args={...base,wagerCents:2400,percent:10,anchorCents:8000,requireFunded:true,
    marketFunds:async()=>({equityCents:8000,cashCents:8000,exchangeCashCents:8000})};
  const r=await enter({...args,kalshi:f.kalshi});
- assert.equal(r.limitUnits,4200);
+ assert.equal(r.limitUnits,9900);
  assert.equal(r.budgetCents,800); // 10% of $80 equity
  assert.equal(r.receipt.requested,"18.00");
- assert.equal(f.writes[0].price,"0.5800");
+ assert.equal(f.writes[0].price,"0.0100"); // NO no-limit
  assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
- const g=fake();g.setBook({yes_dollars:[["0.57","200.00"]],no_dollars:[["0.42","200.00"]]}); // NO ask 4300
- await assert.rejects(enter({...args,kalshi:g.kalshi}),/PATTERN_ENTRY_PRICE_MOVED/);
- assert.equal(g.writes.length,0);
+ const g=fake();g.setNextFill("18.00");g.setBook({yes_dollars:[["0.32","200.00"]],no_dollars:[["0.67","200.00"]]}); // NO ask 6800: buys
+ const gr=await enter({...args,kalshi:g.kalshi});
+ assert.equal(gr.limitUnits,9900);assert.equal(g.writes.length,1);
 });
 
-test("dead-zone book fetch begins while funds are pending and the exact cap remains",async()=>{
+test("dead-zone book fetch begins while funds are pending, no-limit remains",async()=>{
  const f=fake();f.setNextFill("1.00");
  let release;const pending=new Promise(resolve=>{release=resolve;});
  let books=0;
@@ -242,7 +242,7 @@ test("dead-zone book fetch begins while funds are pending and the exact cap rema
  assert.equal(books,1);assert.equal(f.writes.length,0);
  release({equityCents:2000,cashCents:2000,exchangeCashCents:2000});
  const result=await promise;
- assert.equal(books,1);assert.equal(result.limitUnits,4200);assert.equal(f.writes.length,1);
+ assert.equal(books,1);assert.equal(result.limitUnits,9900);assert.equal(f.writes.length,1);
 });
 
 test("reverse sell re-checks live bid exists; bounce above 40c still sells (trail)",async()=>{

@@ -285,6 +285,7 @@ internal class KalshiPatternLiveWorker(
     private var autoBuybackArmedTicker:String?=null // server auto-armed buyback in-stream after trail sell
     private var autoBuybackDeadlineMs=0L // buyback_armed frame expected; fallback rotate after this
     private var pendingBuyPeak:java.math.BigDecimal?=null // buyback fill landed before sell accounting
+    private var pendingFillCorrection:java.math.BigDecimal?=null // actual avg fill for buyback landed before sell accounting
     private var sellRotationSuppress=false
     private var armedTicker:String?=null
     private var armSuppressedTicker:String?=null
@@ -736,7 +737,6 @@ internal class KalshiPatternLiveWorker(
                 ledger.log("DEADZONE_MAX_BUYS","market=${m.ticker} buys=${dz.cycle} max=${KalshiDeadZoneStrategy.MAX_BUYS_PER_MARKET}; no more buys this market, sell/settlement unchanged")}
             return blocked("MAX_BUYS buys=${dz.cycle}")}
         if(dz.state.holding||dz.rejectedAttempts>=3)return blocked("HOLDING_OR_STOOD_DOWN")
-        if(KalshiServerClock.nowMs()>=m.close.toEpochMilli()-120_000L)return blocked("LAST_2MIN_NO_BUY")
         if(dz.state.everBought&&dz.state.buybackLevel==null)return blocked("DONE_NO_BUYBACK everBought, no reset to 40")
         if(!dz.claimed){
             if(!ledger.claimFastMarket(m.ticker))
@@ -1055,6 +1055,18 @@ internal class KalshiPatternLiveWorker(
                 if(fastMarket?.ticker!=ticker)fastMarket=marketForTicker(ticker)?:fastMarket
                 ledger.log("DEADZONE_FAST_ARM","market=$ticker cycle=$armedCycle side=${e.optString("side")} mode=buyback level=${java.math.BigDecimal(e.optInt("levelUnits")).movePointLeft(2)} rebuyLevel=${java.math.BigDecimal(e.optInt("rebuyUnits")).movePointLeft(2)} bounces=${e.optInt("bounces")} auto=true same-stream, no rotation gap")
             }
+            "fill_corrected"->{
+                // Actual average fill confirmed server-side; stop and
+                // trail-arm move to wherever it really bought.
+                val units=e.optInt("fillUnits",0)
+                val st=dzMarkets[ticker]?.state
+                if(units>0&&st!=null){
+                    val cents=java.math.BigDecimal(units).movePointLeft(2)
+                    if(pendingExit!=null&&pendingEntry!=null)pendingFillCorrection=cents
+                    else if(st.correctFillPrice(cents))
+                        ledger.log("DEADZONE_FILL_CORRECTED","market=$ticker fill=$cents stop=${st.stopLevel} trailArm=${st.trailArmLevel} peak=${st.peakAsk}")
+                }
+            }
             "sell_armed"->{
                 if(ledger.status().locked){ledger.log("DEADZONE_ARM_IGNORED_LOCKED","market=$ticker mode=sell; force-stopped");return}
                 sellStreamArmed=true;sellArmedTicker=ticker;exitOwnerTicker=ticker
@@ -1278,7 +1290,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.fundingPending()!=null){skip("FUNDING_PENDING");return}
         // Drained rotation/market-close frames can arrive after close;
         // they update state but must never claim/buy a closed market.
-        if(KalshiServerClock.nowMs()>=m.close.toEpochMilli()-120_000L){skip("LAST_2MIN_NO_BUY");return}
+        if(KalshiServerClock.nowMs()>=m.close.toEpochMilli()){skip("MARKET_CLOSED");return}
         ledger.dailyCutoffReason()?.let{skip(it);return}
         val entryAgeMs=KalshiServerClock.nowMs()-entry.quote.observedAt.toEpochMilli()
         if(entryAgeMs !in 0L..6000L){skip("STALE_OR_FUTURE_QUOTE ageMs=$entryAgeMs");rearmPendingTicker=m.ticker;return}
@@ -1548,7 +1560,15 @@ internal class KalshiPatternLiveWorker(
         // in dzBuy: accounting can be throttled or fail transiently
         // and complete on a later loop, and a state left "flat"
         // would never emit a trail sell for this position.
-        dzMarkets[e.market.ticker]?.state?.onBuyFilled()
+        val dzState=dzMarkets[e.market.ticker]?.state
+        dzState?.onBuyFilled()
+        // Stop/trail-arm from ACTUAL average fill, not trigger ask.
+        // Buyback landed while prior sell accounting pends: state is
+        // still the old cycle, so defer correction to onSold->onBuyFilled.
+        if(dzState!=null&&dzState.holding&&pendingExit==null&&queuedExit==null){
+            if(dzState.correctFillPrice(cents))
+                ledger.log("DEADZONE_FILL_CORRECTED","market=${e.market.ticker} fill=$cents stop=${dzState.stopLevel} trailArm=${dzState.trailArmLevel} peak=${dzState.peakAsk}")
+        }else if(pendingExit!=null||queuedExit!=null)pendingFillCorrection=cents
         pendingEntry=null
         // Arm the server sell trigger now: rotate the unarmed
         // stream so its replacement carries the sell arm. Never
@@ -1601,6 +1621,10 @@ internal class KalshiPatternLiveWorker(
                 // still "holding" the sold cycle at fast_result.
                 dz?.state?.onBuyFilled(pendingBuyPeak,KalshiServerClock.nowMs())
                 pendingBuyPeak=null
+                val fc=pendingFillCorrection
+                if(fc!=null&&dz!=null&&dz.state.correctFillPrice(fc))
+                    ledger.log("DEADZONE_FILL_CORRECTED","market=${p.market.ticker} fill=$fc stop=${dz.state.stopLevel} trailArm=${dz.state.trailArmLevel} peak=${dz.state.peakAsk}")
+                pendingFillCorrection=null
             }else rotateStreamForRearm() // guarded vs auto buyback arm
         } else {
             if(pendingEntry!=null||queuedEntry!=null)force("DEADZONE_PARTIAL_SELL_WITH_BUYBACK market=${p.market.ticker} remaining=$remaining")
@@ -1989,7 +2013,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","BUY40 STOP30 TRAIL48 BTC only; first side to 20c locks; buy cross up 40c limit42; stop fill-10; trail arms fill+8 trail12 sell peak-12; buyback after EVERY sell incl stop, cross UP peak <90, no reset to 40; trail/stop on ask; sell floor line-3; no buys last 2min; fill-relative lines; no buy cap; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch, server stream in position/takeover; 160 contracts max; -10%/+25% daily cutoffs")
+        ledger.log("PATTERN_LIVE","BUY40 STOP30 TRAIL56 BTC only; first side to 20c locks; buy cross up 40c NO LIMIT fills wherever ask is; stop actual-fill-10; trail arms actual-fill+16 trail12 sell peak-12; buyback after EVERY sell incl stop, cross UP peak+2 capped 90, no reset to 40; trail/stop on ask; sell floor line-3; buys allowed last 2min; no buy cap; percent=${ledger.selectedPercent()}% per buy; mode=ADAPTIVE phone watch, server stream in position/takeover; 160 contracts max; -10%/+25% daily cutoffs")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace

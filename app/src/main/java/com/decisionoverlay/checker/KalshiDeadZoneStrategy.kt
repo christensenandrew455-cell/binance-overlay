@@ -5,24 +5,20 @@ import java.time.Instant
 import java.time.ZoneId
 
 /**
- * Andrew's chop trail5 peak-2 system (approved 2026-12-19, replaces
- * reverse buyback). BTC 15m only. First side to cross down to 20c
- * locks. First buy cross up 40c. Normal exits: 35/40/45 dead zone
- * (guard 45 passed -> sell bid<=40; no guard -> sell bid<=35). Chop =
- * >=3 crossings of 40c (strict >40 state) in first 3m after first
- * buy, latched. In chop, holding also sells bid <= peak-5c (peak>=45);
- * after EVERY sell (trail or stop), buy back crossing up peak-2c (level
- * <90c, cancelled below 40c, normal rebuy then applies). Climbing
- * rebuy (Andrew 2026-12-20): bounce = sold cycle peaking <48c;
- * normal rebuy level = 40+2*bounces capped 48c, reset on a cycle
- * peaking >=48c; trail buyback = max(peak-2, escalated level).
- * Repeat; hold to settlement if no sell.
+ * Andrew's exact system (2026-12-22): BTC 15m only. First side to hit
+ * 20c locks. Buy crossing up 40c, NO buy limit (fills wherever ask
+ * is). Stop = actual fill-10 (buy40 stop30). Trail12 arms at actual
+ * fill+16 (buy40 -> 56; before that stop only), sell ask<=peak-12.
+ * After EVERY sell incl. stop, buy back crossing UP through
+ * min(peak+2,90) (peak41->43, peak85->87, peak96->90 falling to 90
+ * does not buy), no limit, no cancel below 40, no reset to 40.
+ * Buys allowed last 2 minutes. Hold to settlement if no sell.
  */
 internal object KalshiDeadZoneStrategy {
-    const val VERSION = "btc-buy40-stop30-asktrail12-peak-noreset-v12"
+    const val VERSION = "btc-buy40-stop30-asktrail12-peakplus2cap90-nolimit-v13"
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
-    const val MIN_BUDGET_CENTS = 42L // 40c buy mark + 2c limit cushion, 1 contract
+    const val MIN_BUDGET_CENTS = 42L // 40c trigger + 2c sizing reference, 1 contract (no buy limit)
     const val MAX_CONTRACTS = 160
     const val MAX_BUYS_PER_MARKET = 1000 // cap removed Andrew 2026-12-21
     fun buyCapReached(cycle:Int)=false
@@ -32,10 +28,10 @@ internal object KalshiDeadZoneStrategy {
     private val HIT = BigDecimal(20)
     private val BUY = BigDecimal(40)
     private val TRAIL = BigDecimal(12) // trail12 Andrew 2026-12-21
-    private val GUARD = BigDecimal(48)
+    private val GUARD = BigDecimal(56) // buy 40 + 16 trail arm
     private val LOWER = BigDecimal(30)
-    private val CAP = BigDecimal(90) // buyback level must be <90c (model)
-    private val BOUNCE_PEAK = BigDecimal(48)
+    private val CAP = BigDecimal(90) // buyback level = min(peak+2, 90) cap, never cancels
+    private val BOUNCE_PEAK = BigDecimal(56)
     private val REBUY_CAP = BigDecimal(48)
     const val CHOP_WINDOW_MS = 180_000L
     const val CHOP_CROSSINGS = 3
@@ -147,7 +143,7 @@ internal object KalshiDeadZoneStrategy {
         val rebuyLevel: BigDecimal get() = BUY
         var fillPrice: BigDecimal = BUY; private set
         val stopLevel: BigDecimal get() = fillPrice - BigDecimal(10)
-        val trailArmLevel: BigDecimal get() = fillPrice + BigDecimal(8)
+        val trailArmLevel: BigDecimal get() = fillPrice + BigDecimal(16) // buy 40 -> 56
         var lastSellReason: String? = null; private set
         // Trigger (cents) of the last BUY signal: 40 cross, at-peak buyback.
         var lastTrigger: BigDecimal = BUY; private set
@@ -167,6 +163,15 @@ internal object KalshiDeadZoneStrategy {
             if (cents >= trailArmLevel && (holding || awaitingFill)) guardPassed = true
         }
         fun seedGuard(passed: Boolean) { if (passed && holding) guardPassed = true }
+        /** Actual average fill confirmed: stop/trail-arm move to
+         * wherever it really bought (Andrew 2026-12-22). */
+        fun correctFillPrice(cents: BigDecimal): Boolean {
+            if (!holding || cents <= BigDecimal.ZERO || cents >= BigDecimal(100)) return false
+            if (cents.compareTo(fillPrice) == 0) return false
+            fillPrice = cents
+            guardPassed = (peakAsk ?: BigDecimal.ZERO) >= trailArmLevel
+            return true
+        }
         /** Server counted crossings phone quotes missed (rotation). */
         fun seedChop(firstBuyAt: Long, cross: Int, above: Boolean?, active: Boolean) {
             if (firstBuyAtMs == 0L && firstBuyAt > 0L) firstBuyAtMs = firstBuyAt
@@ -230,26 +235,27 @@ internal object KalshiDeadZoneStrategy {
                 val pf = peakBeforeFill
                 if (ask > BigDecimal.ZERO && ask < BigDecimal(100) &&
                     (pf == null || ask > pf)) peakBeforeFill = ask
-                if (ask >= lastTrigger + BigDecimal(8)) guardBeforeFill = true // fill+8 arm, not absolute 48
+                if (ask >= lastTrigger + BigDecimal(16)) guardBeforeFill = true // provisional; corrected to actual fill+16
                 return Signal.NONE
             }
             val level = buybackLevel
             if (level != null) {
-                // Only cross UP peak. Falls to 35 then cross 40: NO buy;
-                // must come back up through peak (Andrew 2026-12-21).
+                // Only cross UP through min(peak+2,90). Falls to 35 then
+                // cross 40: NO buy. NO buy limit: ask may be anywhere
+                // at/above the level (Andrew 2026-12-22).
                 if (pAsk != null && pAsk < level && ask >= level &&
-                    ask <= level + BigDecimal(2)) {
+                    ask < BigDecimal(100)) {
                     awaitingFill = true; peakBeforeFill = ask
-                    guardBeforeFill = ask >= (level + BigDecimal(8))
+                    guardBeforeFill = ask >= (level + BigDecimal(16))
                     lastTrigger = level; lastBuyWasBuyback = true
                     return Signal.BUY
                 } else return Signal.NONE
             }
             if (everBought) return Signal.NONE // initial cross-40 first entry only
             val rebuy = rebuyLevel
-            if (pAsk != null && pAsk < rebuy && ask >= rebuy && ask <= rebuy + BigDecimal(2)) {
+            if (pAsk != null && pAsk < rebuy && ask >= rebuy && ask < BigDecimal(100)) {
                 awaitingFill = true; peakBeforeFill = maxOf(rebuy, ask)
-                guardBeforeFill = ask >= (rebuy + BigDecimal(8))
+                guardBeforeFill = ask >= (rebuy + BigDecimal(16))
                 lastTrigger = rebuy; lastBuyWasBuyback = false
                 return Signal.BUY
             }
@@ -281,13 +287,12 @@ internal object KalshiDeadZoneStrategy {
             // Climbing rebuy: bounce (peak <48) raises next line +2c;
             // a cycle peaking >=48 resets it to 40.
             bounces = 0
-            // Andrew 2026-12-21: buyback after EVERY sell, stop included
-            // (peak 41, stop sell at 30, buyback crossing up 41). Same
-            // at-peak rule as trail sells; peak>=90 done, no reset to 40.
-            buybackLevel = if (peak != null) {
-                val level = peak // buyback at peak, Andrew 2026-12-21
-                if (level > BigDecimal.ZERO && level < CAP) level else null
-            } else null
+            // Andrew 2026-12-22: buyback after EVERY sell, stop included,
+            // crossing UP through peak+2 capped at 90 (peak 41 -> 43,
+            // peak 85 -> 87, peak 96 -> 90; falling to 90 does not buy).
+            // 90 is a cap, not a cancel; no reset to 40.
+            buybackLevel = if (peak != null && peak > BigDecimal.ZERO)
+                minOf(peak + BigDecimal(2), CAP) else null
             lastSellReason = null
         }
         fun rule(): KalshiPatternCatalog.Rule? = side?.let {

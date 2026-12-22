@@ -16,9 +16,9 @@ test("phoneSeed: jump already 41 on first sample fires level",()=>{
  const a=arm({side:"YES",phoneSeed:true,hitAtMs:Date.now()-60000});
  assert.ok(a.observe(sample(4000,4100)));
 });
-test("phoneSeed: first sample 45 does not chase",()=>{
+test("phoneSeed: first sample 45 level-fires (no limit)",()=>{
  const a=arm({side:"YES",phoneSeed:true,hitAtMs:Date.now()-60000});
- assert.equal(a.observe(sample(4400,4500)),null);
+ assert.ok(a.observe(sample(4400,4500)));
 });
 test("phoneSeed: NO side inverted",()=>{
  const a=arm({side:"NO",phoneSeed:true,hitAtMs:Date.now()-60000});

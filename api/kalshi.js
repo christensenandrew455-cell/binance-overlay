@@ -726,10 +726,10 @@ module.exports=async function handler(req,res){
           attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,peakUnits:record.peakUnits,chop:record.chop,
           bidUnits:record.bidUnits,askUnits:record.askUnits,floorUnits:record.floorUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
-        fast?.autoSell?(record,guardPassed,arm)=>require("../lib/kalshi-deadzone-sell-fast")
+        fast?.autoSell?(record,guardPassed,arm,onFillCorrected)=>require("../lib/kalshi-deadzone-sell-fast")
           .autoSellArm({claim:claims[0],record,cycle:arm?.cycle??fast.cycle,guardPassed,kalshi,
             seed:arm?{autoBuyback:arm.autoBuyback,anchorCents:arm.anchorCents,
-              wagerCents:arm.wagerCents,percent:arm.percent,bounces:arm.bounces}:null}):null,
+              wagerCents:arm.wagerCents,percent:arm.percent,bounces:arm.bounces,onFillCorrected}:null}):null,
         (record,sellArm,prevSample)=>require("../lib/kalshi-deadzone-fast")
           .autoBuybackArm({claim:claims[0],record,cycle:sellArm.cycle,bounces:sellArm.bounces,
             anchorCents:sellArm.anchorCents,wagerCents:sellArm.wagerCents,
