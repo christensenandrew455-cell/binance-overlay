@@ -50,8 +50,8 @@ class KalshiStreamRecorderTest {
         assertEquals(60_000L, streamRetryDelayMs("HTTP_429_KALSHI_RATE_LIMITED", 8_000))
         assertEquals(60_000L, streamRetryDelayMs("BRTI_HTTP_429", 1_000))
         assertEquals(1_000L, streamRetryDelayMs("STREAM_DISCONNECTED", 1_000))
-        assertEquals(8_000L, streamRetryDelayMs("STREAM_DISCONNECTED", 60_000))
-        assertEquals(8_000L, streamRetryDelayMs(null, 16_000))
+        assertEquals(60_000L, streamRetryDelayMs("STREAM_DISCONNECTED", 60_000)) // wifi outage backoff, build 1048
+        assertEquals(16_000L, streamRetryDelayMs(null, 16_000))
         assertTrue(KalshiApiErrors.isRateLimitedMessage("STREAM_HTTP_502_KALSHI_UPSTREAM_HTTP_429"))
         assertFalse(KalshiApiErrors.isRateLimitedMessage("STREAM_ROTATE"))
         assertFalse(KalshiApiErrors.isRateLimitedMessage("MARKET_CLOSED"))

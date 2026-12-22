@@ -189,7 +189,7 @@ class KalshiPhoneTradingService : Service() {
                 // lock/session/service all end. An open position is left
                 // open to settle on Kalshi; its ledger record is kept.
                 stopped.set(true)
-                api.disarmServerAsync() // tell autonomous server arms STOP, not wifi loss
+                if(::api.isInitialized)api.disarmServerAsync() // tell autonomous server arms STOP, not wifi loss
                 patternWorker?.cancelManagedConnection()
                 ledger.stop()
                 ledger.logStopLeftOpen()
