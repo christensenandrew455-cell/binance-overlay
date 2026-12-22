@@ -246,4 +246,37 @@ class KalshiRearmPolicyTest {
         assertEquals("Balance too low to trade",
             KalshiDeadZoneStrategy.noTradeReason(true,0,0,true))
     }
+
+    @Test fun serverExitOwnerBlocksPhoneSellUntilFlat(){
+        // Live 2026-12-22 08:26 build 1049: server trail sell filled
+        // cycle4, phone sold again attempt2, 409 force-stop locked.
+        assertTrue(serverOwnsExit("KXBTC15M-26DEC220830-30","KXBTC15M-26DEC220830-30"))
+        assertFalse(serverOwnsExit("KXBTC15M-26DEC220830-30","KXBTC15M-26DEC220845-45"))
+        assertFalse(serverOwnsExit(null,"KXBTC15M-26DEC220830-30"))
+    }
+    @Test fun exitSoldPendingBuyAccountsEntryFirst(){
+        // Exact 08:26 sequence: buyback filled 1@63, fill-history
+        // 409-pending (position null, ledger remaining 0), server
+        // sell filled 1. Entry must account before exit or the exit
+        // is discarded and a phantom position is created.
+        val one=java.math.BigDecimal.ONE;val zero=java.math.BigDecimal.ZERO
+        assertTrue(exitNeedsEntryFirst(false,true,zero,one,one))
+        // Buyback after older sell: ledger remaining covers the sell,
+        // exit first so entry cannot overwrite the old position.
+        assertFalse(exitNeedsEntryFirst(false,true,one,one,one))
+        // Position open: normal exit-first accounting.
+        assertFalse(exitNeedsEntryFirst(true,true,zero,one,one))
+        // Different ticker / zero exit never reorders.
+        assertFalse(exitNeedsEntryFirst(false,false,zero,one,one))
+        assertFalse(exitNeedsEntryFirst(false,true,zero,zero,one))
+        // Entry fill cannot cover shortfall: do not reorder into a
+        // guaranteed mismatch; bounded provider check decides.
+        assertFalse(exitNeedsEntryFirst(false,true,zero,java.math.BigDecimal(2),one))
+    }
+    @Test fun flatPositionNotFoundDegradesNeverForceStops(){
+        assertTrue(flatExitDegrades("HTTP_409_PATTERN_POSITION_NOT_FOUND",true))
+        assertFalse(flatExitDegrades("HTTP_409_PATTERN_POSITION_NOT_FOUND",false))
+        assertFalse(flatExitDegrades("HTTP_409_PATTERN_POSITION_MISMATCH",true))
+        assertFalse(flatExitDegrades("HTTP_502_PATTERN_ORDER_UNCERTAIN",true))
+    }
 }
