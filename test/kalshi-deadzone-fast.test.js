@@ -2,7 +2,7 @@
 const test=require("node:test"),assert=require("node:assert/strict");
 const {DeadZoneFastArm,autoRepeatArm}=require("../lib/kalshi-deadzone-fast");
 const dz=require("../lib/kalshi-deadzone");
-const close=Date.now()+600000,closeTime=new Date(close).toISOString();
+const close=Date.parse("2026-12-05T00:15:00Z"),closeTime=new Date(close).toISOString(); // start 19:00 ET eligible
 const claim={ticker:"KXBTC15M-TEST",exchangeIndex:0,closeTime};
 const open=close-900000;
 let seq=0;
@@ -19,17 +19,17 @@ function arm(extra={}){
     kalshi:async(method,path,body)=>{calls.push([method,path,body]);
       if(path.startsWith("/portfolio/positions"))return{market_positions:[]};
       return{order:{order_id:"o1",client_order_id:body.client_order_id,fill_count:"2.00",remaining_count:"0.00"}};},
-    readFunds:async()=>({equityCents:5000,cashCents:5000,exchangeCashCents:5000}),...extra});
+    readFunds:async()=>({equityCents:5000,cashCents:5000,exchangeCashCents:5000}),now:()=>close-60000,...extra});
   return{a,calls};
 }
-// Drive hit20 (sec240) -> last<=30 sec250 -> slow cross40 sec256 (dt6s).
+// Drive hit20 (sec240) -> last<=30 sec324 -> slow cross40 sec330 (dt6s, 9.5min left).
 function driveSlow(a){
   assert.equal(a.observe(q(2100,240)),null);
   assert.equal(a.observe(q(2000,241)),null); // hit20 locks YES
   assert.equal(a.side,"YES");
-  assert.equal(a.observe(q(3000,250)),null); // last <=30
-  assert.equal(a.observe(q(3500,253)),null);
-  assert.equal(a.observe(q(4000,256)),null); // cross40, blue line ~5390: no buy yet
+  assert.equal(a.observe(q(3000,324)),null); // last <=30
+  assert.equal(a.observe(q(3500,327)),null);
+  assert.equal(a.observe(q(4000,330)),null); // cross40, below blue line: no buy yet
   assert.equal(a.eligible,true);assert.equal(a.dt30Ms,6000);
 }
 
@@ -80,34 +80,41 @@ test("dt30 reset: fall back <=30 resets last-<=30 time",()=>{
   a.stop();
   const b=arm().a;
   b.observe(q(2100,240));b.observe(q(2000,241));
-  b.observe(q(3000,250));b.observe(q(3900,258));b.observe(q(2900,260));
-  assert.equal(b.observe(q(4000,266)),null); // dt30=6s from reset: slow
+  b.observe(q(3000,324));b.observe(q(3900,328));b.observe(q(2900,330));
+  assert.equal(b.observe(q(4000,336)),null); // dt30=6s from reset: slow, 9.4min left
   assert.equal(b.eligible,true);b.stop();
 });
 
-test("rare minutes at cross40 never buy; eligible 12.9min and 1.0min",()=>{
-  // cross40 sec60 = 14min left rare; sec120=13min rare; sec840=1min eligible
-  for(const crossSec of [60,119,120,841,870]){
+test("minute/hour gates at cross40 never buy; cutoff 796 no buy",()=>{
+  for(const crossSec of [60,120,126,300,420,600]){ // floor ml 14,13,12,10,8,5
     const{a}=arm();
     const hitSec=Math.max(1,crossSec-20);
     a.observe(q(2100,hitSec));a.observe(q(2000,hitSec+1));
     a.observe(q(3000,crossSec-6));
     assert.equal(a.observe(q(4000,crossSec)),null);
-    assert.equal(a.idleReason,"SLOWBULK_INELIGIBLE_RARE_MINUTE",String(crossSec));
+    assert.equal(a.idleReason,"SLOWBULK_INELIGIBLE_MINUTE_GATE",String(crossSec));
     assert.equal(a.observe(q(9000,Math.min(899,crossSec+10))),null);
     a.stop();
   }
-  // 12.9 min left: cross at sec126 (774s left=12.9min)
+  // Eligible minutes: 9.999 (sec300.06->301), 6.999, 1.0 (sec840, but past cutoff: eligible, no buy)
   const{a}=arm();
-  a.observe(q(2100,100));a.observe(q(2000,101));a.observe(q(3000,120));
-  assert.equal(a.observe(q(4000,126)),null);assert.equal(a.eligible,true);a.stop();
-  // Exactly 1.0 min left: cross sec840, purple line 9000, ask40<90 no buy yet but eligible
+  a.observe(q(2100,280));a.observe(q(2000,281));a.observe(q(3000,295));
+  assert.equal(a.observe(q(4000,301)),null);assert.equal(a.eligible,true);a.stop();
   const b=arm().a;
   b.observe(q(2100,800));b.observe(q(2000,801));b.observe(q(3000,834));
-  assert.equal(b.observe(q(4000,840)),null);assert.equal(b.eligible,true);
-  assert.equal(b.observe(q(8900,841)),null); // below purple 90
-  assert.ok(b.observe(q(9000,842))); // cross up purple cap90 buys
+  assert.equal(b.observe(q(4000,840)),null);
+  assert.equal(b.idleReason,"SLOWBULK_CUTOFF_796_NO_BUY"); // flat at/after 796: done
+  assert.equal(b.observe(q(9500,850)),null);
   b.stop();
+  // Hour gate: start 11:00 ET arm idles immediately, never watches.
+  const badClose=Date.parse("2026-12-05T16:15:00Z");
+  const bad=new DeadZoneFastArm({claim:{ticker:claim.ticker,exchangeIndex:0,closeTime:new Date(badClose).toISOString()},
+    anchorCents:5000,wagerCents:200,percent:2,cycle:1,strategyVersion:dz.VERSION,
+    kalshi:async()=>{},readFunds:async()=>({}),now:()=>badClose-60000});
+  assert.equal(bad.idleReason,"SLOWBULK_INELIGIBLE_HOUR_GATE");
+  assert.equal(bad.observe({ticker:claim.ticker,closeTime:new Date(badClose).toISOString(),exchangeIndex:0,
+    observedAt:badClose-600000,streamId:"s",streamSeq:9999,yesBid:1900,yesAsk:2000}),null);
+  bad.stop();
 });
 
 test("already above blue at classification buys immediately",()=>{
@@ -121,12 +128,12 @@ test("already above blue at classification buys immediately",()=>{
 });
 
 test("seeded eligible arm level-fires above blue; ineligible seed rejected",()=>{
-  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+250000,
-    cross40AtMs:open+256000,eligible:true};
+  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+324000,
+    cross40AtMs:open+330000,eligible:true};
   const{a}=arm({seed,cycle:3});
   const attempt=a.observe(q(6000,540)); // already above blue 3975
   assert.ok(attempt&&attempt.levelSeed);a.stop();
-  assert.throws(()=>arm({seed:{...seed,cross40AtMs:open+255000}}),/FAST_ARM_INELIGIBLE_FAST/);
+  assert.throws(()=>arm({seed:{...seed,cross40AtMs:open+329000}}),/FAST_ARM_INELIGIBLE_FAST/);
   assert.throws(()=>arm({seed:{side:"YES",hitAtMs:open+241000,eligible:true}}),/FAST_ARM_SEED/);
   assert.throws(()=>arm({mode:"repeat"}),/FAST_ARM_SEED/);
 });
@@ -140,7 +147,7 @@ test("old version / old buyback mode rejected definite (1052 stands down)",()=>{
 test("NO side orientation slow eligible blue cross",async()=>{
   const{a,calls}=arm();
   a.observe(nq(2100,240));a.observe(nq(2000,241));assert.equal(a.side,"NO");
-  a.observe(nq(3000,250));a.observe(nq(4000,256));assert.equal(a.eligible,true);
+  a.observe(nq(3000,324));a.observe(nq(4000,330));assert.equal(a.eligible,true);
   assert.equal(a.observe(nq(3900,539)),null);
   const attempt=a.observe(nq(4100,540));assert.ok(attempt);
   const record=await a.submit(attempt);assert.equal(record.receipt.filled,"2.00");
@@ -148,25 +155,24 @@ test("NO side orientation slow eligible blue cross",async()=>{
   a.stop();
 });
 
-test("purple cap90: cross up 90 buys, falling to 90 does not",()=>{
-  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+250000,
-    cross40AtMs:open+256000,eligible:true};
+test("cutoff 796: seeded eligible flat never buys at/after 796",()=>{
+  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+324000,
+    cross40AtMs:open+330000,eligible:true};
   const{a}=arm({seed,mode:"repeat",cycle:5});
-  assert.ok(a.observe(q(9500,850))); // seeded eligible, already above purple: immediate
+  assert.equal(a.observe(q(9500,796)),null);
+  assert.equal(a.idleReason,"SLOWBULK_CUTOFF_796_NO_BUY");
+  assert.equal(a.observe(q(9500,850)),null);
   a.stop();
   const b=arm({seed,mode:"repeat",cycle:5}).a;
-  b.seedPrev(q(9500,849));
-  assert.equal(b.observe(q(9000,850)),null); // falling to 90: no cross up
-  assert.equal(b.observe(q(8900,851)),null);
-  const attempt=b.observe(q(9000,852)); // cross up through 90
-  assert.ok(attempt);assert.equal(attempt.rule.triggerUnits,9000);
+  b.seedPrev(q(1000,794));
+  assert.ok(b.observe(q(9500,795))); // last second before cutoff still buys
   b.stop();
 });
 
 test("unlimited repeats: autoRepeatArm after full sell, partial never",async()=>{
   const kalshi=async(m,p,b)=>({order:{order_id:"b1",client_order_id:b.client_order_id,fill_count:"2.00",remaining_count:"0.00"}});
   const record={reason:dz.SELL_REASON,receipt:{filled:"2.00"},rule:{side:"YES"},
-    qtyUnits:200,eligible:true,hitAtMs:open+241000,lastLe30AtMs:open+250000,cross40AtMs:open+256000};
+    qtyUnits:200,eligible:true,hitAtMs:open+241000,lastLe30AtMs:open+324000,cross40AtMs:open+330000};
   for(const cycle of [1,5,20,99]){
     const bb=autoRepeatArm({claim,record,cycle,anchorCents:5000,wagerCents:200,
       percent:2,kalshi,prevSample:q(1500,539)});
@@ -183,10 +189,10 @@ test("unlimited repeats: autoRepeatArm after full sell, partial never",async()=>
 });
 
 test("stake too small for 1 contract at line: definite, no order; 160 cap",async()=>{
-  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+250000,
-    cross40AtMs:open+256000,eligible:true};
+  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+324000,
+    cross40AtMs:open+330000,eligible:true};
   const small=arm({seed,wagerCents:25});
-  const att=small.a.observe(q(9000,840)); // purple 90, sizing 92c > 25c stake
+  const att=small.a.observe(q(9000,360)); // blue ~50.3, sizing ~52.3c > 25c stake
   assert.ok(att);
   await assert.rejects(small.a.submit(att),e=>e.definite&&e.message==="PATTERN_BUDGET_UNAVAILABLE");
   assert.equal(small.calls.filter(c=>c[0]==="POST").length,0);small.a.stop();
@@ -199,11 +205,11 @@ test("stake too small for 1 contract at line: definite, no order; 160 cap",async
 });
 
 test("cached open position blocks; superseded/STOP-disarmed never fires",async()=>{
-  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+250000,
-    cross40AtMs:open+256000,eligible:true};
+  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+324000,
+    cross40AtMs:open+330000,eligible:true};
   const{a}=arm({seed});
   a.cache={positions:[{ticker:claim.ticker}],funds:{equityCents:1,cashCents:1,exchangeCashCents:1}};
-  a.cacheAt=Date.now();
+  a.cacheAt=close-60000;
   const att=a.observe(q(4100,540));
   await assert.rejects(a.submit(att),e=>e.definite&&e.message==="OPEN_POSITION_EXISTS");
   a.stop();
@@ -218,8 +224,8 @@ test("cached open position blocks; superseded/STOP-disarmed never fires",async()
 });
 
 test("zero-fill corrected from fills; refresh 429 backoff",async()=>{
-  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+250000,
-    cross40AtMs:open+256000,eligible:true};
+  const seed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+324000,
+    cross40AtMs:open+330000,eligible:true};
   const kalshi=async(method,path,body)=>{
     if(path.startsWith("/portfolio/positions"))return{market_positions:[]};
     if(method==="POST")return{order:{order_id:"o7",client_order_id:body.client_order_id,fill_count:"0.00",remaining_count:"0.00"}};

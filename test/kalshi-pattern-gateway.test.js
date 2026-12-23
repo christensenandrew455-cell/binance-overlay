@@ -3,9 +3,9 @@ const test=require("node:test"),assert=require("node:assert/strict");
 const {matchesEvidence}=require("../lib/kalshi-pattern-schedule");
 const {enter,exit,fills,bookSample,exitBookSample}=require("../lib/kalshi-pattern-gateway");
 const {RULE_ID}=require("../lib/kalshi-deadzone");
-const closeTime="2026-12-02T15:15:00Z",close=Date.parse(closeTime),entryAt=close-360000; // sec540, blue line 3975
+const closeTime="2026-12-02T20:15:00Z",close=Date.parse(closeTime),entryAt=close-360000; // sec540, blue line 3975
 const ticker="KXBTC15M-TEST";
-// Slow-bulk NO side: hit20, slow cross40 (dt30 6s, 8min left), then
+// Slow-bulk NO side: hit20, slow cross40 (dt30 6s, 9.5min left), then
 // cross up blue line 3975 at sec540. NO ask = 10000 - yesBid.
 const hitPrior={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:7000,yesAsk:7200};
 const hit={ticker,closeTime,exchangeIndex:2,observedAt:close-11*60000,yesBid:8100,yesAsk:8300};
@@ -30,7 +30,7 @@ function fake(){
    throw Error("unexpected path");
   }};
 }
-const base={marketFunds:funds,hitPrior,hit,prior,entry,id:RULE_ID,mirrored:true,markUnits:3975,cycle:1,percent:2,anchorCents:100000,wagerCents:100,now:()=>entryAt+1000,cross40AtMs:close-480000,lastLe30AtMs:close-486000};
+const base={marketFunds:funds,hitPrior,hit,prior,entry,id:RULE_ID,mirrored:true,markUnits:3975,cycle:1,percent:2,anchorCents:100000,wagerCents:100,now:()=>entryAt+1000,cross40AtMs:close-570000,lastLe30AtMs:close-576000};
 test("signed evidence: exact time, direction, same coin, no mirrored assumption",()=>{
  const p={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:6900,yesAsk:7100};
  const e={ticker,closeTime,exchangeIndex:2,observedAt:close-9*60000,yesBid:4900,yesAsk:5100};

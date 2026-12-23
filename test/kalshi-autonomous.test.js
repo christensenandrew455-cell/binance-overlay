@@ -8,21 +8,21 @@ const disarmLib=require("../lib/kalshi-disarm");
 const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
 const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
 
-const close=Date.now()+600000;
+const close=Date.parse("2026-12-05T00:15:00Z"); // start 19:00 ET eligible
 const claim={ticker:"KXBTC15M-TEST",closeTime:new Date(close).toISOString(),exchangeIndex:0};
 
 const dz=require("../lib/kalshi-deadzone");
 const open=close-900000;
-const clsSeed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+250000,
-  cross40AtMs:open+256000,eligible:true};
+const clsSeed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+324000,
+  cross40AtMs:open+330000,eligible:true};
 
 test("buy arm serializes classification for autonomous chain, round-trips",()=>{
   const arm=new DeadZoneFastArm({claim,anchorCents:6679,wagerCents:102,percent:2,cycle:1,
-    seed:clsSeed,mode:"initial",strategyVersion:dz.VERSION,kalshi:async()=>{}});
+    seed:clsSeed,mode:"initial",strategyVersion:dz.VERSION,now:()=>close-60000,kalshi:async()=>{}});
   const body=serializeFastArm(arm);
   assert.equal(body.strategyVersion,dz.VERSION);
   assert.equal(body.side,"YES");assert.equal(body.eligible,true);
-  assert.equal(body.cross40AtMs,open+256000);assert.equal(body.wagerCents,102);
+  assert.equal(body.cross40AtMs,open+330000);assert.equal(body.wagerCents,102);
   const arm2=new DeadZoneFastArm({claim,anchorCents:body.anchorCents,
     wagerCents:body.wagerCents,percent:body.percent,cycle:body.cycle,
     seed:{side:body.side,hitAtMs:body.hitAtMs,lastLe30AtMs:body.lastLe30AtMs,
@@ -30,16 +30,16 @@ test("buy arm serializes classification for autonomous chain, round-trips",()=>{
     mode:body.mode,strategyVersion:body.strategyVersion,kalshi:async()=>{}});
   assert.equal(arm2.eligible,true);
   arm.fired=true;assert.equal(serializeFastArm(arm),null);
-  // Ineligible/idle arm never chains (no server stream for fast/rare).
+  // Ineligible/idle arm never chains (no server stream for gated markets).
   const idle=new DeadZoneFastArm({claim,anchorCents:6679,wagerCents:102,percent:2,cycle:1,
-    strategyVersion:dz.VERSION,kalshi:async()=>{}});
+    strategyVersion:dz.VERSION,now:()=>close-60000,kalshi:async()=>{}});
   idle.idleReason="SLOWBULK_INELIGIBLE_FAST";
   assert.equal(serializeFastArm(idle),null);
 });
 
 test("repeat arm + sell arm serialize; sell needs signed receipt token",()=>{
   const bb=new DeadZoneFastArm({claim,anchorCents:6679,wagerCents:102,percent:2,cycle:3,
-    seed:clsSeed,mode:"repeat",autoRepeat:true,strategyVersion:dz.VERSION,kalshi:async()=>{}});
+    seed:clsSeed,mode:"repeat",autoRepeat:true,strategyVersion:dz.VERSION,now:()=>close-60000,kalshi:async()=>{}});
   const body=serializeFastArm(bb);
   assert.equal(body.mode,"repeat");assert.equal(body.eligible,true);
 
@@ -107,7 +107,7 @@ test("armed autonomous stream survives client disconnect and chains at rotation"
     res.write=()=>true;res.end=()=>{res.writableEnded=true;};
     res.writableEnded=false;res.destroyed=false;res.writableNeedDrain=false;
     const arm=new DeadZoneFastArm({claim,anchorCents:6679,wagerCents:102,percent:2,
-      cycle:1,seed:clsSeed,mode:"initial",strategyVersion:dz.VERSION,kalshi:async()=>{}});
+      cycle:1,seed:clsSeed,mode:"initial",strategyVersion:dz.VERSION,now:()=>close-60000,kalshi:async()=>{}});
     let chained=null;
     const done=streamPatternQuotes({},res,[claim],{},()=>{},s=>({}),
       null,true,arm,r=>({token:"t"}),null,r=>({token:"t"}),null,null,

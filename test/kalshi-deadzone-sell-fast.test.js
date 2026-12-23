@@ -2,17 +2,17 @@
 const test=require("node:test"),assert=require("node:assert/strict");
 const {DeadZoneSellArm,autoSellArm}=require("../lib/kalshi-deadzone-sell-fast");
 const dz=require("../lib/kalshi-deadzone");
-const close=Date.now()+600000,closeTime=new Date(close).toISOString();
+const close=Date.parse("2026-12-05T00:15:00Z"),closeTime=new Date(close).toISOString(); // start 19:00 ET
 const claim={ticker:"KXBTC15M-TEST",exchangeIndex:0,closeTime};
 const open=close-900000;
 let seq=0;
 const q=(ask,sec,bid=ask-100)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,
   observedAt:open+sec*1000,streamId:"s",streamSeq:++seq,yesBid:bid,yesAsk:ask});
-const cls={hitAtMs:open+241000,lastLe30AtMs:open+250000,cross40AtMs:open+256000,eligible:true};
+const cls={hitAtMs:open+241000,lastLe30AtMs:open+324000,cross40AtMs:open+330000,eligible:true};
 function arm(extra={}){
   const calls=[];
   const a=new DeadZoneSellArm({claim,side:"YES",qty:"1.00",cycle:1,attempt:1,
-    strategyVersion:dz.VERSION,...cls,
+    strategyVersion:dz.VERSION,now:()=>close-60000,...cls,
     kalshi:async(method,path,body)=>{calls.push([method,path,body]);
       return{order:{order_id:"o1",client_order_id:body.client_order_id,fill_count:"1.00",remaining_count:"0.00"}};},
     ...extra});
@@ -44,11 +44,13 @@ test("sell floor held on retry: never steps down",async()=>{
   assert.equal(record.floorUnits,1320);assert.equal(record.limitUnits,1320);
 });
 
-test("purple sell after cross796 cap90",()=>{
+test("cutoff 796: holding never sells at/after 796, holds to settlement",()=>{
   const{a}=arm();
-  assert.equal(a.observe(q(9000,840)),null); // ask == purple 90 hold
-  const attempt=a.observe(q(8999,840,8900));
-  assert.ok(attempt);assert.equal(attempt.lineUnits,9000);
+  assert.ok(a.observe(q(100,795,50))); // sec795 still sells
+  const b=arm().a;
+  assert.equal(b.observe(q(100,796,50)),null);
+  assert.equal(b.idleReason,"SLOWBULK_CUTOFF_796_HOLD_TO_SETTLEMENT");
+  assert.equal(b.observe(q(100,850,50)),null);
 });
 
 test("NO side: ask/bid inverted",async()=>{

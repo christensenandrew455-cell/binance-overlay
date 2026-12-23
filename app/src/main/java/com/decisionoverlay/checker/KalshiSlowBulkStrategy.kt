@@ -6,23 +6,26 @@ import java.time.Instant
 import java.time.ZoneId
 
 /**
- * Andrew's slow-bulk repeat system (approved 2026-12-22): BTC 15m only.
+ * Andrew's slow-bulk repeat system (approved 2026-12-22; minutes/
+ * hours/no-purple version approved 2026-12-23): BTC 15m only.
  * First side to hit 20c locks; no buy before hit-20. At the first cross
  * up through 40c the market is classified once: dt30 = cross40 time
  * minus the last time the locked side's ask was <=30c before that cross.
- * Fast (dt30 <= 5s, exactly 5s is fast) or rare-minute hit-40 (minutes
- * left in [14,15), [13,14) or [0,1)) markets are never bought; eligible
- * is slow with 1 <= minutes left < 13. Eligible markets buy crossing UP
- * through the blue buy line (KalshiSlowBulkLines, per second into the
- * market; purple merged line from second 796, capped 90c), NO buy limit
- * (order price 99c, fills wherever ask is), already above the blue line
- * at classification buys immediately. Sell the whole position when ask
- * falls below the red/purple sell line; sell floor = trigger line-3,
- * held on retries, no step-down. After every sell the buy re-arms:
- * repeats are unlimited. Ask triggers both sides; buy executes at ask.
+ * Fast (dt30 <= 5s, exactly 5s is fast), hit-40 minute outside
+ * floor(minutes left) in {9,6,3,2,1}, or market-start hour ET outside
+ * ELIGIBLE_HOURS_ET markets are never bought. Eligible markets buy
+ * crossing UP through the blue buy line (KalshiSlowBulkLines, per
+ * second into the market), NO buy limit (order price 99c, fills
+ * wherever ask is), already above the blue line at classification
+ * buys immediately. Sell the whole position when ask falls below the
+ * red sell line; sell floor = trigger line-3, held on retries, no
+ * step-down. NO purple: no buys or sells at/after second 796; holding
+ * then holds to settlement, flat then is done. After every sell the
+ * buy re-arms: repeats are unlimited. Ask triggers both sides; buy
+ * executes at ask.
  */
 internal object KalshiSlowBulkStrategy {
-    const val VERSION = "btc-slowbulk-lines-repeat-nolimit-v14"
+    const val VERSION = "btc-slowbulk-minutes-hours-nopurple-v15"
     // Ledger rule id kept at 95 so unresolved rows/exposure from the
     // previous build still reconcile under the same rule; VERSION is
     // the strategy gate the server checks.
@@ -41,8 +44,9 @@ internal object KalshiSlowBulkStrategy {
     private val CROSS = BigDecimal(40)
     private val LE30 = BigDecimal(30)
     const val FAST_DT30_MS = 5_000L // dt30 <= 5s is fast, never bought
-    const val ELIGIBLE_MIN_LEFT_MS = 60_000L // hit-40 at >= 1.0 min left
-    const val ELIGIBLE_MAX_LEFT_MS = 780_000L // hit-40 at < 13.0 min left
+    const val TRADE_CUTOFF_SECOND = 796 // no buys/sells at/after
+    val ELIGIBLE_MINUTE_FLOORS = setOf(9, 6, 3, 2, 1)
+    val ELIGIBLE_HOURS_ET = setOf(0, 1, 3, 4, 7, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23)
     private val zone = ZoneId.of("America/New_York")
     fun day(now: Instant = Instant.now()) = now.atZone(zone).toLocalDate().toString()
     fun percentStake(balance: Long, percent: Int = DEFAULT_PERCENT): Long {
@@ -52,7 +56,7 @@ internal object KalshiSlowBulkStrategy {
         if (balance <= 0L) return 0L
         val cents = balance.coerceAtMost(9_007_199_254_740_991L)
         return (cents / 100L * percent + (cents % 100L) * percent / 100L)
-            .coerceAtMost(92L * MAX_CONTRACTS) // 90c purple cap +2c sizing ref/contract
+            .coerceAtMost(92L * MAX_CONTRACTS) // 90c max line +2c sizing ref/contract
     }
     /** Exactly percent of balance, no rounding up. If that is below
      * MIN_BUDGET_CENTS (1 contract at the lowest line) the stake cannot
@@ -88,13 +92,21 @@ internal object KalshiSlowBulkStrategy {
     fun minStakeForLine(buyLine: BigDecimal): Long =
         (buyLine + BigDecimal(2)).setScale(0, RoundingMode.CEILING).toLong()
 
+    /** Market-start hour in ET (DST-aware), matching the server. */
+    fun marketStartHourET(closeEpochMs: Long): Int =
+        Instant.ofEpochMilli(closeEpochMs - 900_000L).atZone(zone).hour
+    fun hourEligible(closeEpochMs: Long): Boolean =
+        marketStartHourET(closeEpochMs) in ELIGIBLE_HOURS_ET
+
     /** Classification at first cross-40. Null = eligible slow-bulk;
-     * otherwise the ineligible reason. Exactly 5s is fast; hit-40 at
-     * exactly 13.0 or under 1.0 minutes left is a rare minute. */
-    fun ineligibleReason(dt30Ms: Long, minutesLeftMs: Long): String? = when {
+     * otherwise the ineligible reason. Exactly 5s is fast; hit-40
+     * floor(minutes left) must be 9/6/3/2/1 (ml=10.0 is floor 10,
+     * not eligible; ml=1.0 is eligible, ml<1.0 is not); market-start
+     * hour ET must be in ELIGIBLE_HOURS_ET. */
+    fun ineligibleReason(dt30Ms: Long, minutesLeftMs: Long, closeEpochMs: Long): String? = when {
         dt30Ms <= FAST_DT30_MS -> "FAST_DT30"
-        minutesLeftMs >= ELIGIBLE_MAX_LEFT_MS -> "RARE_EARLY_MINUTE"
-        minutesLeftMs < ELIGIBLE_MIN_LEFT_MS -> "RARE_LATE_MINUTE"
+        (minutesLeftMs / 60_000L).toInt() !in ELIGIBLE_MINUTE_FLOORS -> "MINUTE_GATE"
+        !hourEligible(closeEpochMs) -> "HOUR_GATE"
         else -> null
     }
 
@@ -209,7 +221,8 @@ internal object KalshiSlowBulkStrategy {
         }
         fun noteSellReason(reason: String?) { if (!reason.isNullOrBlank()) lastSellReason = reason }
         fun sellDue(ask: BigDecimal, atEpochMs: Long): Boolean =
-            holding && ask < sellLineAt(closeEpochMs, atEpochMs)
+            holding && secondIndex(closeEpochMs, atEpochMs) < TRADE_CUTOFF_SECOND &&
+            ask < sellLineAt(closeEpochMs, atEpochMs)
         fun sellReason(ask: BigDecimal, atEpochMs: Long): String? =
             if (sellDue(ask, atEpochMs)) "SLOWBULK_LINE_SELL" else null
         /** Sell floor (cents): trigger line-3, held on retries, never
@@ -249,13 +262,16 @@ internal object KalshiSlowBulkStrategy {
                     ?: hit20AtMs.takeIf { it > 0L } ?: at
                 val dt30 = at - lastLe30
                 dt30Ms = dt30; hit40AtMs = at; classified = true
-                ineligibleReason = KalshiSlowBulkStrategy.ineligibleReason(dt30, closeEpochMs - at)
+                ineligibleReason = KalshiSlowBulkStrategy.ineligibleReason(dt30, closeEpochMs - at, closeEpochMs)
                 eligible = ineligibleReason == null
                 justClassified = true
             }
             prevAskYes = askYes; prevAskNo = askNo
             if (askYes <= LE30) lastLe30YesMs = at
             if (askNo <= LE30) lastLe30NoMs = at
+            // No purple: at/after second 796 no buys, no sells.
+            // Holding holds to settlement; flat is done.
+            if (lastSecond >= TRADE_CUTOFF_SECOND) return Signal.NONE
             if (holding) {
                 val line = KalshiSlowBulkLines.sellLine(lastSecond)
                 if (ask < line) {
@@ -267,7 +283,7 @@ internal object KalshiSlowBulkStrategy {
                 return Signal.NONE
             }
             if (awaitingFill) return Signal.NONE
-            if (!eligible) return Signal.NONE // unclassified, fast, or rare: never buy
+            if (!eligible) return Signal.NONE // unclassified/fast/minute/hour gate: never buy
             val buyLine = KalshiSlowBulkLines.buyLine(lastSecond)
             val crossedUp = pAsk != null && pAsk < buyLine && ask >= buyLine
             // Already above the blue line at classification: buy now,
