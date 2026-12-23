@@ -183,14 +183,14 @@ class KalshiSlowBulkStrategyTest {
         var buys = 0
         for (sec in 700..724) {
             val line = KalshiSlowBulkLines.buyLine(sec)
-            // Dip below the line, cross up through it, sell below it.
+            // Dip below blue, cross up through it, sell below red.
             assertEquals(KalshiSlowBulkStrategy.Signal.NONE,
                 s.observe(q(sec, line - BigDecimal.ONE)))
             assertEquals(KalshiSlowBulkStrategy.Signal.BUY,
                 s.observe(q(sec, line + BigDecimal.ONE)))
             buys++; s.onBuyFilled(line + BigDecimal.ONE)
             assertEquals(KalshiSlowBulkStrategy.Signal.SELL,
-                s.observe(q(sec, line - BigDecimal.ONE)))
+                s.observe(q(sec, KalshiSlowBulkLines.sellLine(sec) - BigDecimal.ONE)))
             s.onSold()
             assertFalse(s.holding)
         }
