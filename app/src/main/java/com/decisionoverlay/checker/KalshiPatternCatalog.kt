@@ -95,7 +95,7 @@ internal object KalshiPatternCatalog {
             require(q.market==market)
             val bid=q.bid(rule.side)
             peak=maxOf(peak,bid)
-            if(rule.id==KalshiDeadZoneStrategy.RULE_ID) return null // worker state machine owns exits
+            if(rule.id==KalshiSlowBulkStrategy.RULE_ID) return null // worker state machine owns exits
             if(bid<=BigDecimal.ZERO) return null
             return when {
                 rule.tp>0 && bid>=entry+BigDecimal(rule.tp) -> "take_profit"

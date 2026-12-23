@@ -16,7 +16,7 @@ class KalshiPositionSafetyTest {
         assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_429_KALSHI_RATE_LIMITED"))
         assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_429_KALSHI_ORDER_REJECTED_429_TOO_MANY_REQUESTS"))
         // Gateway validates sell price before building the order payload.
-        assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_409_DEADZONE_SELL_ABOVE_40"))
+        assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_409_SLOWBULK_SELL_ABOVE_40"))
         // Gateway held-quantity check runs before the sell order is
         // built: POSITION_NOT_FOUND submitted nothing (2026-12-22).
         assertTrue(KalshiPositionSafety.exitDefinitelyNotSubmitted("HTTP_409_PATTERN_POSITION_NOT_FOUND"))

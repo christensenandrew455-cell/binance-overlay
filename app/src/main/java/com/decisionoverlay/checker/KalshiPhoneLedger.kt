@@ -12,7 +12,7 @@ import java.util.UUID
  * without Android/SQLite. The SQL in [KalshiPhoneLedger] must agree. */
 internal object KalshiLedgerRules {
     /** Legacy BTC85/adaptive rule; rows from the previous app version can
-     * still be unresolved in the DB after upgrading to dead-zone (95). */
+     * still be unresolved in the DB after upgrading to slow-bulk (95). */
     const val LEGACY_FAST_RULE_ID = 94
     /** Statuses whose aggregate row must reconcile against the exchange at
      * the next START. EXIT_PENDING and flat-after-sell OPEN rows included:
@@ -27,25 +27,31 @@ internal object KalshiLedgerRules {
     /** Buy accounting landing after a provisional exit must not reopen it. */
     fun statusAfterBuyAccounting(status:String)=if(status=="EXIT_PENDING")"EXIT_PENDING" else "OPEN"
     /** Rules whose CLAIMED/no-buy-order rows go through exchange review.
-     * Dead-zone claims are rule 95; filtering on 94 only (the old code)
+     * Slow-bulk claims are rule 95; filtering on 94 only (the old code)
      * made a crash between claim and buy receipt unrecoverable. */
     fun isFastReviewRule(ruleId: Int) =
-        ruleId == LEGACY_FAST_RULE_ID || ruleId == KalshiDeadZoneStrategy.RULE_ID
+        ruleId == LEGACY_FAST_RULE_ID || ruleId == KalshiSlowBulkStrategy.RULE_ID
     /** Rules whose settled P&L moves the session balance. 94 included so a
      * legacy row recovered after the upgrade is not silently dropped. */
     fun appliesToLiveBalance(ruleId: Int) = ruleId in setOf(
         Kalshi60LiveStrategy.RULE_ID, KalshiDailyBtcStrategy.RULE_ID, 93,
-        LEGACY_FAST_RULE_ID, KalshiDeadZoneStrategy.RULE_ID)
+        LEGACY_FAST_RULE_ID, KalshiSlowBulkStrategy.RULE_ID)
     /** Safety locks that may clear once the exchange review proves no
      * unresolved bot orders remain. Drawdown/anchor locks never clear
      * here; they re-check against equity/anchor at START. */
     fun unlockableReviewReason(reason: String) = listOf(
-        "FAST_ENTRY_REVIEW", "DEADZONE_ENTRY_REVIEW", "DEADZONE_EXIT_REVIEW",
+        "FAST_ENTRY_REVIEW", "SLOWBULK_ENTRY_REVIEW", "SLOWBULK_EXIT_REVIEW",
         "PATTERN_ACCOUNTING_REVIEW", "PATTERN_SETTLEMENT_REVIEW",
-        "PATTERN_WORKER_REVIEW", "UNRESOLVED_POSITION_REVIEW", "DEADZONE_FAST_SELL_REVIEW", "DEADZONE_FAST_RESULT_REVIEW",
+        "PATTERN_WORKER_REVIEW", "UNRESOLVED_POSITION_REVIEW", "SLOWBULK_FAST_SELL_REVIEW", "SLOWBULK_FAST_RESULT_REVIEW",
         "UNKNOWN_ORDER", "ORDER_UNCERTAIN", "MISSING_FILLS", "SETTLEMENT_REVIEW",
         // Live 2026-12-18 23:05: recovery settled +$0.03 cleanly but
         // this force reason was missing here, so START stayed locked.
+        "SLOWBULK_SELL_STREAM_LOST", "SLOWBULK_FAST_SELL_UNKNOWN",
+        "SLOWBULK_FAST_UNKNOWN", "SLOWBULK_FAST_RESULT_NO_MARKET",
+        // Legacy pre-rename lock reasons persisted by the old build:
+        // an upgraded phone must still be able to recover from them.
+        "DEADZONE_ENTRY_REVIEW", "DEADZONE_EXIT_REVIEW",
+        "DEADZONE_FAST_SELL_REVIEW", "DEADZONE_FAST_RESULT_REVIEW",
         "DEADZONE_SELL_STREAM_LOST", "DEADZONE_FAST_SELL_UNKNOWN",
         "DEADZONE_FAST_UNKNOWN", "DEADZONE_FAST_RESULT_NO_MARKET"
     ).any { reason.startsWith(it) }
@@ -87,10 +93,10 @@ internal class KalshiPhoneLedger(context: Context) :
         // active worker must not place a new buy in that window.
         writableDatabase.execSQL("UPDATE state SET active=0,wager=0 WHERE id=1")
         if(unresolved){
-            writableDatabase.execSQL("UPDATE live_settings SET session_anchor=0,percent=${KalshiDeadZoneStrategy.DEFAULT_PERCENT} WHERE id=1")
+            writableDatabase.execSQL("UPDATE live_settings SET session_anchor=0,percent=${KalshiSlowBulkStrategy.DEFAULT_PERCENT} WHERE id=1")
             log("SESSION_RESET","percent/anchor reset; unresolved position record kept, settles on Kalshi; reconcile at next START before any new selection")
         }else{
-            writableDatabase.execSQL("UPDATE live_settings SET balance_cents=0,session_anchor=0,percent=${KalshiDeadZoneStrategy.DEFAULT_PERCENT} WHERE id=1")
+            writableDatabase.execSQL("UPDATE live_settings SET balance_cents=0,session_anchor=0,percent=${KalshiSlowBulkStrategy.DEFAULT_PERCENT} WHERE id=1")
             log("SESSION_RESET","custom balance cleared; next start asks full/custom and percent (2% pre-selected)")
         }
     }
@@ -100,8 +106,8 @@ internal class KalshiPhoneLedger(context: Context) :
             log("STOP_POSITION_LEFT_OPEN","market=${t.ticker} side=${t.side} status=${t.status} remaining=${t.remaining} paidMicros=${t.paidMicros} feesMicros=${t.feeMicros} returnedMicros=${t.returnedMicros}; no further orders; settles on Kalshi on its own; reconcile at next START")
         if(fundingPending()!=null)log("STOP_FUNDING_LEFT_PENDING","funding transfer record kept; reconcile at next START; no new orders")
     }
-    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiDeadZoneStrategy.DEFAULT_PERCENT){
-        require(percent in KalshiDeadZoneStrategy.PERCENTS)
+    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiSlowBulkStrategy.DEFAULT_PERCENT){
+        require(percent in KalshiSlowBulkStrategy.PERCENTS)
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
         require(balance in 1L..9_007_199_254_740_991L)
         val db=writableDatabase
@@ -109,7 +115,7 @@ internal class KalshiPhoneLedger(context: Context) :
         try{
             val previous=liveBalance()
             val anchor=sessionAnchor()
-            val today=KalshiDeadZoneStrategy.day()
+            val today=KalshiSlowBulkStrategy.day()
             val saved=db.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
                 check(it.moveToFirst());Pair(it.getString(0),it.getLong(1))
             }
@@ -117,10 +123,10 @@ internal class KalshiPhoneLedger(context: Context) :
                 arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor,percent,System.currentTimeMillis()))
             // Changing the session allocation must not clear the same-day cutoff.
             if(saved.first!=today||saved.second<=0L)setDayStake(db,today,balance)
-            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(balance,percent)))
+            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stake(balance,percent)))
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
-        log("SESSION_BUDGET","selectedCents=$balance percent=$percent mode=ADAPTIVE nextStakeCents=${KalshiDeadZoneStrategy.stake(balance,percent)}")
+        log("SESSION_BUDGET","selectedCents=$balance percent=$percent mode=ADAPTIVE nextStakeCents=${KalshiSlowBulkStrategy.stake(balance,percent)}")
     }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
@@ -149,12 +155,12 @@ internal class KalshiPhoneLedger(context: Context) :
     }
     private fun setDayStake(db:SQLiteDatabase,day:String,opening:Long){
         db.execSQL("UPDATE daily_settings SET day=?,opening_cents=?,paused=0 WHERE id=1",arrayOf(day,opening))
-        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(opening,selectedPercent())))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stake(opening,selectedPercent())))
     }
     @Synchronized fun dailyStake(now:Instant=Instant.now()):Long =
-        KalshiDeadZoneStrategy.stake(liveBalance(),selectedPercent())
+        KalshiSlowBulkStrategy.stake(liveBalance(),selectedPercent())
     @Synchronized fun refreshDailyStake(now:Instant=Instant.now()):Boolean {
-        val today=KalshiDeadZoneStrategy.day(now)
+        val today=KalshiSlowBulkStrategy.day(now)
         val db=writableDatabase
         db.beginTransaction()
         try {
@@ -168,10 +174,10 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun sessionAnchor():Long=readableDatabase.rawQuery("SELECT session_anchor FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
     @Synchronized fun dailyProfitReached(now:Instant=Instant.now()):Boolean =
         readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
-            check(it.moveToFirst());it.getString(0)==KalshiDeadZoneStrategy.day(now)&&it.getInt(1)!=0
+            check(it.moveToFirst());it.getString(0)==KalshiSlowBulkStrategy.day(now)&&it.getInt(1)!=0
         }
     @Synchronized fun dailyCutoffReason(now:Instant=Instant.now()):String? {
-        val today=KalshiDeadZoneStrategy.day(now)
+        val today=KalshiSlowBulkStrategy.day(now)
         val row=readableDatabase.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
         }
@@ -185,27 +191,27 @@ internal class KalshiPhoneLedger(context: Context) :
         // Legacy rule-94 settlements the same day count toward the cutoff
         // too; upgrading mid-day must not erase the day's realized net.
         return db.rawQuery("SELECT COALESCE(SUM(pnl_cents),0) FROM pattern_orders WHERE status='SETTLED' AND rule_id IN (?,?) AND settled>=? AND settled<?",
-            arrayOf(KalshiLedgerRules.LEGACY_FAST_RULE_ID.toString(),KalshiDeadZoneStrategy.RULE_ID.toString(),from.toString(),to.toString())).use{check(it.moveToFirst());it.getLong(0)}
+            arrayOf(KalshiLedgerRules.LEGACY_FAST_RULE_ID.toString(),KalshiSlowBulkStrategy.RULE_ID.toString(),from.toString(),to.toString())).use{check(it.moveToFirst());it.getLong(0)}
     }
     /** Confirmed fills and settlement only. Net P/L includes actual fees. */
     private fun applyLivePnl(db:SQLiteDatabase,ruleId:Int,pnl:Long,settledAt:Long=System.currentTimeMillis()){
         if(!KalshiLedgerRules.appliesToLiveBalance(ruleId))return
         val before=db.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
         val now=Instant.now()
-        val day=KalshiDeadZoneStrategy.day(now)
+        val day=KalshiSlowBulkStrategy.day(now)
         val saved=db.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
         }
         // A settlement after midnight belongs to the new Eastern day.
         val after=Kalshi60LiveStrategy.balanceAfterTrade(before,pnl)
-        if(saved.first!=day||saved.second<=0L)setDayStake(db,day,if(KalshiDeadZoneStrategy.day(Instant.ofEpochMilli(settledAt))==day)before else after)
+        if(saved.first!=day||saved.second<=0L)setDayStake(db,day,if(KalshiSlowBulkStrategy.day(Instant.ofEpochMilli(settledAt))==day)before else after)
         db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))
-        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiDeadZoneStrategy.stake(after,selectedPercent())))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stake(after,selectedPercent())))
         if(KalshiLedgerRules.isFastReviewRule(ruleId)){
             val row=db.rawQuery("SELECT opening_cents,paused FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());Pair(it.getLong(0),it.getInt(1))}
             val net=strategyNet(db,now)
-            val reason=KalshiDeadZoneStrategy.cutoff(row.first,net)
-            log("DAILY_NET","day=$day openingCents=${row.first} netCents=$net balanceCents=$after nextStakeCents=${KalshiDeadZoneStrategy.stake(after,selectedPercent())}")
+            val reason=KalshiSlowBulkStrategy.cutoff(row.first,net)
+            log("DAILY_NET","day=$day openingCents=${row.first} netCents=$net balanceCents=$after nextStakeCents=${KalshiSlowBulkStrategy.stake(after,selectedPercent())}")
             if(reason!=null&&row.second==0){
                 db.execSQL("UPDATE daily_settings SET paused=? WHERE id=1",arrayOf(if(reason=="DAILY_LOSS_CUTOFF")2 else 1))
                 log(reason,"day=$day openingCents=${row.first} realizedNetCents=$net; no new entries until midnight Eastern")
@@ -300,13 +306,13 @@ internal class KalshiPhoneLedger(context: Context) :
         if(!status().active||status().locked||fundingPending()!=null||hasMarket(ticker)||hasPatternMarket(ticker)||hasUnresolvedPattern()||pending().isNotEmpty())return false
         try{
             writableDatabase.execSQL("INSERT INTO pattern_orders(ticker,outcome,rule_id,mirrored,status,created) VALUES(?,?,?,0,\'CLAIMED\',?)",
-                arrayOf(ticker,"PENDING",KalshiDeadZoneStrategy.RULE_ID,System.currentTimeMillis()))
+                arrayOf(ticker,"PENDING",KalshiSlowBulkStrategy.RULE_ID,System.currentTimeMillis()))
         }catch(_:android.database.sqlite.SQLiteConstraintException){return false}
-        log("PATTERN_CLAIM","market=$ticker rule=${KalshiDeadZoneStrategy.RULE_ID} server-armed")
+        log("PATTERN_CLAIM","market=$ticker rule=${KalshiSlowBulkStrategy.RULE_ID} server-armed")
         return true
     }
     /** Server-armed buy fired: record which side the claim became. */
-    @Synchronized fun deadZoneFastOutcome(ticker:String,side:String){
+    @Synchronized fun slowBulkFastOutcome(ticker:String,side:String){
         require(side in setOf("YES","NO"))
         val st=writableDatabase.compileStatement(
             "UPDATE pattern_orders SET outcome=?,mirrored=? WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING') AND outcome IN ('PENDING',?)")
@@ -315,13 +321,13 @@ internal class KalshiPhoneLedger(context: Context) :
     }
     @Synchronized fun releaseUnsubmittedFastClaim(ticker:String,reason:String){
         require(reason in setOf("STREAM_HTTP_409_FAST_ARM_TOO_EARLY","SERVER_CONFIRMED_IDLE"))
-        val statement=writableDatabase.compileStatement("DELETE FROM pattern_orders WHERE ticker=? AND status='CLAIMED' AND outcome='PENDING' AND buy_order IS NULL AND rule_id IN (94,${KalshiDeadZoneStrategy.RULE_ID})")
+        val statement=writableDatabase.compileStatement("DELETE FROM pattern_orders WHERE ticker=? AND status='CLAIMED' AND outcome='PENDING' AND buy_order IS NULL AND rule_id IN (94,${KalshiSlowBulkStrategy.RULE_ID})")
         statement.use{it.bindString(1,ticker);check(it.executeUpdateDelete()==1)}
         log("FAST_ARM_RETRY","market=$ticker confirmed pre-stream rejection: $reason")
     }
     @Synchronized fun pendingFastReviews():List<String>{
         val out=mutableListOf<String>()
-        readableDatabase.rawQuery("SELECT ticker FROM pattern_orders WHERE rule_id IN (94,${KalshiDeadZoneStrategy.RULE_ID}) AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL AND outcome IN ('PENDING','YES','NO')",null).use{while(it.moveToNext())out.add(it.getString(0))}
+        readableDatabase.rawQuery("SELECT ticker FROM pattern_orders WHERE rule_id IN (94,${KalshiSlowBulkStrategy.RULE_ID}) AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL AND outcome IN ('PENDING','YES','NO')",null).use{while(it.moveToNext())out.add(it.getString(0))}
         return out
     }
     /** Returns false when the claim row is already gone/accounted
@@ -332,7 +338,7 @@ internal class KalshiPhoneLedger(context: Context) :
             log("PATTERN_NO_FILL_ALREADY_ACCOUNTED","market=$ticker claim row not pending review; no update")
             return false
         }
-        val st=writableDatabase.compileStatement("UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND rule_id IN (94,${KalshiDeadZoneStrategy.RULE_ID}) AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL")
+        val st=writableDatabase.compileStatement("UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND rule_id IN (94,${KalshiSlowBulkStrategy.RULE_ID}) AND status='CLAIMED' AND buy_order IS NULL AND exit_order IS NULL")
         val updated=st.use{it.bindString(1,ticker);it.executeUpdateDelete()}
         if(updated!=1){
             log("PATTERN_NO_FILL_ALREADY_ACCOUNTED","market=$ticker claim row changed before update; no update")
@@ -348,14 +354,14 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun attachReviewedFastOrder(ticker:String,orderId:String,side:String){
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&ticker in pendingFastReviews())
         require(side in setOf("YES","NO")&&Regex("^[-A-Za-z0-9]{8,128}$").matches(orderId))
-        val st=writableDatabase.compileStatement("UPDATE pattern_orders SET outcome=?,mirrored=?,buy_order=? WHERE ticker=? AND rule_id IN (94,${KalshiDeadZoneStrategy.RULE_ID}) AND status='CLAIMED' AND buy_order IS NULL AND outcome IN ('PENDING',?)")
+        val st=writableDatabase.compileStatement("UPDATE pattern_orders SET outcome=?,mirrored=?,buy_order=? WHERE ticker=? AND rule_id IN (94,${KalshiSlowBulkStrategy.RULE_ID}) AND status='CLAIMED' AND buy_order IS NULL AND outcome IN ('PENDING',?)")
         st.use{it.bindString(1,side);it.bindLong(2,if(side=="NO")1L else 0L);it.bindString(3,orderId);it.bindString(4,ticker);it.bindString(5,side);check(it.executeUpdateDelete()==1)}
         log("FAST_REVIEW_ORDER_FOUND","market=$ticker order=$orderId side=$side; settlement verification required")
     }
     @Synchronized fun unlockVerifiedFastReview(){
         val s=status()
         // Any review lock clears once recovery proves nothing unresolved
-        // remains; FAST_ENTRY_REVIEW-only left dead-zone review locks
+        // remains; FAST_ENTRY_REVIEW-only left slow-bulk review locks
         // (entry/exit/accounting) locked forever after a clean recovery.
         if(s.locked&&KalshiLedgerRules.unlockableReviewReason(s.reason)&&!s.active&&!hasUncertainOrders()&&fundingPending()==null){
             writableDatabase.execSQL("UPDATE state SET locked=0,active=0,reason='FAST_REVIEW_CLEARED' WHERE id=1")
@@ -452,7 +458,7 @@ internal class KalshiPhoneLedger(context: Context) :
     /** Read-only missed entry audit. Use durable order status and known side, never a pending claim.
      * The audit result is deliberately separate from actual orders, P&L and balance.
      * Rule 94 only on purpose: the hypothetical is the legacy 85c entry;
-     * dead-zone (95) no-fills delete/keep the aggregate row, never NO_FILL.
+     * slow-bulk (95) no-fills delete/keep the aggregate row, never NO_FILL.
      */
     data class MissedEntry(val ticker:String,val side:String,val reason:String)
     @Synchronized fun unresolvedMissedEntries():List<MissedEntry>{
@@ -533,15 +539,15 @@ internal class KalshiPhoneLedger(context: Context) :
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
     }
-    @Synchronized fun deadZoneNoFill(ticker:String){
+    @Synchronized fun slowBulkNoFill(ticker:String){
         // Only an unsubmitted claim may be released. A recorded buy/exit
         // order means real exposure may exist; deleting the row would
         // orphan it and unblock new entries.
         val st=writableDatabase.compileStatement(
             "DELETE FROM pattern_orders WHERE ticker=? AND status='CLAIMED' AND paid_micros=0 AND buy_order IS NULL AND exit_order IS NULL")
         val deleted=st.use{it.bindString(1,ticker);it.executeUpdateDelete()}
-        if(deleted==1)log("DEADZONE_NO_FILL","market=$ticker claim released; fresh cross required")
-        else log("DEADZONE_NO_FILL_BLOCKED","market=$ticker claim not releasable (order recorded or already accounted); left unresolved for exchange review")
+        if(deleted==1)log("SLOWBULK_NO_FILL","market=$ticker claim released; fresh cross required")
+        else log("SLOWBULK_NO_FILL_BLOCKED","market=$ticker claim not releasable (order recorded or already accounted); left unresolved for exchange review")
     }
     @Synchronized fun patternExitPending(ticker:String,reason:String){
         val st=writableDatabase.compileStatement("UPDATE pattern_orders SET status='EXIT_PENDING' WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING')")
@@ -607,7 +613,7 @@ internal class KalshiPhoneLedger(context: Context) :
         try{
             var flatMismatch:String?=null
             db.rawQuery("SELECT buy_order,quantity,remaining FROM pattern_orders WHERE ticker=? AND rule_id=? AND status IN ('OPEN','EXIT_PENDING')",
-                arrayOf(ticker,KalshiDeadZoneStrategy.RULE_ID.toString())).use{
+                arrayOf(ticker,KalshiSlowBulkStrategy.RULE_ID.toString())).use{
                 check(it.moveToFirst()){"SETTLEMENT_LEDGER_ROW_MISSING ticker=$ticker"}
                 val ledgerQty=it.getString(1)?.toBigDecimal()?:java.math.BigDecimal.ZERO
                 val remaining=if(it.isNull(2))null else it.getString(2)?.toBigDecimal()
@@ -629,10 +635,10 @@ internal class KalshiPhoneLedger(context: Context) :
                 it.bindString(1,r.fill.quantity.toPlainString());it.bindLong(2,r.fill.notionalMicros)
                 it.bindLong(3,r.fill.feeMicros);it.bindLong(4,r.revenueMicros)
                 it.bindLong(5,r.settledAt);it.bindLong(6,pnl);it.bindString(7,ticker)
-                it.bindLong(8,KalshiDeadZoneStrategy.RULE_ID.toLong())
+                it.bindLong(8,KalshiSlowBulkStrategy.RULE_ID.toLong())
                 check(it.executeUpdateDelete()==1){"SETTLEMENT_ROW_CHANGED ticker=$ticker"}
             }
-            applyLivePnl(db,KalshiDeadZoneStrategy.RULE_ID,pnl,r.settledAt)
+            applyLivePnl(db,KalshiSlowBulkStrategy.RULE_ID,pnl,r.settledAt)
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
         log("PATTERN_SETTLED","market=$ticker pnlCents=$pnl saleMicros=${r.saleMicros} settlementMicros=${r.settlementMicros} reentryQuantity=${r.reentryQuantity}")
@@ -821,13 +827,13 @@ internal class KalshiPhoneLedger(context: Context) :
             equity=?,cash=?,updated=? WHERE id=1""",arrayOf(anchor,wager,
                 funds.equityCents,funds.cashCents,System.currentTimeMillis()))
         log("START", "Equity=${funds.equityCents}c stake=${wager}c anchor=${anchor}c")
-        if(wager<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS){
+        if(wager<KalshiSlowBulkStrategy.MIN_BUDGET_CENTS){
             val pct=selectedPercent()
-            val fitPercent=KalshiDeadZoneStrategy.PERCENTS.firstOrNull{
-                KalshiDeadZoneStrategy.stake(manual,it)>=KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}
-            val hint=if(fitPercent!=null)"raise percent to $fitPercent% (${KalshiDeadZoneStrategy.stake(manual,fitPercent)}c) or raise amount"
-                else "raise amount to at least ${(KalshiDeadZoneStrategy.MIN_BUDGET_CENTS*100+pct-1)/pct}c at $pct%"
-            log("STAKE_TOO_SMALL","selectedCents=$manual percent=$pct stakeCents=$wager minimumOrderCents=${KalshiDeadZoneStrategy.MIN_BUDGET_CENTS}; stake cannot afford 1 contract; NOT trading, monitoring only; $hint")
+            val fitPercent=KalshiSlowBulkStrategy.PERCENTS.firstOrNull{
+                KalshiSlowBulkStrategy.stake(manual,it)>=KalshiSlowBulkStrategy.MIN_BUDGET_CENTS}
+            val hint=if(fitPercent!=null)"raise percent to $fitPercent% (${KalshiSlowBulkStrategy.stake(manual,fitPercent)}c) or raise amount"
+                else "raise amount to at least ${(KalshiSlowBulkStrategy.MIN_BUDGET_CENTS*100+pct-1)/pct}c at $pct%"
+            log("STAKE_TOO_SMALL","selectedCents=$manual percent=$pct stakeCents=$wager minimumOrderCents=${KalshiSlowBulkStrategy.MIN_BUDGET_CENTS}; stake cannot afford 1 contract; NOT trading, monitoring only; $hint")
         }
         return "ACTIVE"
     }
@@ -877,7 +883,7 @@ internal class KalshiPhoneLedger(context: Context) :
         s=status()
         dailyCutoffReason()?.let{pendingAccounting(it);return null}
         val available=minOf(s.wager,funds.cashCents,liveBalance())
-        if(available<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)return null
+        if(available<KalshiSlowBulkStrategy.MIN_BUDGET_CENTS)return null
         return available
     }
 
@@ -1001,7 +1007,7 @@ internal class KalshiPhoneLedger(context: Context) :
                 out.append(fields.joinToString(",") { csv(it) }).append('\n')
             }
         }
-        // Aggregate pattern/dead-zone rows were missing from the export:
+        // Aggregate pattern/slow-bulk rows were missing from the export:
         // per-market paid/fees/returned existed only inside audit text.
         // Money columns are exact decimal cents (micros / 10000).
         readableDatabase.rawQuery("""SELECT ticker,outcome,rule_id,status,created,settled,

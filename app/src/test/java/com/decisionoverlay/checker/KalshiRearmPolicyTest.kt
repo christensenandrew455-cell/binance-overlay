@@ -60,36 +60,6 @@ class KalshiRearmPolicyTest {
         assertFalse(buyRejectionRearms("HTTP_409_PATTERN_NOT_MATCHED_EVIDENCE"))
         assertFalse(buyRejectionRearms("HTTP_409_OPEN_POSITION_EXISTS"))
     }
-    @Test fun phoneWatchLatchStaysOffBelow34(){
-        // Simulated minute below 34: zero stream-on, incl. stale server
-        // samples at 35+ from a drained queue (live thrash 14:39).
-        var on=false
-        repeat(150){ on=phoneWatchLatch(on,java.math.BigDecimal(28),true)
-            on=phoneWatchLatch(on,java.math.BigDecimal(36),false) // stale drained
-            assertFalse(on) }
-        on=phoneWatchLatch(on,java.math.BigDecimal(35),true); assertTrue(on)
-        on=phoneWatchLatch(on,java.math.BigDecimal("34.5"),false); assertTrue(on) // hysteresis
-        on=phoneWatchLatch(on,java.math.BigDecimal(33),false); assertFalse(on)
-    }
-    @Test fun staleQueuedSampleCannotOscillateLatch(){
-        // Live 2026-12-18 15:06: claim+arm at ask 35-39, then 24 stream
-        // starts in ~40s. Recorder live ask stayed 35-39 while
-        // STREAM_OFF logged sideAsk 28-33: queued server samples lagged
-        // the book, flipped latch off, fresh phone poll flipped it on.
-        var on=phoneWatchLatch(false,java.math.BigDecimal(36),true,0L); assertTrue(on)
-        // Claim -> queued drop below 34 (stale): no stream-off, no restart.
-        repeat(24){ on=phoneWatchLatch(on,java.math.BigDecimal(28),false,5_000L); assertTrue(on)
-            on=phoneWatchLatch(on,java.math.BigDecimal(33),false,3_000L); assertTrue(on) }
-        // Fresh drop below 34 turns off exactly once...
-        on=phoneWatchLatch(on,java.math.BigDecimal(33),false,100L); assertFalse(on)
-        // ...and nothing restarts it until a FRESH phone sample >=35:
-        // stale drained 36, fresh server 36, fresh phone 28 all stay off.
-        repeat(150){ on=phoneWatchLatch(on,java.math.BigDecimal(36),false,5_000L); assertFalse(on)
-            on=phoneWatchLatch(on,java.math.BigDecimal(36),false,0L); assertFalse(on)
-            on=phoneWatchLatch(on,java.math.BigDecimal(28),true,0L); assertFalse(on)
-            on=phoneWatchLatch(on,java.math.BigDecimal(36),true,9_000L); assertFalse(on) }
-        on=phoneWatchLatch(on,java.math.BigDecimal(35),true,0L); assertTrue(on)
-    }
     @Test fun settlementRetryBacksOffAndCaps(){
         // Live 2026-12-18: permanent EXTERNAL_ORDER mismatch retried +
         // logged every 20s for 38+ min. Backoff caps at 5 minutes.
@@ -106,20 +76,21 @@ class KalshiRearmPolicyTest {
         assertEquals("WAITING",feedLabel(false,Long.MAX_VALUE))
         assertEquals("WAITING",feedLabel(false,121_000L))
     }
-    @Test fun takeoverStreamAlwaysWantedPhoneWatchGated(){
-        // Server Only: armed from market start, before any hit-20, and
-        // stays on below 34 (no phone-watch gating at all).
-        assertTrue(streamWanted(true,false,false,false,false,false))
-        assertTrue(streamWanted(true,false,false,false,true,false))
-        // Regular unchanged: off until hit-20 locked + phone latch on,
-        // or exposure/pending/review.
+    @Test fun streamWantedOnlyEligibleExposureOrTakeover(){
+        // Phone watches cheaply until hit-40 classification: unclassified
+        // market, no server stream (no server function time).
         assertFalse(streamWanted(false,false,false,false,false,false))
-        assertFalse(streamWanted(false,false,false,false,true,false))
+        // Eligible classified: server stream on for buy/sell/repeat arms.
+        assertTrue(streamWanted(false,false,false,false,true,false))
+        // Fast/rare ineligible: server never watches, never buys.
         assertFalse(streamWanted(false,false,false,false,false,true))
-        assertTrue(streamWanted(false,false,false,false,true,true))
-        assertTrue(streamWanted(false,true,false,false,false,false))
-        assertTrue(streamWanted(false,false,true,false,false,false))
-        assertTrue(streamWanted(false,false,false,true,false,false))
+        assertFalse(streamWanted(true,false,false,false,false,true)) // even in takeover
+        // Takeover unclassified: server classifies/trades autonomously.
+        assertTrue(streamWanted(true,false,false,false,false,false))
+        // Exposure/pending/review always keep the stream, ineligible or not.
+        assertTrue(streamWanted(false,true,false,false,false,true))
+        assertTrue(streamWanted(false,false,true,false,false,true))
+        assertTrue(streamWanted(false,false,false,true,false,true))
         assertEquals("SERVER_TAKEOVER",feedLabel(false,Long.MAX_VALUE,true))
         assertEquals("CONNECTED",feedLabel(true,Long.MAX_VALUE,true))
     }
@@ -155,21 +126,6 @@ class KalshiRearmPolicyTest {
         assertEquals(listOf(5,6,7,8),q.toList())
     }
 
-    @Test fun stalePhoneQuoteCannotRestartStreamBelow34(){
-        // Live 2026-12-19 00:39: public quote stale at NO ask 43 while
-        // stream book 28; dozens of starts. Unchanged phone value after
-        // stream-off = zero restarts for a simulated minute; a changed
-        // phone value >=35 restarts once.
-        val off=java.math.BigDecimal(43)
-        var starts=0
-        repeat(150){ // 400ms polls, latch flips on from stale 43
-            val latch=phoneWatchLatch(false,off,true,0L)
-            if(phoneWatchRestartAllowed(latch,off,off))starts++ }
-        assertEquals(0,starts)
-        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(36),off))
-        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(43),null))
-        assertFalse(phoneWatchRestartAllowed(false,java.math.BigDecimal(36),off))
-    }
     @Test fun rolloverSellStreamEndHoldsNeverForceStops(){
         // Live 2026-12-19 04:44: buy NO 40 cycle2, sell arm guard=false,
         // market roll STREAM_END (failure=null) force-stopped holding;
@@ -191,7 +147,7 @@ class KalshiRearmPolicyTest {
         // mid-run; 1050 phone STREAM_BAD_MESSAGE -> FORCE_STOP,
         // 2 NO @39 unmanaged. Bad message = local parse failure,
         // outcomes before it already processed, position known:
-        // reconnect + re-arm sell same peak/lines, no force-stop.
+        // reconnect + re-arm sell same lines, no force-stop.
         val close=1_000_000L
         assertTrue(streamBadMessageRearms("STREAM_BAD_MESSAGE"))
         assertFalse(streamBadMessageRearms("STREAM_DISCONNECTED"))
@@ -200,21 +156,12 @@ class KalshiRearmPolicyTest {
         // Truly unknown disconnect while open still locks for review.
         assertFalse(sellStreamEndHolds("STREAM_DISCONNECTED",close,close-60_000L))
     }
-    @Test fun phoneWatchRestartCooldownStopsOscillation(){
-        // Live 2026-12-19: phone ask 35-38 vs stream 33-34 restarted
-        // 2-3x in seconds. 35-37 waits 5s after off; >=38 immediate.
-        val off=java.math.BigDecimal(37)
-        assertFalse(phoneWatchRestartAllowed(true,java.math.BigDecimal(36),off,10_000L,9_000L))
-        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(36),off,14_000L,9_000L))
-        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(38),off,9_400L,9_000L))
-        assertTrue(phoneWatchRestartAllowed(true,java.math.BigDecimal(35),null,9_400L,0L)) // first wake, no prior off
-    }
     @Test fun fastUnknownFlatDegradesExposureLocks(){
         assertTrue(fastUnknownDegrades(false))
         assertFalse(fastUnknownDegrades(true))
     }
     @Test fun fastResultNoMarketFlatDegradesExposureLocks(){
-        // Live 2026-12-21 build 1044: buyback filled, result frame
+        // Live 2026-12-21 build 1044: repeat buy filled, result frame
         // force-stopped NO_MARKET while flat. Degrade, never lock.
         assertTrue(fastResultNoMarketDegrades(false))
         assertFalse(fastResultNoMarketDegrades(true))
@@ -232,14 +179,14 @@ class KalshiRearmPolicyTest {
         assertFalse(invalidMarketsAtClose("STREAM_HTTP_400_INVALID_PATTERN_MARKETS",7000L,10000L))
         assertFalse(invalidMarketsAtClose("STREAM_ROTATE",10000L,10000L))
     }
-    @Test fun autoBuybackArmBlocksRotationUntilFrameOrDeadline(){
-        // Live 2026-12-20 17:15: rotation after trail sell armed
-        // buyback 70 when price already 72-73; cross never fired.
-        assertTrue(autoBuybackBlocksRotation("KXBTC15M-X",0L,1000L,"KXBTC15M-X"))
-        assertTrue(autoBuybackBlocksRotation(null,5000L,1000L,"KXBTC15M-X")) // frame expected
-        assertFalse(autoBuybackBlocksRotation(null,1000L,1000L,"KXBTC15M-X")) // deadline: fallback
-        assertFalse(autoBuybackBlocksRotation(null,0L,1000L,"KXBTC15M-X"))
-        assertFalse(autoBuybackBlocksRotation("KXBTC15M-Y",0L,1000L,"KXBTC15M-X"))
+    @Test fun autoRepeatArmBlocksRotationUntilFrameOrDeadline(){
+        // Live 2026-12-20 17:15: rotation after line sell armed the
+        // repeat buy at 70 when price already 72-73; cross never fired.
+        assertTrue(autoRepeatBlocksRotation("KXBTC15M-X",0L,1000L,"KXBTC15M-X"))
+        assertTrue(autoRepeatBlocksRotation(null,5000L,1000L,"KXBTC15M-X")) // frame expected
+        assertFalse(autoRepeatBlocksRotation(null,1000L,1000L,"KXBTC15M-X")) // deadline: fallback
+        assertFalse(autoRepeatBlocksRotation(null,0L,1000L,"KXBTC15M-X"))
+        assertFalse(autoRepeatBlocksRotation("KXBTC15M-Y",0L,1000L,"KXBTC15M-X"))
     }
     @Test fun wifiOutageBackoffAndReviewScope(){
         // Live 2026-12-21 20:38-20:53 wifi out: 8s stream churn,
@@ -255,14 +202,14 @@ class KalshiRearmPolicyTest {
         assertTrue(reviewBlocksEntry("KXBTC15M-A",1000L,null,2000L))
         assertFalse(reviewBlocksEntry(null,0L,"KXBTC15M-B",2000L))
         // Alert names connectivity, never balance, during wifi/review.
-        assertTrue(KalshiDeadZoneStrategy.noTradeReason(false,0,0,true)
+        assertTrue(KalshiSlowBulkStrategy.noTradeReason(false,0,0,true)
             .startsWith("Connection lost"))
         assertEquals("Balance too low to trade",
-            KalshiDeadZoneStrategy.noTradeReason(true,0,0,true))
+            KalshiSlowBulkStrategy.noTradeReason(true,0,0,true))
     }
 
     @Test fun serverExitOwnerBlocksPhoneSellUntilFlat(){
-        // Live 2026-12-22 08:26 build 1049: server trail sell filled
+        // Live 2026-12-22 08:26 build 1049: server line sell filled
         // cycle4, phone sold again attempt2, 409 force-stop locked.
         assertTrue(serverOwnsExit("KXBTC15M-26DEC220830-30","KXBTC15M-26DEC220830-30"))
         assertFalse(serverOwnsExit("KXBTC15M-26DEC220830-30","KXBTC15M-26DEC220845-45"))

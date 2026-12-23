@@ -71,8 +71,8 @@ class KalshiStreamRecorderTest {
     }
 
     @Test fun everyDeadzoneEventIsWhitelisted() {
-        assertTrue(KalshiLivePriceTrace.eventWhitelisted("DEADZONE_FLAT"))
-        assertTrue(KalshiLivePriceTrace.eventWhitelisted("DEADZONE_ANYTHING_NEW"))
+        assertTrue(KalshiLivePriceTrace.eventWhitelisted("SLOWBULK_FLAT"))
+        assertTrue(KalshiLivePriceTrace.eventWhitelisted("SLOWBULK_ANYTHING_NEW"))
         assertTrue(KalshiLivePriceTrace.eventWhitelisted("PATTERN_MINUTE_RANGE"))
         assertFalse(KalshiLivePriceTrace.eventWhitelisted("SOME_NETWORK_NOISE"))
     }
@@ -83,7 +83,7 @@ class KalshiStreamRecorderTest {
             val trace = KalshiLivePriceTrace(dir) { _, _ -> }
             val now = System.currentTimeMillis()
             trace.brti(BigDecimal("100000.50"), now, now)
-            trace.event(now, "DEADZONE_FLAT", "market=KXBTC15M-TEST nextBuyMark=40")
+            trace.event(now, "SLOWBULK_FLAT", "market=KXBTC15M-TEST nextBuyMark=40")
             trace.event(now, "SOME_NETWORK_NOISE", "market=KXBTC15M-TEST")
             trace.snapshot("KXBTC15M-TEST", now + 900_000, BigDecimal("0.40"), BigDecimal("0.65"), "OBSERVE")
             trace.close()
@@ -93,7 +93,7 @@ class KalshiStreamRecorderTest {
             assertEquals(22, lines[0].split(',').size)
             for (line in lines.drop(1)) assertEquals(line, 22, line.split(',').size)
             val event = lines.single { it.startsWith("EVENT,") }
-            assertTrue(event, event.contains("DEADZONE_FLAT"))
+            assertTrue(event, event.contains("SLOWBULK_FLAT"))
             assertTrue(event, event.contains("KXBTC15M-TEST"))
             // BTC captured as of the event, not MISSING.
             assertTrue(event, event.endsWith(",FRESH"))

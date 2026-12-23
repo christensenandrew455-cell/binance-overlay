@@ -6,7 +6,7 @@ internal object KalshiPositionSafety {
         !stopped && (entriesAllowed || knownExposure)
 
     // Only exact bridge errors guaranteed to occur before the exit order write.
-    // DEADZONE_SELL_ABOVE_40 is raised by the gateway exit validation before
+    // SLOWBULK_SELL_ABOVE_40 is raised by the gateway exit validation before
     // the order payload is built, so no sell can exist for that attempt;
     // treating it as uncertain would strand a known position unmonitored.
     fun exitDefinitelyNotSubmitted(code:String):Boolean =
@@ -15,7 +15,7 @@ internal object KalshiPositionSafety {
             // order, so POSITION_NOT_FOUND submitted nothing (live
             // 2026-12-22: server sell raced phone sell, force-stop).
             "HTTP_409_PATTERN_POSITION_NOT_FOUND",
-            "HTTP_409_PATTERN_EXIT_NO_BID","HTTP_409_DEADZONE_SELL_ABOVE_40","HTTP_429_KALSHI_RATE_LIMITED",
+            "HTTP_409_PATTERN_EXIT_NO_BID","HTTP_409_SLOWBULK_SELL_ABOVE_40","HTTP_429_KALSHI_RATE_LIMITED",
             "HTTP_429_KALSHI_ORDER_REJECTED_429_TOO_MANY_REQUESTS",
             "HTTP_409_KALSHI_ORDER_REJECTED_409_TRADING_IS_PAUSED",
             "HTTP_409_KALSHI_ORDER_REJECTED_409_EXCHANGE_IS_PAUSED")

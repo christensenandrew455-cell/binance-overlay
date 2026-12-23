@@ -9,8 +9,11 @@ android {
         applicationId = "com.decisionoverlay.checker"
         minSdk = 26
         targetSdk = 35
-        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 18
-        versionName = "1.3.0"
+        // versionCode is the CI run number (build 1052 was the last
+        // old-strategy build; the next run is 1053+ automatically).
+        // Fallback only affects local builds.
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1053
+        versionName = "1.4.0" // keep in sync with CLIENT_VERSION in KalshiPhoneApi.kt
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {

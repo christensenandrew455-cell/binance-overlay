@@ -87,7 +87,7 @@ internal class KalshiPatternStream(
                     if(!relayFresh)report(frame.getString("type"),at)
                     when(frame.getString("type")){
                         "heartbeat"->{ready=frame.optInt("ready",0);onHeartbeat()}
-                        "fast_result","fast_idle","fast_unknown","fast_cycle","fast_rejected","sell_result","sell_armed","buyback_armed","sell_idle","sell_unknown","sell_rejected","fill_corrected"->synchronized(evaluationLock){
+                        "fast_result","fast_idle","fast_unknown","fast_cycle","fast_rejected","sell_result","sell_armed","repeat_armed","buy_armed","buyback_armed","classification","sell_idle","sell_unknown","sell_rejected","fill_corrected"->synchronized(evaluationLock){
                             if(!closed)onFastEvent(frame)
                         }
                         "end"->{

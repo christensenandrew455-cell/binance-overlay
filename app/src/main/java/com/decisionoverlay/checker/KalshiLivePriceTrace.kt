@@ -44,10 +44,10 @@ internal class KalshiLivePriceTrace(directory:File,private val notice:(String,St
             val dollars=(yes!=null||no!=null)&&(yes==null||yes<=BigDecimal.ONE)&&(no==null||no<=BigDecimal.ONE)
             return if(dollars)yes?.movePointRight(2) to no?.movePointRight(2) else yes to no
         }
-        /** Every DEADZONE_* event must land in the CSV, including ones
-         * added later (DEADZONE_FLAT was silently dropped by the old
+        /** Every SLOWBULK_* event must land in the CSV, including ones
+         * added later (SLOWBULK_FLAT was silently dropped by the old
          * enumerated list). */
-        internal fun eventWhitelisted(name:String):Boolean=name.startsWith("DEADZONE_")||name.startsWith("PHONE_WATCH_")||name in setOf(
+        internal fun eventWhitelisted(name:String):Boolean=name.startsWith("SLOWBULK_")||name.startsWith("PHONE_WATCH_")||name in setOf(
             "PATTERN_SIGNAL","PATTERN_CLAIM","PATTERN_ENTRY_RECEIPT","PATTERN_ORDER_BUDGET",
             "PATTERN_NO_FILL","MISSED_ENTRY_SETTLEMENT","PATTERN_OPEN","PATTERN_EXIT_SENT","PATTERN_EXIT_RECEIPT","PATTERN_EXIT_FILL",
             "PATTERN_EXIT_RETRY","PATTERN_EXIT_TRIGGER","PATTERN_EXIT_REMAINING","PATTERN_SETTLED","PATTERN_STREAM_START","PATTERN_STREAM_END",

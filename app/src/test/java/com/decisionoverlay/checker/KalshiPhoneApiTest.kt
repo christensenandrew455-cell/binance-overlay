@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class KalshiPhoneApiTest {
+    @Test fun everyPayloadCarriesClientAndStrategyVersion() {
+        // Server version-gates on these fields: strategy version,
+        // client version and build (CI run number) on every payload.
+        val payload = stampClientVersion(
+            org.json.JSONObject().put("action", "capabilities"), 1053L)
+        assertEquals("btc-slowbulk-lines-repeat-nolimit-v14",
+            payload.getString("strategyVersion"))
+        assertEquals(CLIENT_VERSION, payload.getString("clientVersion"))
+        assertEquals("1.4.0", CLIENT_VERSION)
+        assertEquals(1053L, payload.getLong("clientBuild"))
+        assertEquals("capabilities", payload.getString("action"))
+    }
     @Test fun rateLimitSealingCoversWrappedUpstream429() {
         assertTrue(KalshiApiErrors.isRateLimited(429, "KALSHI_RATE_LIMITED"))
         assertTrue(KalshiApiErrors.isRateLimited(429, null))
@@ -63,8 +75,8 @@ class KalshiPhoneApiTest {
 
     @Test fun balanceTooLowOnlyWhileActiveBelowOneContract() {
         // Andrew's cases: $10 at 2% = 20c stake, too low; $50 at 2% = $1, fine.
-        assertTrue(isBalanceTooLow(true, KalshiDeadZoneStrategy.stake(1000L, 2)))
-        assertFalse(isBalanceTooLow(true, KalshiDeadZoneStrategy.stake(5000L, 2)))
+        assertTrue(isBalanceTooLow(true, KalshiSlowBulkStrategy.stake(1000L, 2)))
+        assertFalse(isBalanceTooLow(true, KalshiSlowBulkStrategy.stake(5000L, 2)))
         assertTrue(isBalanceTooLow(true, 41L))
         assertFalse(isBalanceTooLow(true, 42L)) // 40c mark + 2c cushion
         assertFalse(isBalanceTooLow(false, 0L))
@@ -89,9 +101,9 @@ class KalshiPhoneApiTest {
     }
 
     @Test fun percentChoicesDefaultTwoEveryStart() {
-        assertEquals(listOf(1, 2, 5, 10), KalshiDeadZoneStrategy.PERCENTS)
-        assertEquals(1, KalshiDeadZoneStrategy.PERCENTS
-            .indexOf(KalshiDeadZoneStrategy.DEFAULT_PERCENT))
-        assertEquals(2, KalshiDeadZoneStrategy.DEFAULT_PERCENT)
+        assertEquals(listOf(1, 2, 5, 10), KalshiSlowBulkStrategy.PERCENTS)
+        assertEquals(1, KalshiSlowBulkStrategy.PERCENTS
+            .indexOf(KalshiSlowBulkStrategy.DEFAULT_PERCENT))
+        assertEquals(2, KalshiSlowBulkStrategy.DEFAULT_PERCENT)
     }
 }

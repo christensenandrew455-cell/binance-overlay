@@ -10,49 +10,61 @@ const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
 
 const close=Date.now()+600000;
 const claim={ticker:"KXBTC15M-TEST",closeTime:new Date(close).toISOString(),exchangeIndex:0};
-const chop={firstBuyAtMs:0,crossings:0,above40:null,chopActive:false};
 
-test("buy arm serializes for autonomous chain, locked side as phoneSeed",()=>{
+const dz=require("../lib/kalshi-deadzone");
+const open=close-900000;
+const clsSeed={side:"YES",hitAtMs:open+241000,lastLe30AtMs:open+250000,
+  cross40AtMs:open+256000,eligible:true};
+
+test("buy arm serializes classification for autonomous chain, round-trips",()=>{
   const arm=new DeadZoneFastArm({claim,anchorCents:6679,wagerCents:102,percent:2,cycle:1,
-    seed:{side:"YES",phoneSeed:true,hitAtMs:Date.now()-1000,rebuyUnits:4000,chop},
-    mode:"initial",kalshi:async()=>{}});
+    seed:clsSeed,mode:"initial",strategyVersion:dz.VERSION,kalshi:async()=>{}});
   const body=serializeFastArm(arm);
-  assert.equal(body.phoneSeed.side,"YES");
-  assert.equal(body.wagerCents,102);assert.equal(body.cycle,1);
-  assert.equal(body.autoSell,true);assert.equal(body.autoBuyback,true);
-  // Round-trips into a fresh arm (the chained invocation).
+  assert.equal(body.strategyVersion,dz.VERSION);
+  assert.equal(body.side,"YES");assert.equal(body.eligible,true);
+  assert.equal(body.cross40AtMs,open+256000);assert.equal(body.wagerCents,102);
   const arm2=new DeadZoneFastArm({claim,anchorCents:body.anchorCents,
     wagerCents:body.wagerCents,percent:body.percent,cycle:body.cycle,
-    seed:{side:body.phoneSeed.side,phoneSeed:true,hitAtMs:body.phoneSeed.hitAtMs,
-      rebuyUnits:body.rebuyUnits,chop:body.chop},mode:"initial",kalshi:async()=>{}});
-  assert.equal(arm2.side,"YES");
-  arm.fired=true;assert.equal(serializeFastArm(arm),null); // fired never re-chains
+    seed:{side:body.side,hitAtMs:body.hitAtMs,lastLe30AtMs:body.lastLe30AtMs,
+      cross40AtMs:body.cross40AtMs,eligible:body.eligible},
+    mode:body.mode,strategyVersion:body.strategyVersion,kalshi:async()=>{}});
+  assert.equal(arm2.eligible,true);
+  arm.fired=true;assert.equal(serializeFastArm(arm),null);
+  // Ineligible/idle arm never chains (no server stream for fast/rare).
+  const idle=new DeadZoneFastArm({claim,anchorCents:6679,wagerCents:102,percent:2,cycle:1,
+    strategyVersion:dz.VERSION,kalshi:async()=>{}});
+  idle.idleReason="SLOWBULK_INELIGIBLE_FAST";
+  assert.equal(serializeFastArm(idle),null);
 });
 
-test("buyback arm serializes level, sell arm needs signed receipt token",()=>{
+test("repeat arm + sell arm serialize; sell needs signed receipt token",()=>{
   const bb=new DeadZoneFastArm({claim,anchorCents:6679,wagerCents:102,percent:2,cycle:3,
-    seed:{side:"NO",levelUnits:7200,rebuyUnits:4000,chop},mode:"buyback",
-    autoBuyback:true,kalshi:async()=>{}});
+    seed:clsSeed,mode:"repeat",autoRepeat:true,strategyVersion:dz.VERSION,kalshi:async()=>{}});
   const body=serializeFastArm(bb);
-  assert.equal(body.mode,"buyback");assert.equal(body.levelUnits,7200);assert.equal(body.side,"NO");
+  assert.equal(body.mode,"repeat");assert.equal(body.eligible,true);
 
-  const sell=new DeadZoneSellArm({claim,side:"YES",qty:"2.00",guardPassed:false,
-    mode:"chop",peakUnits:4400,fillUnits:4000,chop,cycle:1,attempt:1,
-    autoBuyback:true,anchorCents:6679,wagerCents:102,percent:2,bounces:0,kalshi:async()=>{}});
-  assert.equal(serializeSellArm(sell,null),null); // no receipt token, no chain
+  const sell=new DeadZoneSellArm({claim,side:"YES",qty:"2.00",mode:"slowbulk",
+    peakUnits:4400,fillUnits:4100,cycle:1,attempt:1,strategyVersion:dz.VERSION,
+    autoRepeat:true,anchorCents:6679,wagerCents:102,percent:2,
+    hitAtMs:clsSeed.hitAtMs,lastLe30AtMs:clsSeed.lastLe30AtMs,
+    cross40AtMs:clsSeed.cross40AtMs,eligible:true,kalshi:async()=>{}});
+  assert.equal(serializeSellArm(sell,null),null);
   const sb=serializeSellArm(sell,"signed-token");
-  assert.equal(sb.qty,"2.00");assert.equal(sb.peakUnits,4400);assert.equal(sb.fillUnits,4000);
-  const sell2=new DeadZoneSellArm({claim,side:sb.side,qty:sb.qty,
-    guardPassed:sb.guardPassed,mode:sb.mode,peakUnits:sb.peakUnits,chop:sb.chop,
-    cycle:sb.cycle,attempt:sb.attempt,autoBuyback:sb.autoBuyback,
-    anchorCents:sb.anchorCents,wagerCents:sb.wagerCents,percent:sb.percent,
-    bounces:sb.bounces,fillUnits:sb.fillUnits,kalshi:async()=>{}});
-  assert.equal(sell2.qtyUnits,200);
+  assert.equal(sb.strategyVersion,dz.VERSION);assert.equal(sb.qty,"2.00");
+  assert.equal(sb.eligible,true);assert.equal(sb.mode,"slowbulk");
+  const sell2=new DeadZoneSellArm({claim,side:sb.side,qty:sb.qty,mode:sb.mode,
+    peakUnits:sb.peakUnits,cycle:sb.cycle,attempt:sb.attempt,strategyVersion:sb.strategyVersion,
+    autoRepeat:sb.autoRepeat,anchorCents:sb.anchorCents,wagerCents:sb.wagerCents,
+    percent:sb.percent,fillUnits:sb.fillUnits,hitAtMs:sb.hitAtMs,
+    lastLe30AtMs:sb.lastLe30AtMs,cross40AtMs:sb.cross40AtMs,eligible:sb.eligible,
+    kalshi:async()=>{}});
+  assert.equal(sell2.qtyUnits,200);assert.equal(sell2.autoRepeat,true);
 });
 
-test("rollover arm is fresh cycle 1, rejects bad stake",()=>{
+test("rollover arm is fresh cycle 1 slow-bulk, rejects bad stake",()=>{
   const body=rolloverFastArm({anchorCents:6679,wagerCents:102,percent:2});
   assert.equal(body.cycle,1);assert.equal(body.mode,"initial");
+  assert.equal(body.strategyVersion,dz.VERSION);
   assert.equal(rolloverFastArm({anchorCents:6679,wagerCents:10,percent:2}),null);
   assert.equal(rolloverFastArm({anchorCents:0,wagerCents:102,percent:2}),null);
 });
@@ -95,8 +107,7 @@ test("armed autonomous stream survives client disconnect and chains at rotation"
     res.write=()=>true;res.end=()=>{res.writableEnded=true;};
     res.writableEnded=false;res.destroyed=false;res.writableNeedDrain=false;
     const arm=new DeadZoneFastArm({claim,anchorCents:6679,wagerCents:102,percent:2,
-      cycle:1,seed:{side:"YES",phoneSeed:true,hitAtMs:Date.now()-1000,rebuyUnits:4000,chop},
-      mode:"initial",kalshi:async()=>{}});
+      cycle:1,seed:clsSeed,mode:"initial",strategyVersion:dz.VERSION,kalshi:async()=>{}});
     let chained=null;
     const done=streamPatternQuotes({},res,[claim],{},()=>{},s=>({}),
       null,true,arm,r=>({token:"t"}),null,r=>({token:"t"}),null,null,

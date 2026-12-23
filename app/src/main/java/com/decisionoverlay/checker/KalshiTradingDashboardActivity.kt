@@ -29,16 +29,16 @@ import java.math.RoundingMode
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
-/** Andrew's rule: stake below 1 contract (42c) = BALANCE TOO LOW on top,
+/** Andrew's rule: stake below 1 contract at the lowest buy line (25c) = BALANCE TOO LOW on top,
  * never rounded up, never trading. Only while a session is active. */
 internal fun isBalanceTooLow(active:Boolean, stakeCents:Long):Boolean =
-    active && stakeCents<KalshiDeadZoneStrategy.MIN_BUDGET_CENTS
+    active && stakeCents<KalshiSlowBulkStrategy.MIN_BUDGET_CENTS
 
 /** START/recovery entry gate. A review lock with nothing unresolved must
  * still reach the START unlock flow (ledger.unlockVerifiedFastReview
  * clears it after exchange verification + funding reconciliation);
  * gating only on FAST_ENTRY_REVIEW / pending targets stranded
- * DEADZONE_*_REVIEW and other review locks with START disabled forever.
+ * SLOWBULK_*_REVIEW and other review locks with START disabled forever.
  * Drawdown/anchor locks never enter here. A pending funding transfer
  * does not block entry: START reconciles it before any selection/trade. */
 internal fun canStartOrRecover(active:Boolean,locked:Boolean,reason:String,
@@ -292,13 +292,13 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         // maximum is checked in authorizeAndStart before any trade.
         val provisional=maxOf(ledger.liveBalance(),ledger.status().equity?:0L)
         fun launchBudget(cents:Long?){
-            val labels=KalshiDeadZoneStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
-            var chosen=KalshiDeadZoneStrategy.PERCENTS.indexOf(KalshiDeadZoneStrategy.DEFAULT_PERCENT)
+            val labels=KalshiSlowBulkStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
+            var chosen=KalshiSlowBulkStrategy.PERCENTS.indexOf(KalshiSlowBulkStrategy.DEFAULT_PERCENT)
             AlertDialog.Builder(this).setTitle("Percent of balance per trade")
                 .setSingleChoiceItems(labels,chosen){_,which->chosen=which}
                 .setNegativeButton("Cancel"){_,_->cancelStart()}
                 .setOnCancelListener{cancelStart()}
-                .setPositiveButton("Start"){_,_->authorizeAndStart(password,request,cents,KalshiDeadZoneStrategy.PERCENTS[chosen])}
+                .setPositiveButton("Start"){_,_->authorizeAndStart(password,request,cents,KalshiSlowBulkStrategy.PERCENTS[chosen])}
                 .show()
         }
         AlertDialog.Builder(this).setTitle("Trading balance")
@@ -488,7 +488,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
             authorizingStart->"AUTHORIZING / SELECTING BALANCE"
             s.locked->"SAFETY LOCK · ${s.reason}"
             !s.active&&worker->"STOPPING"
-            balanceTooLow->"STAKE TOO SMALL · "+money(ledger.dailyStake())+" < "+money(KalshiDeadZoneStrategy.MIN_BUDGET_CENTS)+" MIN · RAISE % OR AMOUNT · NOT TRADING"
+            balanceTooLow->"STAKE TOO SMALL · "+money(ledger.dailyStake())+" < "+money(KalshiSlowBulkStrategy.MIN_BUDGET_CENTS)+" MIN · RAISE % OR AMOUNT · NOT TRADING"
             s.active&&cutoff!=null->"PAUSED · $cutoff · RESETS MIDNIGHT ET"
             s.active&&KalshiPhoneApi.inRateLimitCooldown()->"API COOLDOWN"
             s.active&&!worker->"WORKER NOT RUNNING"

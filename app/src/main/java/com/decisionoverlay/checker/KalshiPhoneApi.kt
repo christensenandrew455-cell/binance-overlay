@@ -68,6 +68,15 @@ internal class KalshiSessionGate {
     fun isCurrent(captured:Int):Boolean=captured==generation
 }
 
+/** Client identity sent on EVERY API payload (REST + streams) so the
+ * server can version-gate: a phone build/strategy the server does not
+ * recognise must be rejected, never traded on mismatched rules. */
+internal const val CLIENT_VERSION = "1.4.0" // keep in sync with versionName
+internal fun stampClientVersion(payload:JSONObject,clientBuild:Long):JSONObject =
+    payload.put("strategyVersion",KalshiSlowBulkStrategy.VERSION)
+        .put("clientVersion",CLIENT_VERSION)
+        .put("clientBuild",clientBuild)
+
 /** The Kalshi private key remains in Vercel; the phone sends no Kalshi credentials. */
 
 /** Parse public market quote in cents. Dollars fields preferred, legacy
@@ -105,6 +114,15 @@ internal class KalshiPhoneApi(private val context: Context) {
                 KalshiApiErrors.retryAfterMs(retryAfterHeader,System.currentTimeMillis()) ?: 0L)
             cooldownUntil=maxOf(cooldownUntil,SystemClock.elapsedRealtime()+wait)
         }
+    }
+    /** versionCode of this install (CI run number; 1052 was the last
+     * old-strategy build). 0 if unreadable; strategyVersion still gates. */
+    private val clientBuild:Long by lazy {
+        runCatching {
+            val info=context.packageManager.getPackageInfo(context.packageName,0)
+            if(android.os.Build.VERSION.SDK_INT>=28)info.longVersionCode
+            else info.versionCode.toLong() // pre-28 fallback, deprecated but correct
+        }.getOrDefault(0L)
     }
     // No OkHttp-internal retries: a retry after STOP (or after a 429) must
     // never leave the phone. App-level retries re-check stopped/cooldown.
@@ -161,6 +179,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         // Cooldown pauses ALL API calls, urgent order paths included; a 429
         // must not be answered by immediately hammering the API again.
         if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
+        stampClientVersion(payload,clientBuild)
         val raw=payload.toString()
         val builder=Request.Builder().url(API_URL)
             .header("Accept","application/json")
@@ -210,7 +229,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")
-            .post(JSONObject().put("action","stream").put("ticker",ticker)
+            .post(stampClientVersion(JSONObject().put("action","stream").put("ticker",ticker),clientBuild)
                 .toString().toRequestBody("text/plain; charset=utf-8".toMediaType()))
             .build()
         val client=http.newBuilder().readTimeout(25,TimeUnit.SECONDS)
@@ -223,7 +242,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         val request=Request.Builder().url(API_URL)
             .header("Accept","application/x-ndjson")
             .header("Authorization","Bearer $token")
-            .post(JSONObject().put("action","pattern_brti_stream").toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
+            .post(stampClientVersion(JSONObject().put("action","pattern_brti_stream"),clientBuild).toString().toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
         return http.newBuilder().readTimeout(20,TimeUnit.SECONDS).callTimeout(0,TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false).build().newCall(request)
     }
@@ -231,7 +250,9 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(markets.isNotEmpty()&&markets.size<=4&&markets.all{KalshiPatternCatalog.coinFor(it.ticker)=="BTC"})
         if(inRateLimitCooldown()) error("HTTP_429_KALSHI_RATE_LIMITED")
         val token=activeSession?:error("TRADING_PASSWORD_REQUIRED")
-        val body=JSONObject().put("action","pattern_live_stream").put("adaptive",true).put("markets",JSONArray(markets.map{it.proof}))
+        val body=stampClientVersion(JSONObject().put("action","pattern_live_stream").put("adaptive",true)
+            .put("linesChecksum",KalshiSlowBulkLines.CHECKSUM_SHA256)
+            .put("markets",JSONArray(markets.map{it.proof})),clientBuild)
         if(fastArm!=null)body.put("fastArm",fastArm) // server-side buy trigger in-stream
         if(sellArm!=null)body.put("sellArm",sellArm) // server-side sell trigger in-stream
         // Autonomous (takeover/holding): server keeps trading this
@@ -277,7 +298,7 @@ internal class KalshiPhoneApi(private val context: Context) {
                 val req=Request.Builder().url(API_URL)
                     .header("Accept","application/json")
                     .header("Authorization","Bearer $token")
-                    .post(JSONObject().put("action","pattern_disarm").toString()
+                    .post(stampClientVersion(JSONObject().put("action","pattern_disarm"),clientBuild).toString()
                         .toRequestBody("text/plain; charset=utf-8".toMediaType())).build()
                 http.newBuilder().connectTimeout(2,TimeUnit.SECONDS)
                     .readTimeout(2,TimeUnit.SECONDS).callTimeout(3,TimeUnit.SECONDS)
@@ -375,12 +396,12 @@ internal class KalshiPhoneApi(private val context: Context) {
     }
     fun patternLiveEnabled():Boolean {
         val j=call(JSONObject().put("action","capabilities"))
-        if(j.optString("patternScheduleVersion")!=KalshiDeadZoneStrategy.VERSION ||
+        if(j.optString("patternScheduleVersion")!=KalshiSlowBulkStrategy.VERSION ||
             j.optString("patternExitVersion")!="off-minute-fok-entry-v1" ||
             j.optString("patternRiskVersion")!="fresh-balance-v1" ||
             j.optString("patternDiscoveryVersion")!="next-market-v1" ||
             j.optString("patternStreamVersion")!="btc-full-window-recording-v2" ||
-            j.optString("patternManagedCycleVersion")!=KalshiDeadZoneStrategy.VERSION ||
+            j.optString("patternManagedCycleVersion")!=KalshiSlowBulkStrategy.VERSION ||
             j.optString("patternClockVersion")!="monotonic-server-clock-v1")
             error("VERCEL_SERVER_UPDATE_PENDING")
         repeat(2){if(!KalshiServerClock.ready())call(JSONObject().put("action","capabilities"))}
@@ -469,12 +490,17 @@ internal class KalshiPhoneApi(private val context: Context) {
     fun patternFundingStatus(clientId:String):JSONObject =
         call(JSONObject().put("action","pattern_funding_status").put("clientId",clientId))
 
-    fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Int,anchor:Long,wager:Long,mode:String="initial"):PatternReceipt {
+    fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Int,anchor:Long,wager:Long,mode:String="initial",dt30Ms:Long=-1L,hit40AtMs:Long=0L):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
+        // markUnits = blue/purple buy line at the cross (hundredths of
+        // a cent); sizing ref is line+2, order itself has NO limit.
+        // mode initial|repeat; classification seed proves eligibility.
         return patternReceipt(callSerial(JSONObject().put("action","pattern_buy")
             .put("hitPrior",hitPrior.proof).put("hit",hit.proof)
             .put("prior",prior.proof).put("entry",entry.proof).put("ruleId",rule.id)
             .put("mirrored",rule.mirrored).put("markUnits",markUnits).put("cycle",cycle).put("percent",percent).put("mode",mode)
+            .put("dt30Ms",dt30Ms).put("hit40AtMs",hit40AtMs)
+            .put("linesChecksum",KalshiSlowBulkLines.CHECKSUM_SHA256)
             .put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true),urgent=true))
     }
     fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int,floorUnits:Int?=null):PatternReceipt {

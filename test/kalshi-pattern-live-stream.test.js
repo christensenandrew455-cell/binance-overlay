@@ -80,11 +80,11 @@ test("realistic first events: subscribed ack shapes then snapshot/delta accepted
  assert.ok(q2);assert.equal(q2.yes,"0.4300");
 });
 
-test("dead-zone fast arm integer cycle is not a managed cycle (build 990 regression)",()=>{
+test("slow-bulk fast arm integer cycle is not a managed cycle (build 990 regression)",()=>{
  const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
  const arm=new DeadZoneFastArm({claim:{ticker:"KXBTC15M-TEST",exchangeIndex:0,
    closeTime:new Date(Date.now()+900000).toISOString()},
-   anchorCents:5000,wagerCents:50,percent:1,cycle:1,kalshi:async()=>({}),
+   anchorCents:5000,wagerCents:50,percent:1,cycle:1,strategyVersion:require("../lib/kalshi-deadzone").VERSION,kalshi:async()=>({}),
    readFunds:async()=>({equityCents:5000,cashCents:5000,exchangeCashCents:5000})});
  assert.equal(arm.cycle,1);
  assert.equal(managedCycleOf(arm),null);

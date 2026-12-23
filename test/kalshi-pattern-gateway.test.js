@@ -3,10 +3,10 @@ const test=require("node:test"),assert=require("node:assert/strict");
 const {matchesEvidence}=require("../lib/kalshi-pattern-schedule");
 const {enter,exit,fills,bookSample,exitBookSample}=require("../lib/kalshi-pattern-gateway");
 const {RULE_ID}=require("../lib/kalshi-deadzone");
-const closeTime="2026-12-02T15:15:00Z",close=Date.parse(closeTime),entryAt=close-9*60000;
+const closeTime="2026-12-02T15:15:00Z",close=Date.parse(closeTime),entryAt=close-360000; // sec540, blue line 3975
 const ticker="KXBTC15M-TEST";
-// Dead-zone NO side: NO ask crosses down through 20c, then back up through 40c.
-// NO ask = 10000 - yesBid: 3000 -> 1900 (hit) -> 3800 -> 4100 (buy mark 4000).
+// Slow-bulk NO side: hit20, slow cross40 (dt30 6s, 8min left), then
+// cross up blue line 3975 at sec540. NO ask = 10000 - yesBid.
 const hitPrior={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:7000,yesAsk:7200};
 const hit={ticker,closeTime,exchangeIndex:2,observedAt:close-11*60000,yesBid:8100,yesAsk:8300};
 const prior={ticker,closeTime,exchangeIndex:2,observedAt:entryAt-30000,yesBid:6200,yesAsk:6400};
@@ -30,10 +30,10 @@ function fake(){
    throw Error("unexpected path");
   }};
 }
-const base={marketFunds:funds,hitPrior,hit,prior,entry,id:RULE_ID,mirrored:true,markUnits:4000,cycle:1,percent:2,anchorCents:100000,wagerCents:128,now:()=>entryAt+1000};
+const base={marketFunds:funds,hitPrior,hit,prior,entry,id:RULE_ID,mirrored:true,markUnits:3975,cycle:1,percent:2,anchorCents:100000,wagerCents:100,now:()=>entryAt+1000,cross40AtMs:close-480000,lastLe30AtMs:close-486000};
 test("signed evidence: exact time, direction, same coin, no mirrored assumption",()=>{
  const p={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:6900,yesAsk:7100};
- const e={ticker,closeTime,exchangeIndex:2,observedAt:entryAt,yesBid:4900,yesAsk:5100};
+ const e={ticker,closeTime,exchangeIndex:2,observedAt:close-9*60000,yesBid:4900,yesAsk:5100};
  assert.equal(matchesEvidence(p,e,1,false).side,"NO");
  assert.equal(matchesEvidence(p,e,1,true),null);
  assert.equal(matchesEvidence({...p,observedAt:p.observedAt+2001},e,1,false),null);
@@ -42,7 +42,7 @@ test("signed evidence: exact time, direction, same coin, no mirrored assumption"
  assert.deepEqual(bookSample({yes_dollars:[["0.49","5.00"]],no_dollars:[["0.49","1.00"]]}),{yesBid:4900,yesAsk:5100});
  assert.equal(bookSample({yes_dollars:[["0.55","1.00"]],no_dollars:[["0.46","1.00"]]}),null);
 });
-test("live gateway mock: buy NO at 40c mark, actual fills, reduce-only sell NO at lower line, net fees",async()=>{
+test("live gateway mock: buy NO at blue line, actual fills, reduce-only sell NO at lower line, net fees",async()=>{
  const f=fake();
  const p=await enter({...base,kalshi:f.kalshi});
  assert.equal(f.writes.length,1);
@@ -113,7 +113,7 @@ test("partial IOC exit retries only the actual remaining held quantity with a fr
 
 test("IOC requests full budget and accepts 40 of 60 contracts, then exits actual held quantity",async()=>{
  const f=fake();f.setNextFill("40.00");
- const p=await enter({...base,wagerCents:2640,percent:10,kalshi:f.kalshi});
+ const p=await enter({...base,wagerCents:2520,percent:10,kalshi:f.kalshi});
  assert.equal(p.receipt.requested,"60.00");assert.equal(p.receipt.filled,"40.00");
  assert.equal(f.writes.length,1);assert.equal(f.writes[0].count,"60.00");
  assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
@@ -132,7 +132,7 @@ test("IOC requests full budget and accepts 40 of 60 contracts, then exits actual
 });
 test("IOC with no executable liquidity returns a confirmed zero fill",async()=>{
  const f=fake();f.setNextFill("0.00");
- const p=await enter({...base,wagerCents:2640,percent:10,kalshi:f.kalshi});
+ const p=await enter({...base,wagerCents:2520,percent:10,kalshi:f.kalshi});
  assert.equal(p.receipt.requested,"60.00");assert.equal(p.receipt.filled,"0.00");
  assert.equal(f.writes.length,1);
 });
@@ -143,7 +143,7 @@ test("fresh actual balances authorize a funded purchase without a cached prepara
  const marketFunds=async()=>({equityCents:13240,cashCents:13240,exchangeCashCents:1324});
  const p=await enter({...base,anchorCents:16484,wagerCents:4945,percent:10,requireFunded:true,marketFunds,kalshi:f.kalshi});
  assert.equal(p.budgetCents,1324);assert.equal(p.cashCents,13240);
- assert.equal(p.receipt.requested,"30.00");assert.equal(f.writes.length,1);
+ assert.equal(p.receipt.requested,"31.00");assert.equal(f.writes.length,1);
 });
 test("fresh destination shortfall still prevents the order write",async()=>{
  const f=fake();
@@ -177,7 +177,7 @@ test("live entry quotes preserve one real ask and reject unavailable or invalid 
  assert.equal(bookSample({yes_dollars:[["0.90","1.00"]]}),null);
 });
 
-test("minimum budget submits both dead-zone entry sides no-limit, count from trigger",async()=>{
+test("minimum budget submits both slow-bulk entry sides no-limit, count from trigger",async()=>{
  for(const mirrored of [false,true]){
   const f=fake();f.setNextFill("1.00");
   // YES side mirrors the NO fixtures around 50c.
@@ -191,7 +191,7 @@ test("minimum budget submits both dead-zone entry sides no-limit, count from tri
   assert.equal(f.writes[0].price,mirrored?"0.0100":"0.9900");
   assert.equal(f.writes[0].count,"1.00");
   const g=fake();g.setBook(mirrored?entryBook:{yes_dollars:[["0.39","200.00"]],no_dollars:[["0.59","200.00"]]});
-  await assert.rejects(enter({...args,wagerCents:43,kalshi:g.kalshi}),/PATTERN_BUDGET_UNAVAILABLE/);
+  await assert.rejects(enter({...args,wagerCents:41,kalshi:g.kalshi}),/PATTERN_BUDGET_UNAVAILABLE/);
   assert.equal(g.writes.length,0);
  }
 });
@@ -204,7 +204,7 @@ test("fresh pre-submit book rejects collapsed entry asks; runaway ask buys (no l
    f.setBook(mirrored?{yes_dollars:[[bid,"1.00"]]}:{no_dollars:[[bid,"1.00"]]});
    const flip=q=>mirrored?q:{...q,yesBid:10000-q.yesAsk,yesAsk:10000-q.yesBid};
    await assert.rejects(enter({...base,hitPrior:flip(hitPrior),hit:flip(hit),prior:flip(prior),entry:flip(entry),
-    mirrored,wagerCents:128,kalshi:f.kalshi}),new RegExp(expected));
+    mirrored,wagerCents:100,kalshi:f.kalshi}),new RegExp(expected));
    assert.equal(f.writes.length,0);
   }
  }
@@ -218,22 +218,22 @@ test("market close during position lookup cannot send an exit",async()=>{
  assert.equal(f.writes.length,1);
 });
 
-test("dead-zone IOC no price cap; count and percent-of-equity budget capped",async()=>{
+test("slow-bulk IOC no price cap; count and percent-of-equity budget capped",async()=>{
  const f=fake();f.setNextFill("2.00");
  const args={...base,wagerCents:2400,percent:10,anchorCents:8000,requireFunded:true,
    marketFunds:async()=>({equityCents:8000,cashCents:8000,exchangeCashCents:8000})};
  const r=await enter({...args,kalshi:f.kalshi});
  assert.equal(r.limitUnits,9900);
  assert.equal(r.budgetCents,800); // 10% of $80 equity
- assert.equal(r.receipt.requested,"18.00");
+ assert.equal(r.receipt.requested,"19.00");
  assert.equal(f.writes[0].price,"0.0100"); // NO no-limit
  assert.equal(f.writes[0].time_in_force,"immediate_or_cancel");
- const g=fake();g.setNextFill("18.00");g.setBook({yes_dollars:[["0.32","200.00"]],no_dollars:[["0.67","200.00"]]}); // NO ask 6800: buys
+ const g=fake();g.setNextFill("19.00");g.setBook({yes_dollars:[["0.32","200.00"]],no_dollars:[["0.67","200.00"]]}); // NO ask 6800: buys
  const gr=await enter({...args,kalshi:g.kalshi});
  assert.equal(gr.limitUnits,9900);assert.equal(g.writes.length,1);
 });
 
-test("dead-zone book fetch begins while funds are pending, no-limit remains",async()=>{
+test("slow-bulk book fetch begins while funds are pending, no-limit remains",async()=>{
  const f=fake();f.setNextFill("1.00");
  let release;const pending=new Promise(resolve=>{release=resolve;});
  let books=0;

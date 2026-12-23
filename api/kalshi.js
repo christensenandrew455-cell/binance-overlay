@@ -350,7 +350,7 @@ module.exports=async function handler(req,res){
       patternStreamVersion:"btc-full-window-recording-v2",
       patternManagedCycleVersion:require("../lib/kalshi-deadzone").enabled()?require("../lib/kalshi-deadzone").VERSION:"deadzone-disabled",
       patternFastPreviewVersion:"server-prepared-read-only-v1",
-      tradingEnabled:false, // legacy permanently disabled, dead-zone only
+      tradingEnabled:false, // legacy permanently disabled, slow-bulk only
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json({...startSession(body),serverTimeMs:Date.now()});
@@ -502,7 +502,7 @@ module.exports=async function handler(req,res){
         const result=funding.planFunding({total,balances,destination:m.exchangeIndex,anchor:body.anchorCents,wager:body.wagerCents,manual:body.manual===true,managed});
         if(result.plan)return res.status(200).json({...result,proof:patternProof(req,"funding",result.plan)});
         if(body.fast===true&&result.state==="ready"){
-          // Dead-zone: funding only, no server-armed entry. Phone holds state.
+          // Slow-bulk: funding only, no server-armed entry. Phone holds state.
           if(!require("../lib/kalshi-deadzone").enabled()||patternSchedule.coinForTicker(m.ticker)!=="BTC")
             return reject(res,409,"PATTERN_NOT_MATCHED");
           if(positions.length)return reject(res,409,"OPEN_POSITION_EXISTS");
@@ -557,16 +557,21 @@ module.exports=async function handler(req,res){
       if(action==="pattern_buy"){
         const dz=require("../lib/kalshi-deadzone");
         if(!dz.enabled())return reject(res,409,"PATTERN_NOT_MATCHED_DISABLED");
-        if(body.ruleId!==dz.RULE_ID)return reject(res,409,"PATTERN_NOT_MATCHED_RULE");
+        // Version gate: old (1052) clients send rule 95 / no
+        // strategyVersion and stand down; they never get slow-bulk
+        // orders under old state-machine assumptions.
+        if(body.strategyVersion!==dz.VERSION||body.ruleId!==dz.RULE_ID||
+           (body.linesChecksum!=null&&body.linesChecksum!==dz.LINES_CHECKSUM))
+          return reject(res,409,"PATTERN_NOT_MATCHED_RULE");
         const hitPrior=readPatternProof(req,body.hitPrior,"quote"),hit=readPatternProof(req,body.hit,"quote"),
           prior=readPatternProof(req,body.prior,"quote"),entry=readPatternProof(req,body.entry,"quote");
         if(!hitPrior||!hit||!prior||!entry)return reject(res,409,"PATTERN_NOT_MATCHED_PROOF");
         const started=Date.now();
         const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});
-        const record=await gateway.enter({kalshi,marketFunds:readFastFunds,hitPrior,hit,prior,entry,id:body.ruleId,mirrored:body.mirrored,markUnits:body.markUnits,cycle:body.cycle,percent:body.percent,mode:body.mode,
+        const record=await gateway.enter({kalshi,marketFunds:readFastFunds,hitPrior,hit,prior,entry,id:body.ruleId,mirrored:body.mirrored,markUnits:body.markUnits,cycle:body.cycle,percent:body.percent,mode:body.mode,lastLe30AtMs:body.lastLe30AtMs,cross40AtMs:body.cross40AtMs,dt30Ms:body.dt30Ms,hit40AtMs:body.hit40AtMs,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
         console.info("PATTERN_ENTRY_TIMING",JSON.stringify({ticker:entry.ticker,serverMs:Date.now()-started,preflight:record.preflight,timing:record.timing}));
-        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,chop:record.chop,token:patternProof(req,"receipt",record)});
+        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,hitAtMs:record.hitAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,token:patternProof(req,"receipt",record)});
       }
       const position=readPatternProof(req,body.position,"receipt");
       if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");
@@ -613,41 +618,57 @@ module.exports=async function handler(req,res){
       }
       let fast=null;
       if(body.fastArm!=null){
-        // Server-side dead-zone buy trigger inside this stream: the order
-        // fires on the cross with no phone hop. Phone seeds its state.
+        // Server-side slow-bulk buy trigger inside this stream.
+        // Version gate: old clients (no/wrong strategyVersion, old
+        // buyback/chop shape) are refused definite and stand down;
+        // capabilities VERSION mismatch already stops them at START.
+        const dz=require("../lib/kalshi-deadzone");
         if(!adaptive||claims.length!==1||!patternExecutionEnabled()||
-           !require("../lib/kalshi-deadzone").enabled())
+           !dz.enabled()||body.fastArm.strategyVersion!==dz.VERSION)
           return reject(res,409,"FAST_ARM_INVALID");
         const a=body.fastArm;
+        // Flat classification seed; phoneSeed object accepted as alias.
+        if(a.linesChecksum!=null&&a.linesChecksum!==dz.LINES_CHECKSUM)
+          return reject(res,409,"FAST_ARM_INVALID");
+        const ps=a.phoneSeed!=null&&typeof a.phoneSeed==="object"?a.phoneSeed:{};
+        const cls=dz.parseClassification(a.classification);
         let seed=null;
-        if(a.mode==="buyback"){
-          seed={side:a.side,levelUnits:a.levelUnits,rebuyUnits:a.rebuyUnits,chop:a.chop};
-        }else if(a.phoneSeed!=null){
-          seed={side:a.phoneSeed.side,phoneSeed:true,hitAtMs:a.phoneSeed.hitAtMs,rebuyUnits:a.rebuyUnits,chop:a.chop};
-        }else if(a.side!=null){
-          const hitPrior=readPatternProof(req,a.hitPrior,"quote"),
-                hit=readPatternProof(req,a.hit,"quote");
-          if(!hitPrior||!hit)return reject(res,409,"FAST_ARM_SEED");
-          seed={side:a.side,hitPrior,hit,rebuyUnits:a.rebuyUnits,chop:a.chop};
+        const side=a.side??ps.side??cls.side;
+        if(side!=null){
+          seed={side,phoneSeed:a.phoneSeed!=null,
+            hitAtMs:a.hitAtMs??ps.hitAtMs??cls.hitAtMs,
+            lastLe30AtMs:a.lastLe30AtMs??ps.lastLe30AtMs??cls.lastLe30AtMs,
+            cross40AtMs:a.cross40AtMs??ps.cross40AtMs??cls.cross40AtMs,
+            eligible:a.eligible??ps.eligible??cls.eligible};
+          if(a.hitPrior!=null||a.hit!=null){
+            const hitPrior=readPatternProof(req,a.hitPrior,"quote"),
+                  hit=readPatternProof(req,a.hit,"quote");
+            if(!hitPrior||!hit)return reject(res,409,"FAST_ARM_SEED");
+            seed.hitPrior=hitPrior;seed.hit=hit;seed.hitAtMs=hit.observedAt;
+          }
         }
         try{
           const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
           fast=new DeadZoneFastArm({claim:claims[0],anchorCents:a.anchorCents,
-            wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,mode:a.mode||"initial",
-            bounces:Number.isSafeInteger(a.bounces)?a.bounces:null,autoBuyback:a.autoBuyback===true,kalshi,
+            wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,
+            mode:a.mode||"initial",strategyVersion:a.strategyVersion,
+            autoRepeat:a.autoRepeat===true||a.autoBuyback===true,kalshi,
             readFunds:market=>require("../lib/kalshi-pattern-funding")
               .readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index})});
-        }catch{return reject(res,409,"FAST_ARM_INVALID");}
+        }catch(e){
+          // Ineligible seed: definite, phone must not server-arm it.
+          return reject(res,409,String(e?.message||"FAST_ARM_INVALID").startsWith("FAST_ARM_INELIGIBLE")?e.message:"FAST_ARM_INVALID");
+        }
         fast.start();
         if(a.autoSell===true)fast.autoSell=true;
       }
-      // Opt-in server sell trigger (new phones only; running 991/992
-      // sessions never send sellArm and are unaffected by this deploy).
-      // Authority is the signed buy receipt: side/qty bounded by it.
+      // Server sell trigger. Authority is the signed buy receipt:
+      // side/qty bounded by it. Old-version arms refused definite.
       let sellArm=null;
       if(body.sellArm!=null){
         if(!adaptive||claims.length!==1||fast||!patternExecutionEnabled()||
-           !require("../lib/kalshi-deadzone").enabled())
+           !require("../lib/kalshi-deadzone").enabled()||
+           body.sellArm.strategyVersion!==require("../lib/kalshi-deadzone").VERSION)
           return reject(res,409,"SELL_ARM_INVALID");
         const a=body.sellArm;
         const pos=readPatternProof(req,a.position,"receipt");
@@ -658,12 +679,19 @@ module.exports=async function handler(req,res){
            pos.closeTime!==claims[0].closeTime||pos.exchangeIndex!==claims[0].exchangeIndex||
            !["YES","NO"].includes(pos.rule?.side)||a.side!==pos.rule.side||!qtyOk)
           return reject(res,409,"SELL_ARM_INVALID");
+        if(a.linesChecksum!=null&&a.linesChecksum!==require("../lib/kalshi-deadzone").LINES_CHECKSUM)
+          return reject(res,409,"SELL_ARM_INVALID");
+        const cls=require("../lib/kalshi-deadzone").parseClassification(a.classification);
         try{
           const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
           sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,qty:a.qty,
-            guardPassed:a.guardPassed===true,mode:a.mode,peakUnits:a.peakUnits,chop:a.chop,cycle:a.cycle,attempt:a.attempt,kalshi,
-            autoBuyback:a.autoBuyback===true,anchorCents:a.anchorCents,wagerCents:a.wagerCents,
-            percent:a.percent,bounces:Number.isSafeInteger(a.bounces)?a.bounces:null,fillUnits:Number.isSafeInteger(a.fillUnits)?a.fillUnits:null,floorUnits:Number.isSafeInteger(a.floorUnits)?a.floorUnits:null});
+            mode:a.mode,peakUnits:a.peakUnits,cycle:a.cycle,attempt:a.attempt,kalshi,
+            strategyVersion:a.strategyVersion,
+            autoRepeat:a.autoRepeat===true||a.autoBuyback===true,anchorCents:a.anchorCents,wagerCents:a.wagerCents,
+            percent:a.percent,fillUnits:Number.isSafeInteger(a.fillUnits)?a.fillUnits:null,
+            floorUnits:Number.isSafeInteger(a.floorUnits)?a.floorUnits:null,
+            hitAtMs:a.hitAtMs??cls.hitAtMs??null,lastLe30AtMs:a.lastLe30AtMs??cls.lastLe30AtMs??null,
+            cross40AtMs:a.cross40AtMs??cls.cross40AtMs??null,eligible:a.eligible??cls.eligible??null});
         }catch{return reject(res,409,"SELL_ARM_INVALID");}
       }
       const disarmLib=require("../lib/kalshi-disarm");
@@ -719,19 +747,19 @@ module.exports=async function handler(req,res){
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),verifySession,
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,
         record=>({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,
-          cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,chop:record.chop,
+          cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,hitAtMs:record.hitAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,
           timing:record.timing,fillLog:record.fillLog,fillUnits:record.fillUnits,token:patternProof(req,"receipt",record)}),
         sellArm,
         record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
-          attempt:record.attempt,cycle:record.cycle,guardPassed:record.guardPassed,peakUnits:record.peakUnits,chop:record.chop,
+          attempt:record.attempt,cycle:record.cycle,peakUnits:record.peakUnits,lineUnits:record.lineUnits,sellLineUnits:record.sellLineUnits,hitAtMs:record.hitAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,
           bidUnits:record.bidUnits,askUnits:record.askUnits,floorUnits:record.floorUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
-        fast?.autoSell?(record,guardPassed,arm,onFillCorrected)=>require("../lib/kalshi-deadzone-sell-fast")
-          .autoSellArm({claim:claims[0],record,cycle:arm?.cycle??fast.cycle,guardPassed,kalshi,
-            seed:arm?{autoBuyback:arm.autoBuyback,anchorCents:arm.anchorCents,
-              wagerCents:arm.wagerCents,percent:arm.percent,bounces:arm.bounces,onFillCorrected}:null}):null,
+        fast?.autoSell?(record,arm)=>require("../lib/kalshi-deadzone-sell-fast")
+          .autoSellArm({claim:claims[0],record,cycle:arm?.cycle??fast.cycle,kalshi,
+            seed:arm?{autoRepeat:arm.autoRepeat,anchorCents:arm.anchorCents,
+              wagerCents:arm.wagerCents,percent:arm.percent}:null}):null,
         (record,sellArm,prevSample)=>require("../lib/kalshi-deadzone-fast")
-          .autoBuybackArm({claim:claims[0],record,cycle:sellArm.cycle,bounces:sellArm.bounces,
+          .autoRepeatArm({claim:claims[0],record,cycle:sellArm.cycle,
             anchorCents:sellArm.anchorCents,wagerCents:sellArm.wagerCents,
             percent:sellArm.percent,kalshi,prevSample}),
         autonomousEnabled?{enabled:true,chain:chainAutonomous,
