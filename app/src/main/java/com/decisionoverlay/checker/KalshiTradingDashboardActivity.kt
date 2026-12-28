@@ -29,7 +29,7 @@ import java.math.RoundingMode
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
-/** Andrew's rule: stake below 1 contract at the lowest buy line (25c) = BALANCE TOO LOW on top,
+/** Andrew's rule: stake below 1 contract at the 30c maker buy = BALANCE TOO LOW on top,
  * never rounded up, never trading. Only while a session is active. */
 internal fun isBalanceTooLow(active:Boolean, stakeCents:Long):Boolean =
     active && stakeCents<KalshiSlowBulkStrategy.MIN_BUDGET_CENTS
