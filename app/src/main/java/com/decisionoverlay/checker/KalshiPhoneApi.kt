@@ -92,6 +92,28 @@ internal fun parsePublicQuote(m:org.json.JSONObject):Pair<BigDecimal,BigDecimal>
     return if(bid.signum()<0||ask<bid||ask>BigDecimal(100))null else bid to ask
 }
 
+internal fun parsePatternReceipt(j:JSONObject):KalshiPhoneApi.PatternReceipt {
+    val r=j.getJSONObject("receipt")
+    val id=r.getString("orderId")
+    val qty=r.getString("filled").toBigDecimal()
+    // Resting maker receipt: remaining (or remaining_count) >0 is
+    // a live unfilled quantity, not an error. Absent = done order.
+    val remaining=(r.optString("remaining").takeIf{it.isNotBlank()&&it!="null"}
+        ?:r.optString("remaining_count").takeIf{it.isNotBlank()&&it!="null"})
+        ?.toBigDecimalOrNull()?:BigDecimal.ZERO
+    require(id.isNotBlank() && qty>=BigDecimal.ZERO && qty<=BigDecimal(1000) &&
+        remaining>=BigDecimal.ZERO && remaining<=BigDecimal(1000) &&
+        qty+remaining<=BigDecimal(1000))
+    val token=j.getString("token")
+    require(token.length in 40..8192)
+    val requested=r.optString("requested").toBigDecimalOrNull()
+    require(requested==null || (requested>=qty && requested<=BigDecimal(1000)))
+    fun optionalLong(key:String)=j.optLong(key,-1L).takeIf{it>=0}
+    return KalshiPhoneApi.PatternReceipt(id,qty,token,requested,optionalLong("budgetCents"),
+        optionalLong("equityCents"),optionalLong("cashCents"),optionalLong("exchangeCashCents"),
+        j.optInt("limitUnits",-1).takeIf{it in 1..9999},remaining)
+}
+
 internal class KalshiPhoneApi(private val context: Context) {
     companion object {
         private const val API_URL = "https://binance-overlay-brown.vercel.app/api/kalshi"
@@ -411,7 +433,11 @@ internal class KalshiPhoneApi(private val context: Context) {
     data class PatternMarket(val ticker:String,val close:Instant,val proof:String,val exchangeIndex:Int)
     data class PatternSample(val quote:KalshiPatternCatalog.Quote,val proof:String,val close:Instant)
     data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String,
-        val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?)
+        val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?,
+        // Maker-30 resting order: quantity still unfilled on the book.
+        // remaining>0 = order resting (filled may be 0 or partial);
+        // remaining==0 = order done (fully filled or zero-filled).
+        val remaining:BigDecimal=BigDecimal.ZERO)
     data class PatternFill(val quantity:BigDecimal,val notionalMicros:Long,val feeMicros:Long)
     fun patternCurrentMarket(coin:String,nextCloseMs:Long?=null):PatternMarket? {
         require(coin in KalshiPatternCatalog.monitoredCoins)
@@ -465,21 +491,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(proof.length in 40..8192 && q.bid(side)>BigDecimal.ZERO && q.bid(side)<BigDecimal(100))
         return PatternSample(q,proof,close)
     }
-    internal fun patternReceipt(j:JSONObject):PatternReceipt {
-        val r=j.getJSONObject("receipt")
-        val id=r.getString("orderId")
-        val qty=r.getString("filled").toBigDecimal()
-        require(id.isNotBlank() && qty>=BigDecimal.ZERO && qty<=BigDecimal(1000) &&
-            r.getString("remaining").toBigDecimal().compareTo(BigDecimal.ZERO)==0)
-        val token=j.getString("token")
-        require(token.length in 40..8192)
-        val requested=r.optString("requested").toBigDecimalOrNull()
-        require(requested==null || (requested>=qty && requested<=BigDecimal(1000)))
-        fun optionalLong(key:String)=j.optLong(key,-1L).takeIf{it>=0}
-        return PatternReceipt(id,qty,token,requested,optionalLong("budgetCents"),
-            optionalLong("equityCents"),optionalLong("cashCents"),optionalLong("exchangeCashCents"),
-            j.optInt("limitUnits",-1).takeIf{it in 1..9999})
-    }
+    internal fun patternReceipt(j:JSONObject):PatternReceipt = parsePatternReceipt(j)
     fun patternFundingPlan(market:PatternMarket,anchor:Long,wager:Long,fast:Boolean=false):JSONObject =
         call(JSONObject().put("action","pattern_funding_plan").put("market",market.proof)
             .put("anchorCents",anchor).put("wagerCents",wager).put("manual",true).put("fast",fast).put("managedCycle",fast))
@@ -492,9 +504,9 @@ internal class KalshiPhoneApi(private val context: Context) {
 
     fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Int,anchor:Long,wager:Long,mode:String="initial",dt30Ms:Long=-1L,hit40AtMs:Long=0L):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
-        // markUnits = blue/purple buy line at the cross (hundredths of
-        // a cent); sizing ref is line+2, order itself has NO limit.
-        // mode initial|repeat; classification seed proves eligibility.
+        // markUnits = maker price in hundredths of a cent (3000 = 30c
+        // resting maker buy, once per market, hold to settlement).
+        // mode initial; classification seed carries hit-10 evidence.
         return patternReceipt(callSerial(JSONObject().put("action","pattern_buy")
             .put("hitPrior",hitPrior.proof).put("hit",hit.proof)
             .put("prior",prior.proof).put("entry",entry.proof).put("ruleId",rule.id)

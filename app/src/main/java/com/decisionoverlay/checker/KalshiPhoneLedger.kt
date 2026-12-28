@@ -79,7 +79,7 @@ internal class KalshiPhoneLedger(context: Context) :
      * armed all market, detects hit-20 itself). Persisted preference,
      * default Regular, survives STOP so the switch stays where he left it. */
     /** STOP reset, always: percent/anchor/wager forgotten; next START asks
-     * full/custom + percent fresh (2% pre-selected). If a position is still
+     * full/custom + percent fresh (5% pre-selected). If a position is still
      * unresolved its pattern_orders record AND balance_cents are kept so
      * settlement accounting at next START reconcile is not corrupted; the
      * kept balance is never traded on without a fresh START selection
@@ -97,7 +97,7 @@ internal class KalshiPhoneLedger(context: Context) :
             log("SESSION_RESET","percent/anchor reset; unresolved position record kept, settles on Kalshi; reconcile at next START before any new selection")
         }else{
             writableDatabase.execSQL("UPDATE live_settings SET balance_cents=0,session_anchor=0,percent=${KalshiSlowBulkStrategy.DEFAULT_PERCENT} WHERE id=1")
-            log("SESSION_RESET","custom balance cleared; next start asks full/custom and percent (2% pre-selected)")
+            log("SESSION_RESET","custom balance cleared; next start asks full/custom and percent (5% pre-selected)")
         }
     }
     /** Log every unresolved trade left open by a hard STOP. */
@@ -146,7 +146,7 @@ internal class KalshiPhoneLedger(context: Context) :
         createDailySettings(db)
     }
     private fun createLiveSettings(db:SQLiteDatabase){
-        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT 2,session_started_ms INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT ${KalshiSlowBulkStrategy.DEFAULT_PERCENT},session_started_ms INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("INSERT OR IGNORE INTO live_settings(id,balance_cents,trail_cents) VALUES(1,?,?)",arrayOf(livePrefs.getLong("balanceCents",0L),livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)))
     }
     private fun createDailySettings(db:SQLiteDatabase){
@@ -247,7 +247,7 @@ internal class KalshiPhoneLedger(context: Context) :
         createDailySettings(db)
         addColumnIfMissing(db,"daily_settings","paused","INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(db,"live_settings","session_anchor","INTEGER NOT NULL DEFAULT 0")
-        addColumnIfMissing(db,"live_settings","percent","INTEGER NOT NULL DEFAULT 2")
+        addColumnIfMissing(db,"live_settings","percent","INTEGER NOT NULL DEFAULT ${KalshiSlowBulkStrategy.DEFAULT_PERCENT}")
         addColumnIfMissing(db,"live_settings","session_started_ms","INTEGER NOT NULL DEFAULT 0")
         if(old<7)db.execSQL("UPDATE daily_settings SET day='',opening_cents=0,paused=0 WHERE id=1")
     }
@@ -496,6 +496,28 @@ internal class KalshiPhoneLedger(context: Context) :
         // here too double-counted every first-cycle buy (ledgerQty=4 vs
         // verifiedQty=2 at settlement). Crash before patternOpen: row stays
         // CLAIMED with buy_order set, recovery overwrites from exchange.
+    }
+    /** Maker-30 resting order recorded: row goes OPEN with the buy
+     * order id, quantity/remaining left null (fills are not known
+     * yet and may still arrive). Settlement reconciles the verified
+     * aggregate quantity wholesale (patternFinishManaged RECONCILE_FLAT),
+     * so no quantity is written here. */
+    @Synchronized fun patternRestingRecorded(ticker:String,receipt:KalshiPhoneApi.PatternReceipt){
+        val st=writableDatabase.compileStatement(
+            "UPDATE pattern_orders SET status='OPEN',buy_order=? WHERE ticker=? AND status IN ('CLAIMED','OPEN') AND paid_micros=0")
+        st.use{it.bindString(1,receipt.orderId);it.bindString(2,ticker)
+            check(it.executeUpdateDelete()==1){"RESTING_ROW_MISMATCH ticker=$ticker order=${receipt.orderId}"}}
+        log("MAKER30_RESTING_RECORDED","market=$ticker order=${receipt.orderId} filled=${receipt.filled} remaining=${receipt.remaining}; resting maker 30c, hold to settlement")
+    }
+    /** Resting maker order expired unfilled, proven by exchange review
+     * (NO_FILL): release the OPEN row as NO_FILL. Only for a recorded
+     * resting order with nothing paid/accounted. */
+    @Synchronized fun patternRestingNoFill(ticker:String,orderId:String){
+        val st=writableDatabase.compileStatement(
+            "UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND buy_order=? AND status='OPEN' AND paid_micros=0 AND (quantity IS NULL OR quantity='0')")
+        val updated=st.use{it.bindString(1,ticker);it.bindString(2,orderId);it.executeUpdateDelete()}
+        if(updated==1)log("MAKER30_RESTING_NO_FILL","market=$ticker order=$orderId resting order expired unfilled, exchange confirmed; no trade")
+        else log("MAKER30_RESTING_NO_FILL_BLOCKED","market=$ticker order=$orderId row not a resting unfilled order; left unresolved for exchange review")
     }
     @Synchronized fun pendingAccounting(reason:String){
         writableDatabase.execSQL("UPDATE state SET reason=? WHERE id=1 AND active=1 AND locked=0",arrayOf(reason.take(100)))

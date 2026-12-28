@@ -76,21 +76,29 @@ class KalshiRearmPolicyTest {
         assertEquals("WAITING",feedLabel(false,Long.MAX_VALUE))
         assertEquals("WAITING",feedLabel(false,121_000L))
     }
-    @Test fun streamWantedOnlyEligibleExposureOrTakeover(){
-        // Phone watches cheaply until hit-40 classification: unclassified
-        // market, no server stream (no server function time).
-        assertFalse(streamWanted(false,false,false,false,false,false))
-        // Eligible classified: server stream on for buy/sell/repeat arms.
+    @Test fun streamWantedMaker30WatchesFromStart(){
+        // Maker-30: server watches from market start (unclassified or
+        // locked market can still trade) to catch hit-10 / 30c cross.
         assertTrue(streamWanted(false,false,false,false,true,false))
-        // Fast/rare ineligible: server never watches, never buys.
+        // Done market (ordered, nothing resting): no watch.
+        assertFalse(streamWanted(false,false,false,false,false,false))
+        // Ineligible (crossed 30c before 5min left): never watched/bought.
         assertFalse(streamWanted(false,false,false,false,false,true))
         assertFalse(streamWanted(true,false,false,false,false,true)) // even in takeover
-        // Takeover unclassified: server classifies/trades autonomously.
+        // Takeover: server watches/trades autonomously.
         assertTrue(streamWanted(true,false,false,false,false,false))
         // Exposure/pending/review always keep the stream, ineligible or not.
+        // (Resting orders pass watchMarket=true: closing would cancel.)
         assertTrue(streamWanted(false,true,false,false,false,true))
         assertTrue(streamWanted(false,false,true,false,false,true))
         assertTrue(streamWanted(false,false,false,true,false,true))
+        // Arm blocks only ineligible/holding/ordered/rejected>=3.
+        assertFalse(maker30ArmBlocked(false,false,false,false,0)) // unclassified arms
+        assertFalse(maker30ArmBlocked(true,true,false,false,2)) // locked/eligible arms
+        assertTrue(maker30ArmBlocked(true,false,false,false,0)) // ineligible
+        assertTrue(maker30ArmBlocked(true,true,true,false,0)) // holding
+        assertTrue(maker30ArmBlocked(true,true,false,true,0)) // ordered once
+        assertTrue(maker30ArmBlocked(false,false,false,false,3)) // rejected cap
         assertEquals("SERVER_TAKEOVER",feedLabel(false,Long.MAX_VALUE,true))
         assertEquals("CONNECTED",feedLabel(true,Long.MAX_VALUE,true))
     }

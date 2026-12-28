@@ -9,7 +9,7 @@ class KalshiPhoneApiTest {
         // client version and build (CI run number) on every payload.
         val payload = stampClientVersion(
             org.json.JSONObject().put("action", "capabilities"), 1053L)
-        assertEquals("btc-slowbulk-minutes-hours-nopurple-v15",
+        assertEquals("btc-maker30-hit10-5min-v16",
             payload.getString("strategyVersion"))
         assertEquals(CLIENT_VERSION, payload.getString("clientVersion"))
         assertEquals("1.4.0", CLIENT_VERSION)
@@ -100,10 +100,25 @@ class KalshiPhoneApiTest {
             "{\"yes_bid_dollars\":\"0.41\",\"yes_ask_dollars\":\"0.40\"}")))
     }
 
-    @Test fun percentChoicesDefaultTwoEveryStart() {
+    @Test fun restingReceiptRemainingParsed() {
+        val tok="x".repeat(48)
+        fun receipt(filled:String,extra:String)=parsePatternReceipt(org.json.JSONObject(
+            "{\"receipt\":{\"orderId\":\"ord-1\",\"filled\":\"$filled\"$extra},\"token\":\"$tok\"}"))
+        // Resting, nothing filled yet.
+        var r=receipt("0",",\"remaining\":\"10\",\"requested\":\"10\"")
+        assertEquals(0,r.filled.signum()); assertEquals(10,r.remaining.toInt())
+        // Partial fill, remaining_count spelling.
+        r=receipt("3",",\"remaining_count\":\"7\",\"requested\":\"10\"")
+        assertEquals(3,r.filled.toInt()); assertEquals(7,r.remaining.toInt())
+        // Done order: remaining absent or zero.
+        assertEquals(0,receipt("10","").remaining.signum())
+        assertEquals(0,receipt("0",",\"remaining\":\"0\"").remaining.signum())
+    }
+
+    @Test fun percentChoicesDefaultFiveEveryStart() {
         assertEquals(listOf(1, 2, 5, 10), KalshiSlowBulkStrategy.PERCENTS)
-        assertEquals(1, KalshiSlowBulkStrategy.PERCENTS
+        assertEquals(2, KalshiSlowBulkStrategy.PERCENTS
             .indexOf(KalshiSlowBulkStrategy.DEFAULT_PERCENT))
-        assertEquals(2, KalshiSlowBulkStrategy.DEFAULT_PERCENT)
+        assertEquals(5, KalshiSlowBulkStrategy.DEFAULT_PERCENT)
     }
 }

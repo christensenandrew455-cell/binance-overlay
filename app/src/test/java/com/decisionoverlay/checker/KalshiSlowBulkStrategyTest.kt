@@ -10,260 +10,189 @@ class KalshiSlowBulkStrategyTest {
     private fun qMs(atMs: Long, yesAsk: BigDecimal) = KalshiPatternCatalog.Quote(
         "KXBTC15M-TEST", Instant.ofEpochMilli(open + atMs), yesAsk - BigDecimal.ONE, yesAsk)
     private fun q(sec: Int, yesAsk: Int) = qMs(sec * 1000L, BigDecimal(yesAsk))
-    private fun q(sec: Int, yesAsk: BigDecimal) = qMs(sec * 1000L, yesAsk)
     private fun qNo(sec: Int, noAsk: Int): KalshiPatternCatalog.Quote {
         val yesBid = BigDecimal(100 - noAsk)
         return KalshiPatternCatalog.Quote("KXBTC15M-TEST",
             Instant.ofEpochMilli(open + sec * 1000L), yesBid, yesBid + BigDecimal.ONE)
     }
     private fun state() = KalshiSlowBulkStrategy.State(close)
-    /** Locked YES at sec10, last <=30 at sec324, slow cross-40 at sec330
-     * (dt30=6s, 9.5 min left, start hour 17 ET): eligible, ask40 below blue. */
-    private fun eligible(): KalshiSlowBulkStrategy.State {
+    private val NONE = KalshiSlowBulkStrategy.Signal.NONE
+    private val BUY = KalshiSlowBulkStrategy.Signal.BUY
+    /** YES locks at sec10 (ask 50 -> 10), stays under 30c. */
+    private fun locked(): KalshiSlowBulkStrategy.State {
         val s = state()
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(0, 50)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(10, 20))) // hit-20 locks YES
+        assertEquals(NONE, s.observe(q(0, 50)))
+        assertEquals(NONE, s.observe(q(10, 10))) // hit-10 locks YES
         assertEquals("YES", s.side)
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(324, 30)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(329, 39)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(330, 40))) // classify
-        assertTrue(s.classified); assertTrue(s.eligible)
-        assertEquals(6_000L, s.dt30Ms)
-        return s
-    }
-    private fun holding(): KalshiSlowBulkStrategy.State {
-        val s = eligible()
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(359, 49)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.BUY, s.observe(q(360, 51))) // blue 50.3
-        assertEquals(BigDecimal("50.30"), s.lastTrigger)
-        s.onBuyFilled(BigDecimal(51))
-        assertTrue(s.holding)
+        assertEquals(open + 10_000L, s.hit20AtMs) // hit20AtMs carries hit-10 time
         return s
     }
 
-    @Test fun noBuyBeforeHit20() {
+    @Test fun noLockWithoutCrossFromAbove10() {
         val s = state()
-        // Crosses the blue line (57.7 at sec10) with no side locked: no buy.
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(0, 50)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(10, 60)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(20, 70)))
-        assertNull(s.side); assertFalse(s.classified)
+        // Starts already at/below 10c: no cross from >10, never locks.
+        assertEquals(NONE, s.observe(q(0, 10)))
+        assertEquals(NONE, s.observe(q(700, 5)))
+        assertNull(s.side)
+        // 11 -> 10 is a cross and locks.
+        val s2 = state()
+        s2.observe(q(0, 11)); s2.observe(q(10, 10))
+        assertEquals("YES", s2.side)
+        // Previous ask 100 (no real quote) is not a cross from >10.
+        val s3 = state()
+        s3.observe(KalshiPatternCatalog.Quote("KXBTC15M-TEST",
+            Instant.ofEpochMilli(open), BigDecimal.ZERO, BigDecimal(100)))
+        s3.observe(KalshiPatternCatalog.Quote("KXBTC15M-TEST",
+            Instant.ofEpochMilli(open + 10_000L), BigDecimal(9), BigDecimal(10)))
+        assertNull(s3.side)
     }
-    @Test fun fastExactlyFiveSecondsNeverBuys() {
+    @Test fun firstSideToHit10Locks() {
         val s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(130, 30)); s.observe(q(134, 39))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(135, 40))) // dt30 = 5.0s exactly
-        assertTrue(s.classified); assertFalse(s.eligible)
-        assertEquals("FAST_DT30", s.ineligibleReason); assertEquals(5_000L, s.dt30Ms)
-        // Above the blue line later: still never buys this market.
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(359, 49)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(360, 60)))
-    }
-    @Test fun slowJustOverFiveSecondsEligible() {
-        val s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(324, 30)); s.observe(q(329, 39))
-        s.observe(qMs(329_001L, BigDecimal(40))) // dt30 = 5001ms, 9.52min left
-        assertTrue(s.eligible); assertEquals(5_001L, s.dt30Ms)
-    }
-    @Test fun dt30ResetsOnDipBackTo30() {
-        val s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(130, 30))
-        s.observe(q(140, 39)) // recovery attempt, no cross-40
-        s.observe(q(141, 30)) // dip back to 30 resets the dt30 clock
-        s.observe(q(145, 39))
-        s.observe(q(146, 40)) // dt30 = 5s from the dip, not 16s
-        assertFalse(s.eligible); assertEquals("FAST_DT30", s.ineligibleReason)
-    }
-    @Test fun jumpThrough40AndBlueIsFastNoBuy() {
-        val s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(590, 25))
-        // One-second jump 25 -> 65 crosses 40 and the blue line (39.3):
-        // dt30 = 1s, fast, never bought despite being above blue.
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(591, 65)))
-        assertFalse(s.eligible); assertEquals("FAST_DT30", s.ineligibleReason)
-    }
-    @Test fun minuteGateBoundaries() {
-        // Hit-40 at 10.0 min left (sec300): floor 10, gated, never bought.
-        var s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(294, 30)); s.observe(q(299, 39))
-        s.observe(q(300, 40)); assertFalse(s.eligible)
-        assertEquals("MINUTE_GATE", s.ineligibleReason)
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(360, 60)))
-        // Hit-40 at 7.0 min left (sec480): floor 7, gated.
-        s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(474, 30)); s.observe(q(479, 39))
-        s.observe(q(480, 40)); assertFalse(s.eligible)
-        assertEquals("MINUTE_GATE", s.ineligibleReason)
-        // Hit-40 at 0.98 min left (sec841): floor 0, gated.
-        s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(831, 30)); s.observe(q(840, 39))
-        s.observe(q(841, 40)); assertFalse(s.eligible)
-        assertEquals("MINUTE_GATE", s.ineligibleReason)
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(842, 95)))
-    }
-    @Test fun eligibleMinutesAndCutoff() {
-        // 9.999 min left (sec301), slow: eligible.
-        var s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(295, 30)); s.observe(q(300, 39))
-        s.observe(q(301, 40)); assertTrue(s.eligible)
-        // 6.999 min left (sec481), slow: eligible.
-        s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(475, 30)); s.observe(q(480, 39))
-        s.observe(q(481, 40)); assertTrue(s.eligible)
-        // Exactly 1.0 min left (sec840): minute eligible but past the
-        // 796 cutoff, so flat never buys (no purple).
-        s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(830, 30)); s.observe(q(839, 39))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(840, 40)))
-        assertTrue(s.eligible)
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(850, 95)))
-    }
-    @Test fun classificationPureBoundaries() {
-        // close start hour 17 ET (eligible); ml in ms.
-        assertEquals("FAST_DT30", KalshiSlowBulkStrategy.ineligibleReason(5_000L, 570_000L, close))
-        assertNull(KalshiSlowBulkStrategy.ineligibleReason(5_001L, 570_000L, close))
-        assertEquals("MINUTE_GATE", KalshiSlowBulkStrategy.ineligibleReason(10_000L, 600_000L, close)) // ml=10.0
-        assertNull(KalshiSlowBulkStrategy.ineligibleReason(10_000L, 599_999L, close)) // ml=9.999
-        assertEquals("MINUTE_GATE", KalshiSlowBulkStrategy.ineligibleReason(10_000L, 420_000L, close)) // ml=7.0
-        assertNull(KalshiSlowBulkStrategy.ineligibleReason(10_000L, 419_999L, close)) // ml=6.999
-        assertNull(KalshiSlowBulkStrategy.ineligibleReason(10_000L, 60_000L, close)) // ml=1.0
-        assertEquals("MINUTE_GATE", KalshiSlowBulkStrategy.ineligibleReason(10_000L, 59_999L, close)) // ml=0.999
-        // Hour gate: start 11:00 ET gated, start 12:00 ET eligible.
-        val badClose = Instant.parse("2026-12-05T16:15:00Z").toEpochMilli()
-        val okClose = Instant.parse("2026-12-05T17:15:00Z").toEpochMilli()
-        assertEquals(11, KalshiSlowBulkStrategy.marketStartHourET(badClose))
-        assertEquals(12, KalshiSlowBulkStrategy.marketStartHourET(okClose))
-        assertEquals("HOUR_GATE", KalshiSlowBulkStrategy.ineligibleReason(10_000L, 570_000L, badClose))
-        assertNull(KalshiSlowBulkStrategy.ineligibleReason(10_000L, 570_000L, okClose))
-    }
-    @Test fun alreadyAboveBlueAtClassificationBuysImmediately() {
-        val s = state()
-        s.observe(q(0, 50)); s.observe(q(10, 20)); s.observe(q(680, 30))
-        // Ask 38 at sec689 is already above the blue line (~34.6) but
-        // below 40; cross-40 to 41 at sec690 (dt30=10s, 3.5min left,
-        // eligible) buys immediately with no fresh blue cross.
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(689, 38)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.BUY, s.observe(q(690, 41)))
-        assertTrue(s.eligible)
-        assertEquals(KalshiSlowBulkLines.buyLine(690), s.lastTrigger)
-    }
-    @Test fun blueCrossNoLimitHighFill() {
-        val s = eligible()
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(359, 49)))
-        // Ask jumps 49 -> 95 through blue 50.3: BUY, no limit, trigger
-        // is the line (sizing ref line+2), fill wherever ask is.
-        assertEquals(KalshiSlowBulkStrategy.Signal.BUY, s.observe(q(360, 95)))
-        assertEquals(BigDecimal("50.30"), s.lastTrigger)
-    }
-    @Test fun redLineSellAndFloor() {
-        val s = holding()
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(420, 30))) // red 18.88
-        assertEquals(KalshiSlowBulkStrategy.Signal.SELL, s.observe(q(421, 10)))
-        assertEquals("SLOWBULK_LINE_SELL", s.lastSellReason)
-        assertEquals(KalshiSlowBulkLines.sellLine(421) - BigDecimal(3), s.sellFloor())
-    }
-    @Test fun cutoff796HoldingHoldsToSettlement() {
-        val s = holding()
-        // Trigger just before cutoff: red 22.23 at sec795, floor 19.23.
-        assertEquals(KalshiSlowBulkStrategy.Signal.SELL, s.observe(q(795, 22)))
-        assertEquals(BigDecimal("19.23"), s.sellFloor())
-        // At/after 796 no sell retry fires (no purple): hold.
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(796, 10)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(850, 10)))
-        assertFalse(s.sellDue(BigDecimal(10), close - 50_000L))
-    }
-    @Test fun cutoff796FlatNeverBuys() {
-        val s = eligible()
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(795, 10)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(796, 95)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(850, 95)))
-    }
-    @Test fun unlimitedRepeats() {
-        val s = eligible()
-        var buys = 0
-        for (sec in 700..724) {
-            val line = KalshiSlowBulkLines.buyLine(sec)
-            // Dip below blue, cross up through it, sell below red.
-            assertEquals(KalshiSlowBulkStrategy.Signal.NONE,
-                s.observe(q(sec, line - BigDecimal.ONE)))
-            assertEquals(KalshiSlowBulkStrategy.Signal.BUY,
-                s.observe(q(sec, line + BigDecimal.ONE)))
-            buys++; s.onBuyFilled(line + BigDecimal.ONE)
-            assertEquals(KalshiSlowBulkStrategy.Signal.SELL,
-                s.observe(q(sec, KalshiSlowBulkLines.sellLine(sec) - BigDecimal.ONE)))
-            s.onSold()
-            assertFalse(s.holding)
-        }
-        assertEquals(25, buys) // no cap: every repeat re-arms
-    }
-    @Test fun noFillRequiresFreshCross() {
-        val s = eligible()
-        s.observe(q(359, 49))
-        assertEquals(KalshiSlowBulkStrategy.Signal.BUY, s.observe(q(360, 51)))
-        s.onBuyNoFill(BigDecimal(51))
-        // Sitting above the line does not re-buy; fresh cross required.
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(361, 60)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(362, 49)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.BUY, s.observe(q(363, 60)))
-    }
-    @Test fun noSideMirror() {
-        val s = state()
-        s.observe(qNo(0, 50)); s.observe(qNo(10, 20))
+        s.observe(qNo(0, 50)); s.observe(qNo(10, 9))
         assertEquals("NO", s.side)
-        s.observe(qNo(324, 30)); s.observe(qNo(329, 39)); s.observe(qNo(330, 40))
-        assertTrue(s.eligible)
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(qNo(359, 49)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.BUY, s.observe(qNo(360, 51)))
-        s.onBuyFilled(BigDecimal(51))
-        assertEquals(KalshiSlowBulkStrategy.Signal.SELL, s.observe(qNo(421, 10)))
+        // YES later hitting 10 does not switch the lock: NO ask is
+        // 91c then, which crossed 30 before the window -> ineligible.
+        assertEquals(NONE, s.observe(q(20, 10)))
+        assertEquals("NO", s.side); assertFalse(s.eligible)
+        assertEquals("CROSSED_30_BEFORE_5MIN", s.ineligibleReason)
     }
-    @Test fun serverSeededClassification() {
-        // Takeover verdict ineligible: never buys even on a blue cross.
-        var s = state(); s.seedSide("YES"); s.seedClassification(false, "FAST_DT30")
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(359, 49)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(360, 60)))
-        // Takeover verdict eligible: blue cross buys without phone hit-40.
+    @Test fun crossed30Before5MinIneligibleNeverBuys() {
+        val s = locked()
+        assertEquals(NONE, s.observe(q(300, 29))) // 10 min left, under 30
+        assertFalse(s.classified)
+        assertEquals(NONE, s.observe(q(599, 30))) // 5:01 left, reaches 30
+        assertTrue(s.classified); assertFalse(s.eligible)
+        assertEquals("CROSSED_30_BEFORE_5MIN", s.ineligibleReason)
+        assertEquals(open + 599_000L, s.hit40AtMs)
+        // Drops back under 30 in the window: still never buys.
+        assertEquals(NONE, s.observe(q(650, 20)))
+        assertEquals(NONE, s.observe(q(800, 5)))
+        assertFalse(s.ordered)
+    }
+    @Test fun buyOnceInWindowAskUnder30() {
+        val s = locked()
+        assertEquals(NONE, s.observe(q(599, 29))) // before window: no buy
+        // Exactly 5:00 left (sec600), ask 29 <30: BUY once at 30c.
+        assertEquals(BUY, s.observe(q(600, 29)))
+        assertEquals(BigDecimal(30), s.lastTrigger)
+        assertTrue(s.classified); assertTrue(s.eligible)
+        assertFalse(s.ordered) // signal alone is not an order
+        // Latched: no repeat signal while awaiting the order outcome.
+        assertEquals(NONE, s.observe(q(601, 20)))
+        assertEquals(NONE, s.observe(q(700, 5)))
+    }
+    @Test fun askAtOrAbove30InWindowNoBuyThatQuote() {
+        val s = locked()
+        s.observe(q(599, 29))
+        // Exactly 30c at 5:00 left is in the window, not before it:
+        // no buy on this quote, and not ineligible.
+        assertEquals(NONE, s.observe(q(600, 30)))
+        assertFalse(s.classified)
+        assertEquals(NONE, s.observe(q(601, 45)))
+        // Back under 30 in the window: the resting buy still places.
+        assertEquals(BUY, s.observe(q(602, 29)))
+    }
+    @Test fun lockInsideWindowBuysImmediately() {
+        val s = state()
+        s.observe(q(0, 50)); s.observe(q(650, 40))
+        // First hit-10 at sec660 (4 min left), ask 10 <30: BUY now.
+        assertEquals(BUY, s.observe(q(660, 10)))
+        assertEquals("YES", s.side)
+    }
+    @Test fun noBuyAtOrAfterClose() {
+        val s = locked()
+        s.observe(q(599, 29))
+        assertEquals(NONE, s.observe(q(900, 20))) // 0 min left
+        assertEquals(NONE, s.observe(q(901, 20)))
+    }
+    @Test fun restingThenFillHoldsNeverSells() {
+        val s = locked()
+        assertEquals(BUY, s.observe(q(600, 25)))
+        s.onOrderResting(partiallyFilled = false)
+        assertTrue(s.ordered); assertTrue(s.resting); assertFalse(s.holding)
+        assertEquals(NONE, s.observe(q(700, 90))) // resting: no signal
+        s.onBuyFilled(BigDecimal(30))
+        assertTrue(s.holding); assertTrue(s.everBought); assertFalse(s.resting)
+        // Crash to 1c: never sells, holds to settlement.
+        assertEquals(NONE, s.observe(q(800, 1)))
+        assertFalse(s.sellDue(BigDecimal(1), close - 60_000L))
+        assertNull(s.sellReason(BigDecimal(1), close - 60_000L))
+    }
+    @Test fun partialRestingIsHoldingPending() {
+        val s = locked()
+        assertEquals(BUY, s.observe(q(600, 25)))
+        s.onOrderResting(partiallyFilled = true)
+        assertTrue(s.ordered); assertTrue(s.resting); assertTrue(s.holding)
+        assertEquals(NONE, s.observe(q(700, 5)))
+    }
+    @Test fun zeroFillStandsDownNoRepeat() {
+        val s = locked()
+        assertEquals(BUY, s.observe(q(600, 25)))
+        s.onBuyNoFill(BigDecimal(25))
+        assertTrue(s.ordered); assertFalse(s.resting)
+        assertEquals(NONE, s.observe(q(610, 20)))
+        assertEquals(NONE, s.observe(q(800, 5)))
+    }
+    @Test fun skippedSignalCanRetryInWindow() {
+        val s = locked()
+        assertEquals(BUY, s.observe(q(600, 25)))
+        s.onBuySkipped() // definite no-order skip (budget/gate)
+        assertFalse(s.ordered)
+        assertEquals(BUY, s.observe(q(601, 24)))
+    }
+    @Test fun onSoldDoesNotRearm() {
+        val s = locked()
+        assertEquals(BUY, s.observe(q(600, 25)))
+        s.onBuyFilled(BigDecimal(30)); s.onSold()
+        assertFalse(s.holding); assertTrue(s.ordered)
+        assertEquals(NONE, s.observe(q(700, 10)))
+    }
+    @Test fun serverSeededVerdicts() {
+        // Server ineligible verdict: never buys.
+        var s = state(); s.seedSide("YES")
+        s.seedClassification(false, "CROSSED_30_BEFORE_5MIN")
+        assertEquals(NONE, s.observe(q(650, 20)))
+        // Server eligible seed does not block the window BUY, and a
+        // later ineligible verdict (crossed 30 before window) wins.
         s = state(); s.seedSide("YES"); s.seedClassification(true)
-        assertEquals(KalshiSlowBulkStrategy.Signal.NONE, s.observe(q(359, 49)))
-        assertEquals(KalshiSlowBulkStrategy.Signal.BUY, s.observe(q(360, 51)))
+        assertEquals(NONE, s.observe(q(300, 35))) // crossed before window
+        assertFalse(s.eligible)
+        assertEquals(NONE, s.observe(q(650, 20)))
+        s = state(); s.seedSide("YES"); s.seedClassification(true)
+        assertEquals(BUY, s.observe(q(650, 20)))
     }
-    @Test fun linesParityAndChecksum() {
-        assertEquals(900, KalshiSlowBulkLines.BUY_UNITS.size)
-        assertEquals(900, KalshiSlowBulkLines.SELL_UNITS.size)
-        assertEquals(796, KalshiSlowBulkLines.CROSS_SECOND)
-        // Parity: embedded table hashes to the pinned checksum the JS
-        // server must also produce from the same JSON values.
-        assertEquals(KalshiSlowBulkLines.CHECKSUM_SHA256, KalshiSlowBulkLines.checksum())
-        assertEquals("d9667a707c1f8b49331de4c368f92745d622434f3d5a8fea021bc6a2ab68a533",
-            KalshiSlowBulkLines.CHECKSUM_SHA256)
-        assertEquals(BigDecimal("57.05"), KalshiSlowBulkLines.buyLine(0))
-        assertEquals(BigDecimal("41.30"), KalshiSlowBulkLines.sellLine(0))
-        assertEquals(BigDecimal("71.55"), KalshiSlowBulkLines.buyLine(796))
-        assertEquals(BigDecimal("71.55"), KalshiSlowBulkLines.sellLine(796))
-        for (sec in 0..899) {
-            assertTrue(KalshiSlowBulkLines.BUY_UNITS[sec] >= KalshiSlowBulkLines.SELL_UNITS[sec])
-            assertTrue(KalshiSlowBulkLines.BUY_UNITS[sec] <= 9000) // line table cap 90c (unused at/after cutoff)
-            if (sec >= 796) assertEquals(KalshiSlowBulkLines.BUY_UNITS[sec],
-                KalshiSlowBulkLines.SELL_UNITS[sec])
-        }
+    @Test fun noSideMirrorBuys() {
+        val s = state()
+        s.observe(qNo(0, 50)); s.observe(qNo(10, 10))
+        assertEquals("NO", s.side)
+        assertEquals(NONE, s.observe(qNo(599, 29)))
+        assertEquals(BUY, s.observe(qNo(600, 29)))
+        val rule = s.rule()!!
+        assertEquals(95, rule.id); assertTrue(rule.mirrored); assertEquals("NO", rule.side)
     }
-    @Test fun sizingFromBuyLinePlus2NeverRoundsUp() {
-        assertEquals(1, KalshiSlowBulkStrategy.contractsFor(100L, BigDecimal("50.30")))
-        assertEquals(0, KalshiSlowBulkStrategy.contractsFor(52L, BigDecimal("50.30"))) // too small: no trade
-        assertEquals(53L, KalshiSlowBulkStrategy.minStakeForLine(BigDecimal("50.30")))
-        assertEquals(1, KalshiSlowBulkStrategy.contractsFor(25L, BigDecimal("22.35")))
-        assertEquals(160, KalshiSlowBulkStrategy.contractsFor(100_000L, BigDecimal("22.35"))) // app cap
-        assertEquals(0, KalshiSlowBulkStrategy.contractsFor(0L, BigDecimal("40")))
-    }
-    @Test fun stakeVersionAndRetryPacing() {
-        assertEquals(170L, KalshiSlowBulkStrategy.stake(8500, 2))
-        assertEquals(14720L, KalshiSlowBulkStrategy.stake(10_000_000, 10)) // 92c x 160 cap
+    @Test fun sizingStakeCapAndContracts() {
+        // Stake: percent floored, capped at $250.
+        assertEquals(300L, KalshiSlowBulkStrategy.stake(6000, 5)) // $60 at 5%
+        assertEquals(25000L, KalshiSlowBulkStrategy.stake(10_000_000, 10)) // $250 cap
+        assertEquals(25000L, KalshiSlowBulkStrategy.stake(500_000, 5)) // exactly $250
+        assertEquals(24999L, KalshiSlowBulkStrategy.stake(499_999, 5)) // floored
         assertEquals(20L, KalshiSlowBulkStrategy.stake(1000, 2))
-        assertEquals(25L, KalshiSlowBulkStrategy.MIN_BUDGET_CENTS)
-        assertEquals(0L, KalshiSlowBulkStrategy.stake(0, 2))
-        assertEquals("btc-slowbulk-minutes-hours-nopurple-v15", KalshiSlowBulkStrategy.VERSION)
-        assertFalse(KalshiSlowBulkStrategy.sellRetryDue(10_000L, 9_999L))
-        assertTrue(KalshiSlowBulkStrategy.sellRetryDue(10_000L, 10_000L))
+        assertEquals(0L, KalshiSlowBulkStrategy.stake(0, 5))
+        assertEquals(5, KalshiSlowBulkStrategy.DEFAULT_PERCENT)
+        assertEquals(listOf(1, 2, 5, 10), KalshiSlowBulkStrategy.PERCENTS)
+        assertEquals(30L, KalshiSlowBulkStrategy.MIN_BUDGET_CENTS)
+        // Contracts: floor(stake/30c), cap 833, line ignored.
+        assertEquals(10, KalshiSlowBulkStrategy.contractsFor(300L, BigDecimal(30)))
+        assertEquals(1, KalshiSlowBulkStrategy.contractsFor(30L, BigDecimal("99")))
+        assertEquals(0, KalshiSlowBulkStrategy.contractsFor(29L, BigDecimal(30))) // too small: no trade
+        assertEquals(833, KalshiSlowBulkStrategy.contractsFor(25000L, BigDecimal(30)))
+        assertEquals(833, KalshiSlowBulkStrategy.contractsFor(1_000_000L, BigDecimal(30)))
+        assertEquals(30L, KalshiSlowBulkStrategy.minStakeForLine(BigDecimal("50.30")))
+    }
+    @Test fun versionAndRuleId() {
+        assertEquals("btc-maker30-hit10-5min-v16", KalshiSlowBulkStrategy.VERSION)
+        assertEquals(95, KalshiSlowBulkStrategy.RULE_ID)
+        assertEquals(833, KalshiSlowBulkStrategy.MAX_CONTRACTS)
     }
     @Test fun alertHelpers() {
         val t = KalshiSlowBulkStrategy.NoTradeAlertTimer(0L)

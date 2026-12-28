@@ -1,6 +1,6 @@
 "use strict";
 const test=require("node:test"),a=require("node:assert/strict");
-const {executionLimit,orderPayload,conservativeBudget,confirmedIOC,reconcileFills}=require("../lib/kalshi-pattern-execution");
+const {executionLimit,orderPayload,conservativeBudget,confirmedIOC,confirmedResting,reconcileFills}=require("../lib/kalshi-pattern-execution");
 const base={ticker:"KXSOL15M-TEST",count:"3.00",limit:"0.2300",clientId:"client-test-001",exchangeIndex:2};
 test("all four V2 directions; exits are reduce-only IOC",()=>{
  for(const [side,action,book,price] of [["YES","BUY","bid","0.2300"],["NO","BUY","ask","0.7700"],["YES","SELL","ask","0.2300"],["NO","SELL","bid","0.7700"]]){
@@ -104,4 +104,39 @@ test("live 2026-12-19 INVALID_PRICE: limits snap to Kalshi tick (0.1c tails, who
  // Valid tail prices unchanged.
  a.equal(orderPayload({...base,side:"NO",action:"BUY",limit:"0.0990"}).price,"0.9010");
  a.equal(orderPayload({...base,side:"YES",action:"BUY",limit:"0.0570"}).price,"0.0570");
+});
+
+test("resting maker payload: GTC post-only expiration, YES 0.30 bid / NO 0.70 ask",()=>{
+ const exp=1767225600;
+ const yes=orderPayload({ticker:"KXBTC15M-TEST",side:"YES",action:"BUY",count:"833.00",
+   limit:"0.3000",clientId:"client-test-001",exchangeIndex:0,resting:true,expirationTimeSec:exp});
+ a.deepEqual(yes,{ticker:"KXBTC15M-TEST",client_order_id:"client-test-001",side:"bid",
+   count:"833.00",price:"0.3000",time_in_force:"good_till_canceled",post_only:true,
+   expiration_time:exp,self_trade_prevention_type:"taker_at_cross",
+   cancel_order_on_pause:true,reduce_only:false,exchange_index:0});
+ const no=orderPayload({ticker:"KXBTC15M-TEST",side:"NO",action:"BUY",count:"10.00",
+   limit:"0.3000",clientId:"client-test-001",exchangeIndex:0,resting:true,expirationTimeSec:exp});
+ a.equal(no.side,"ask");a.equal(no.price,"0.7000");a.equal(no.post_only,true);
+ // IOC default unchanged: no post_only/expiration fields.
+ const ioc=orderPayload({...base,side:"YES",action:"BUY"});
+ a.equal(ioc.time_in_force,"immediate_or_cancel");
+ a.equal("post_only"in ioc,false);a.equal("expiration_time"in ioc,false);
+ // Resting sell / missing expiration are never authorized.
+ a.throws(()=>orderPayload({...base,side:"YES",action:"SELL",resting:true,expirationTimeSec:exp}));
+ a.throws(()=>orderPayload({...base,side:"YES",action:"BUY",resting:true}));
+});
+
+test("confirmedResting: partial/zero fill with remaining, rejects inconsistency",()=>{
+ const order=orderPayload({ticker:"KXBTC15M-TEST",side:"YES",action:"BUY",count:"10.00",
+   limit:"0.3000",clientId:"client-test-001",exchangeIndex:0,resting:true,expirationTimeSec:1767225600});
+ a.deepEqual(confirmedResting({order:{order_id:"o-1",client_order_id:"client-test-001",
+   fill_count:"0.00",remaining_count:"10.00",status:"resting"}},order),
+  {orderId:"o-1",clientId:"client-test-001",filled:"0.00",remaining:"10.00",
+   requested:"10.00",resting:true,status:"resting"});
+ a.equal(confirmedResting({order_id:"o-1",client_order_id:"client-test-001",
+   fill_count:"10.00",remaining_count:"0.00",status:"executed"},order).resting,false);
+ a.throws(()=>confirmedResting({order_id:"o-1",client_order_id:"client-test-001",
+   fill_count:"3.00",remaining_count:"6.00",status:"resting"},order),/ORDER_STATUS_UNCERTAIN/);
+ a.throws(()=>confirmedResting({order_id:"o-1",client_order_id:"client-test-001",
+   fill_count:"0.00",remaining_count:"10.00",status:"pending"},order),/ORDER_STATUS_UNCERTAIN/);
 });
