@@ -115,6 +115,7 @@ test("stake cap: wager 25000 -> 833 contracts; wager bounds definite",async()=>{
 test("old version and repeat mode rejected definite",()=>{
   assert.throws(()=>arm({strategyVersion:"btc-slowbulk-minutes-hours-nopurple-v15"}),/FAST_ARM_VERSION/);
   assert.throws(()=>arm({mode:"repeat"}),/FAST_ARM_PARAMS/);
+  assert.equal(arm({mode:"slowbulk"}).a.mode,"initial"); // 1062 phone alias
 });
 
 test("seeded crossed30Before: born idle, never fires",()=>{

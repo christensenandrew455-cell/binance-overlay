@@ -8,7 +8,11 @@ import java.time.Instant
  * rate-limited stream waits the full 60s cooldown before reconnecting —
  * reconnecting at 8s into a sealed 429 just earns another 429. */
 internal fun streamRetryDelayMs(failure:String?,backoffMs:Long):Long=
-    if(KalshiApiErrors.isRateLimitedMessage(failure))60_000L
+    // Definite arm rejection (live 2026-12-28 1062: mode mismatch
+    // 409 FAST_ARM_INVALID looped every 1-2s): never retry-storm a
+    // definite rejection; 60s floor, stand-down after 3 (below).
+    if(failure=="STREAM_HTTP_409_FAST_ARM_INVALID")60_000L
+    else if(KalshiApiErrors.isRateLimitedMessage(failure))60_000L
     // Wifi/DNS outage (live 2026-12-21 20:38-20:53): 8s cap churned
     // stream start/end + arm-blocked spam for 15 minutes while the
     // server traded autonomously. Back off to 60s; a healthy stream
@@ -327,6 +331,8 @@ internal class KalshiPatternLiveWorker(
                 }
                 "STREAM_HTTP_409_FAST_ARM_INVALID","STREAM_HTTP_409_FAST_ENTRY_DISABLED",
                 "STREAM_HTTP_409_PATTERN_NOT_MATCHED"->{
+                    if(failure=="STREAM_HTTP_409_FAST_ARM_INVALID")
+                        sbMarkets[m.ticker]?.let{it.rejectedAttempts++}
                     ledger.patternNoFill(m.ticker,failure)
                     fastArms.remove(m.exchangeIndex);fundedShards.remove(m.exchangeIndex)
                     if(failure=="STREAM_HTTP_409_FAST_ENTRY_DISABLED"||failure=="STREAM_HTTP_409_PATTERN_NOT_MATCHED"){
@@ -487,7 +493,7 @@ internal class KalshiPatternLiveWorker(
             (serverTakeover||watchMarket)&&eligible.singleOrNull()?.ticker!=armSuppressedTicker&&
             entryAllowed(eligible.single().ticker)&&desiredBudget(eligible.single().ticker)>0L&&ledger.dailyCutoffReason()==null&&
             (gateSb?.claimed==true||ledger.canClaimFastMarket(eligible.single().ticker))&&
-            now>=rearmNotBeforeMs){
+            (gateSb?.rejectedAttempts?:0)<3&&now>=rearmNotBeforeMs){
             rearmNotBeforeMs=now+15_000L
             ledger.log("SLOWBULK_FAST_REARM_ROTATE","market=${eligible.single().ticker} unarmed stream rotating to arm server trigger")
             drainQueuedQuotes(liveStream!!)
@@ -736,7 +742,7 @@ internal class KalshiPatternLiveWorker(
         val side=sb.state.side
         val arm=org.json.JSONObject().put("anchorCents",anchor).put("wagerCents",budget)
             .put("percent",ledger.selectedPercent()).put("cycle",armedCycle)
-            .put("mode","slowbulk").put("autoSell",false).put("autoRepeat",false)
+            .put("mode","initial").put("autoSell",false).put("autoRepeat",false)
             .put("strategyVersion",KalshiSlowBulkStrategy.VERSION)
             .put("linesChecksum",KalshiSlowBulkLines.CHECKSUM_SHA256)
             .put("crossSecond",KalshiSlowBulkLines.CROSS_SECOND)

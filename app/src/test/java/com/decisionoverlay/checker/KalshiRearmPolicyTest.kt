@@ -202,6 +202,7 @@ class KalshiRearmPolicyTest {
         assertEquals(60_000L,streamRetryDelayMs("STREAM_DISCONNECTED",60_000L))
         assertEquals(1_000L,streamRetryDelayMs("STREAM_DISCONNECTED",1_000L))
         assertEquals(60_000L,streamRetryDelayMs("HTTP_429_KALSHI_RATE_LIMITED",1_000L))
+        assertEquals(60_000L,streamRetryDelayMs("STREAM_HTTP_409_FAST_ARM_INVALID",1_000L))
         // Closed-market review does not block the next market; same
         // market and pre-close review still block; global gate blocks.
         assertFalse(reviewBlocksEntry("KXBTC15M-A",1000L,"KXBTC15M-B",1000L))
