@@ -12,12 +12,12 @@ async function call(body,token){
   await handler(req,res);
   return{status,payload};
 }
-test("capabilities advertise maker-30 version (old phone START stands down)",async()=>{
+test("capabilities advertise leave-10 version (old phone START stands down)",async()=>{
   const r=await call({action:"capabilities"});
   assert.equal(r.status,200);
   assert.equal(r.payload.patternScheduleVersion,dz.VERSION);
   assert.equal(r.payload.patternManagedCycleVersion,dz.VERSION);
-  assert.equal(r.payload.patternScheduleVersion,"btc-maker30-hit10-5min-v16");
+  assert.equal(r.payload.patternScheduleVersion,"btc-leave10-hit10-150s-hold-v17");
   assert.notEqual(r.payload.patternScheduleVersion,
     "btc-slowbulk-minutes-hours-nopurple-v15");
 });
@@ -30,7 +30,7 @@ test("old-version pattern_buy refused definite, no order path",async()=>{
     strategyVersion:"btc-slowbulk-minutes-hours-nopurple-v15"},token);
   assert.equal(old.status,409);assert.equal(old.payload.error,"PATTERN_NOT_MATCHED_RULE");
   // New rule id but missing version also refused.
-  const noVer=await call({action:"pattern_buy",ruleId:dz.RULE_ID,markUnits:3000,cycle:1,percent:5},token);
+  const noVer=await call({action:"pattern_buy",ruleId:dz.RULE_ID,markUnits:1430,cycle:1,percent:5},token);
   assert.equal(noVer.status,409);
   // STOP disarm accepted for the session.
   const stop=await call({action:"pattern_disarm"},token);

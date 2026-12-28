@@ -434,7 +434,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     data class PatternSample(val quote:KalshiPatternCatalog.Quote,val proof:String,val close:Instant)
     data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String,
         val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?,
-        // Maker-30 resting order: quantity still unfilled on the book.
+        // Legacy resting order: quantity still unfilled on the book.
         // remaining>0 = order resting (filled may be 0 or partial);
         // remaining==0 = order done (fully filled or zero-filled).
         val remaining:BigDecimal=BigDecimal.ZERO)
@@ -504,8 +504,8 @@ internal class KalshiPhoneApi(private val context: Context) {
 
     fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Int,anchor:Long,wager:Long,mode:String="initial",dt30Ms:Long=-1L,hit40AtMs:Long=0L):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
-        // markUnits = maker price in hundredths of a cent (3000 = 30c
-        // resting maker buy, once per market, hold to settlement).
+        // markUnits = entry ask in hundredths of a cent (leave
+        // crossing landing price, once per market, hold).
         // mode initial; classification seed carries hit-10 evidence.
         return patternReceipt(callSerial(JSONObject().put("action","pattern_buy")
             .put("hitPrior",hitPrior.proof).put("hit",hit.proof)

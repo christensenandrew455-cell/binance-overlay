@@ -9,7 +9,7 @@ class KalshiPhoneApiTest {
         // client version and build (CI run number) on every payload.
         val payload = stampClientVersion(
             org.json.JSONObject().put("action", "capabilities"), 1053L)
-        assertEquals("btc-maker30-hit10-5min-v16",
+        assertEquals("btc-leave10-hit10-150s-hold-v17",
             payload.getString("strategyVersion"))
         assertEquals(CLIENT_VERSION, payload.getString("clientVersion"))
         assertEquals("1.4.0", CLIENT_VERSION)
@@ -77,8 +77,8 @@ class KalshiPhoneApiTest {
         // Andrew's cases: $10 at 2% = 20c stake, too low; $50 at 2% = $1, fine.
         assertTrue(isBalanceTooLow(true, KalshiSlowBulkStrategy.stake(1000L, 2)))
         assertFalse(isBalanceTooLow(true, KalshiSlowBulkStrategy.stake(5000L, 2)))
-        assertTrue(isBalanceTooLow(true, 29L))
-        assertFalse(isBalanceTooLow(true, 30L)) // 1 contract at the 30c maker buy
+        assertTrue(isBalanceTooLow(true, 10L))
+        assertFalse(isBalanceTooLow(true, 11L)) // 1 contract just above 10c
         assertFalse(isBalanceTooLow(false, 0L))
         assertFalse(isBalanceTooLow(false, 20L))
     }
@@ -100,7 +100,7 @@ class KalshiPhoneApiTest {
             "{\"yes_bid_dollars\":\"0.41\",\"yes_ask_dollars\":\"0.40\"}")))
     }
 
-    @Test fun restingReceiptRemainingParsed() {
+    @Test fun receiptRemainingParsed() {
         val tok="x".repeat(48)
         fun receipt(filled:String,extra:String)=parsePatternReceipt(org.json.JSONObject(
             "{\"receipt\":{\"orderId\":\"ord-1\",\"filled\":\"$filled\"$extra},\"token\":\"$tok\"}"))

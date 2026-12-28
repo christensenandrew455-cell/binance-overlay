@@ -148,12 +148,11 @@ internal fun settlementRetryDelayMs(failures:Int):Long=when{
 internal fun balanceTooLowAlert(active:Boolean,exposure:Boolean,entryAllowed:Boolean,stakeCents:Long):Boolean=
     active&&!exposure&&entryAllowed&&stakeCents<KalshiSlowBulkStrategy.MIN_BUDGET_CENTS
 
-/** Maker-30 stream gating (Andrew 2026-12-27): the server must watch
- * from market start to catch the hit-10 lock and any cross of 30c
- * before the last 5 minutes, so the stream runs for every market
+/** Leave-10 stream gating (Andrew 2026-12-27): the server must watch
+ * from market start to catch the hit-10 lock and the leave
+ * crossing in the last 150 seconds, so the stream runs always
  * that can still trade (unclassified, locked, resting) and while
- * exposure/pending/review needs it. Ineligible markets (crossed 30c
- * before 5 min left) and done markets (ordered, nothing resting)
+ * exposure/pending/review needs it. Done markets (ordered)
  * are not watched. While a maker order rests the stream MUST stay
  * open: closing it disarms the server arm and cancels the order. */
 internal fun streamWanted(serverTakeover:Boolean,exposure:Boolean,pending:Boolean,
@@ -161,11 +160,11 @@ internal fun streamWanted(serverTakeover:Boolean,exposure:Boolean,pending:Boolea
     if(ineligibleClassified&&!exposure&&!pending&&!review)false
     else serverTakeover||exposure||pending||review||watchMarket
 
-/** Maker-30 arm block: only an ineligible verdict, a placed order
+/** Leave-10 arm block: only an ineligible verdict, a placed order
  * (holding/resting/ordered), or 3+ definite rejections block arming.
  * Unclassified and locked markets arm so the server watches from
  * market start. */
-internal fun maker30ArmBlocked(classified:Boolean,eligible:Boolean,holding:Boolean,
+internal fun leave10ArmBlocked(classified:Boolean,eligible:Boolean,holding:Boolean,
     ordered:Boolean,rejectedAttempts:Int):Boolean=
     (classified&&!eligible)||holding||ordered||rejectedAttempts>=3
 
@@ -384,7 +383,7 @@ internal class KalshiPatternLiveWorker(
     @Synchronized private fun maintainLiveStream(now:Long){
         drainFastEvents()
         if(liveStream==null||!liveStreamArmed)streamOffDeadlineMs=0L
-        // Maker-30: no sell arm, no repeat arm, ever. Fills hold to
+        // Leave-10: no sell arm, no repeat arm, ever. Fills hold to
         // settlement; a resting order stays on this stream until it
         // fills or the market closes (closing cancels it server-side).
         // Stop revokes this stream's new-order authority. Keep the durable
@@ -410,7 +409,7 @@ internal class KalshiPatternLiveWorker(
         if(rearmPendingTicker!=null&&liveStream!=null&&!liveStreamArmed&&
             !KalshiPhoneApi.inRateLimitCooldown()&&position==null&&pendingEntry==null&&pendingExit==null&&
             eligible.singleOrNull()?.ticker==rearmPendingTicker&&rearmPendingTicker!=armSuppressedTicker&&
-            now>=rearmNotBeforeMs&&(serverTakeover||exposure()||sbMarkets[rearmPendingTicker]?.state?.let{!maker30ArmBlocked(it.classified,it.eligible,it.holding,it.ordered,0)}==true)){
+            now>=rearmNotBeforeMs&&(serverTakeover||exposure()||sbMarkets[rearmPendingTicker]?.state?.let{!leave10ArmBlocked(it.classified,it.eligible,it.holding,it.ordered,0)}==true)){
             val ticker=rearmPendingTicker;rearmPendingTicker=null
             ledger.log("SLOWBULK_FAST_REARM_ROTATE","market=$ticker rotating stream to re-arm server trigger")
             drainQueuedQuotes(liveStream!!)
@@ -439,8 +438,8 @@ internal class KalshiPatternLiveWorker(
             return
         }
         if(!active()&&!exposure())return
-        // Maker-30: server stream ON from market start (it must catch
-        // hit-10 and any 30c cross before the last 5 minutes) and
+        // Leave-10: server stream ON from market start (it must catch
+        // hit-10 and the leave crossing in the last 150s) and
         // while an order rests/holds. OFF only for ineligible or done
         // markets. Phone-watch poll is only a fallback/probe now.
         // Adaptive takeover (Andrew 2026-12-20): phone quotes stale/no
@@ -703,10 +702,10 @@ internal class KalshiPatternLiveWorker(
             if(c.isNull("dt30Ms"))null else c.optLong("dt30Ms"),
             c.optLong("hit40AtMs",0L))
     }
-    /** Pre-arm the server-side maker-30 trigger for this stream.
+    /** Pre-arm the server-side leave-10 trigger for this stream.
      * Unclassified and locked markets arm too: the server must watch
-     * from market start to catch hit-10 and any 30c cross before the
-     * last 5 minutes. Blocked only when ineligible, holding/ordered
+     * from market start to catch hit-10 and the leave crossing.
+     * Blocked only when holding/ordered
      * (once per market), or 3+ definite rejections. autoSell and
      * autoRepeat are false: no sell, no repeat, hold to settlement.
      * Size is the phone's pinned percent stake (capped $250). */
@@ -720,7 +719,7 @@ internal class KalshiPatternLiveWorker(
             val lockedMarket=sbMarkets[m.ticker]?.state?.let{it.side!=null&&!(it.classified&&!it.eligible)}==true
             if(reason.startsWith("CLAIM_BLOCKED")&&lockedMarket)plainNotify("arm-blocked:${m.ticker}",
                 "Server trigger not armed",
-                "Maker-30 setup market but the buy trigger could not arm — an old market's settlement/accounting is stuck. Check the app.")
+                "Leave-10 setup market but the buy trigger could not arm — an old market's settlement/accounting is stuck. Check the app.")
             return null}
         if(m.ticker==armSuppressedTicker)return blocked("ARM_SUPPRESSED")
         if(!entryAllowed(m.ticker)||position!=null||pendingEntry!=null||pendingExit!=null)
@@ -730,7 +729,7 @@ internal class KalshiPatternLiveWorker(
         val budget=desiredBudget(m.ticker);val anchor=ledger.status().anchor
         if(budget<=0L||anchor<=0L)return blocked("BUDGET_NOT_READY budget=$budget")
         val sb=sbMarkets.getOrPut(m.ticker){Sb(m)}
-        if(maker30ArmBlocked(sb.state.classified,sb.state.eligible,sb.state.holding,sb.state.ordered,sb.rejectedAttempts))
+        if(leave10ArmBlocked(sb.state.classified,sb.state.eligible,sb.state.holding,sb.state.ordered,sb.rejectedAttempts))
             return blocked("INELIGIBLE_OR_ORDERED reason=${sb.state.ineligibleReason} holding=${sb.state.holding} ordered=${sb.state.ordered} resting=${sb.state.resting} rejected=${sb.rejectedAttempts}; once per market, never re-armed")
         if(!sb.claimed){
             if(!ledger.claimFastMarket(m.ticker))
@@ -752,10 +751,10 @@ internal class KalshiPatternLiveWorker(
             arm.put("hitPrior",sb.hitPrior!!.proof).put("hit",sb.hit!!.proof)
         else if(side!=null&&sb.hitAtMs>0L)
             arm.put("phoneSeed",org.json.JSONObject().put("side",side).put("hitAtMs",sb.hitAtMs))
-        ledger.log("SLOWBULK_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} classified=${sb.state.classified} eligible=${sb.state.eligible} hit10AtMs=${sb.state.hit20AtMs} stakeCents=$budget maker30 resting buy in last 5min if ask<30c, hold to settlement")
+        ledger.log("SLOWBULK_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} classified=${sb.state.classified} eligible=${sb.state.eligible} hit10AtMs=${sb.state.hit20AtMs} stakeCents=$budget leave10 buy on leave crossing in last 150s at ask, hold to settlement")
         return arm
     }
-    /** Maker-30 never sells: fills hold to settlement. No sell arm
+    /** Leave-10 never sells: fills hold to settlement. No sell arm
      * is ever built (autoSell=false on the buy arm too). Kept as a
      * stub so the stream-open path shape is unchanged. */
     private fun buildSellArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?=null
@@ -773,7 +772,7 @@ internal class KalshiPatternLiveWorker(
         ledger.log("SLOWBULK_ZERO_FILL_RECHECK","order=${receipt.orderId} first=0 recheck=${second?.quantity}")
         return second
     }
-    /** Maker-30 resting receipt (remaining>0, filled 0 or partial):
+    /** Leave-10 resting receipt (remaining>0, filled 0 or partial):
      * record the order, mark ordered/resting, and hold to settlement.
      * No zero-fill verify, no re-arm, no sell: later fills are
      * reconciled wholesale at settlement (patternFinishManaged), and
@@ -788,8 +787,8 @@ internal class KalshiPatternLiveWorker(
         if(receipt.filled.signum()>0)noteFill()
         exitOwnerTicker=null;armSuppressedTicker=m.ticker
         sb.state.seedSide(side);sb.state.onOrderResting(receipt.filled.signum()>0)
-        ledger.pendingAccounting("MAKER30_RESTING_HOLD_TO_SETTLEMENT")
-        ledger.log("MAKER30_RESTING","market=${m.ticker} side=$side order=${receipt.orderId} filled=${receipt.filled} remaining=${receipt.remaining} resting maker buy 30c; no sell, no repeat, hold to settlement")
+        ledger.pendingAccounting("LEAVE10_RESTING_HOLD_TO_SETTLEMENT")
+        ledger.log("LEAVE10_RESTING","market=${m.ticker} side=$side order=${receipt.orderId} filled=${receipt.filled} remaining=${receipt.remaining} legacy resting receipt; no sell, no repeat, hold to settlement")
     }
     /** Adopt a real open position whose buy receipt frame was lost
      * (live 2026-12-20 14:30: server buy filled, phone closed the armed
@@ -921,7 +920,7 @@ internal class KalshiPatternLiveWorker(
                         // market, stand down. No repeat, no re-arm.
                         sb.state.onBuyNoFill(sb.watchAsk);armSuppressedTicker=ticker
                         if(sb.totalBought.signum()==0){ledger.slowBulkNoFill(ticker);sb.claimed=false}
-                        ledger.log("MAKER30_ZERO_FILL_STANDDOWN","market=$ticker order=${receipt.orderId} filled=0 remaining=0; no repeat buy this market")
+                        ledger.log("LEAVE10_ZERO_FILL_STANDDOWN","market=$ticker order=${receipt.orderId} filled=0 remaining=0; no repeat buy this market")
                         return
                     }
                     ledger.slowBulkFastOutcome(ticker,side)
@@ -1006,7 +1005,7 @@ internal class KalshiPatternLiveWorker(
                 val reason=e.optString("reason")
                 liveStreamArmed=false;armedTicker=null
                 sbMarkets[ticker]?.armNoOrder=true
-                // Server classified ineligible (crossed 30c before 5min): adopt the
+                // Server classified ineligible: adopt the
                 // verdict, never buy or re-arm this market, server stops
                 // watching it (stream gating closes the stream).
                 sbMarkets[ticker]?.state?.let{seedClassificationFrame(it,e)}
@@ -1088,7 +1087,7 @@ internal class KalshiPatternLiveWorker(
                     val timing=result.optJSONObject("timing")
                     if(receipt.filled.signum()>0)noteFill()
                     ledger.log("SLOWBULK_FAST_SELL","market=$ticker side=${e.optString("side")} reason=$reason attempt=$sellArmedAttempt order=${receipt.orderId} filled=${receipt.filled} sellLineUnits=${result.optInt("sellLineUnits")} askUnits=${result.optInt("askUnits")} bidUnits=${result.optInt("bidUnits")} floorUnits=${result.optInt("floorUnits")} limitUnits=${result.optInt("limitUnits")} triggerToOrderMs=${timing?.optLong("triggerToOrderMs")} orderRoundTripMs=${timing?.optLong("orderRoundTripMs")}")
-                    // Maker-30 never sells; a sell frame should not
+                    // Leave-10 never sells; a sell frame should not
                     // arrive. Account it if it does, never re-arm.
                     ledger.patternExitPending(ticker,reason)
                     ledger.patternReceiptRecorded(ticker,receipt,exit=true)
@@ -1232,7 +1231,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("SLOWBULK_HIT20","market=${m.ticker} side=${sb.state.side} ask=${sample.quote.ask(sb.state.side!!)} hit10 lock (log name kept)")
         }
         if(!wasClassified&&sb.state.classified){
-            // Classification: ineligible (crossed 30c before 5 min
+            // Classification: ineligible (legacy verdict
             // left, never bought) or eligible BUY signal in window.
             val minLeftMs=m.close.toEpochMilli()-sample.quote.observedAt.toEpochMilli()
             ledger.log("SLOWBULK_CLASSIFIED","market=${m.ticker} side=${sb.state.side} eligible=${sb.state.eligible} reason=${sb.state.ineligibleReason} hit10AtMs=${sb.state.hit20AtMs} minutesLeft=${minLeftMs/60000.0} ask=${sample.quote.ask(sb.state.side!!)} source=${if(sample.proof=="PHONE_WATCH")"phone-watch" else "server-stream"}")
@@ -1247,9 +1246,9 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private fun sbBuy(m:KalshiPhoneApi.PatternMarket,sb:Sb,prior:KalshiPhoneApi.PatternSample?,entry:KalshiPhoneApi.PatternSample){
-        // Maker-30 BUY signal: locked side, ask<30c, 5-0 min left,
-        // never crossed 30c before the window. Once per market. The
-        // server arm normally places the resting 30c order; this is
+        // Leave-10 BUY signal: locked side left back up through
+        // 10c with <=150s left. Once per market. The server arm
+        // normally places the IOC buy at the ask; this is
         // the phone fallback. Definite no-order skips clear the
         // signal latch so a later quote in the window can retry.
         if(sb.unknownOrder){ // stood-down market: never buy over a possible hidden fill
@@ -1316,10 +1315,10 @@ internal class KalshiPatternLiveWorker(
         }
         val budget=desiredBudget(m.ticker);val anchor=ledger.status().anchor
         if(budget<=0L||anchor<=0L){sb.state.onBuySkipped();logThrottled("sbbuy-skip:${m.ticker}:BUDGET","SLOWBULK_SKIP","market=${m.ticker} reason=BUDGET_NOT_READY");missed("buy",m.ticker,"BUDGET_NOT_READY");return}
-        // Stake too small for one contract at 30c: do not trade,
+        // Stake too small for one contract at the ask: do not trade,
         // never round up.
         if(KalshiSlowBulkStrategy.contractsFor(budget,sb.state.lastTrigger)==0){
-            skip("STAKE_TOO_SMALL_FOR_LINE stakeCents=$budget makerPrice=${sb.state.lastTrigger} minStakeCents=${KalshiSlowBulkStrategy.minStakeForLine(sb.state.lastTrigger)}");return}
+            skip("STAKE_TOO_SMALL_FOR_LINE stakeCents=$budget ask=${sb.state.lastTrigger} minStakeCents=${KalshiSlowBulkStrategy.minStakeForLine(sb.state.lastTrigger)}");return}
         if(!sb.claimed){
             if(!ledger.claimPattern(m.ticker,rule)){skip("CLAIM_BLOCKED unresolved=${ledger.hasUnresolvedPattern()}");return}
             sb.claimed=true
@@ -1360,7 +1359,7 @@ internal class KalshiPatternLiveWorker(
                 // no repeat, no re-arm (once per market).
                 sb.state.onBuyNoFill(entry.quote.ask(rule.side));armSuppressedTicker=m.ticker;missed("buy",m.ticker,"FILLED_0")
                 if(sb.totalBought.signum()==0){ledger.slowBulkNoFill(m.ticker);sb.claimed=false}
-                ledger.log("MAKER30_ZERO_FILL_STANDDOWN","market=${m.ticker} order=${receipt.orderId} filled=0 remaining=0; no repeat buy this market")
+                ledger.log("LEAVE10_ZERO_FILL_STANDDOWN","market=${m.ticker} order=${receipt.orderId} filled=0 remaining=0; no repeat buy this market")
                 return
             }
             ledger.slowBulkFastOutcome(m.ticker,rule.side)
@@ -1585,7 +1584,7 @@ internal class KalshiPatternLiveWorker(
         // Exits are line-based; the actual fill price moves nothing.
         sbMarkets[e.market.ticker]?.state?.onBuyFilled()
         pendingEntry=null
-        // Maker-30: hold to settlement, no sell arm, no rotation
+        // Leave-10: hold to settlement, no sell arm, no rotation
         // (rotating would close the stream for nothing).
         nextExitPoll=0L
         wager=null
@@ -1625,7 +1624,7 @@ internal class KalshiPatternLiveWorker(
             sb?.state?.onSold(sb.prev?.quote?.ask(p.rule.side));sb?.pendingSell=null;sb?.attempt=0
             position=null;balanceRefreshNeeded=true;lastBalanceAttempt=now;lastFundingCheck=now
             if(exitOwnerTicker==p.market.ticker)exitOwnerTicker=null
-            ledger.log("SLOWBULK_FLAT","market=${p.market.ticker} eligible=${sb?.state?.eligible} maker-30 once per market, no repeat buy")
+            ledger.log("SLOWBULK_FLAT","market=${p.market.ticker} eligible=${sb?.state?.eligible} leave-10 once per market, no repeat buy")
             if(pendingEntry!=null||queuedEntry!=null){
                 sb?.state?.onBuyFilled(null,KalshiServerClock.nowMs())
             }
@@ -1633,7 +1632,7 @@ internal class KalshiPatternLiveWorker(
             if(pendingEntry!=null||queuedEntry!=null)force("SLOWBULK_PARTIAL_SELL_WITH_BUYBACK market=${p.market.ticker} remaining=$remaining")
             ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
             nextExitPoll=if(f.quantity.signum()>0)0L else KalshiServerClock.nowMs()+exitPollMs
-            // Maker-30 never sells; no sell re-arm for any remainder.
+            // Leave-10 never sells; no sell re-arm for any remainder.
         }
     }
     private fun recoverAccounting(now:Long){
@@ -2008,7 +2007,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("NO_TRADES_ALERT","reason=$reason")
             runCatching{noTradeAlert(reason)}
         }
-        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget(m?.ticker)} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} maker30Window=${m?.close?.minusSeconds(300)}..${m?.close} feed=${feedLabel(liveStream?.closed==false,if(lastPhonePollOkMs==0L)Long.MAX_VALUE else now-lastPhonePollOkMs,serverTakeover)} mode=ADAPTIVE takeover=$serverTakeover pollFailures=$phonePollFailures")
+        ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget(m?.ticker)} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} leave10Window=${m?.close?.minusSeconds(300)}..${m?.close} feed=${feedLabel(liveStream?.closed==false,if(lastPhonePollOkMs==0L)Long.MAX_VALUE else now-lastPhonePollOkMs,serverTakeover)} mode=ADAPTIVE takeover=$serverTakeover pollFailures=$phonePollFailures")
     }
     private fun auditQuote(now:Long){
         if(!auditHours(now)||exposure()||now-lastAuditQuote<15000L)return
@@ -2029,7 +2028,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","MAKER-30 BTC only; first side ask hits 10c locks; locked ask reaching 30c before 5min left = ineligible, never bought; in 5-0min left with ask<30c place ONE resting maker buy at exactly 30c, hold fill to settlement, no sell/stop/repeat; percent=${ledger.selectedPercent()}% per buy pinned per market, stake capped $250, contracts=floor(stake/30c) max 833, never rounded up; server stream watches from market start and stays open while resting; -10%/+25% daily cutoffs; version=${KalshiSlowBulkStrategy.VERSION}")
+        ledger.log("PATTERN_LIVE","LEAVE-10 BTC only; first side ask hits 10c locks; buy once when it leaves back up through 10c with <=150s left at current ask (IOC limit 99c, no max price), hold to settlement, no sell/stop/repeat; percent=${ledger.selectedPercent()}% per buy pinned per market, stake capped $304, contracts=floor(stake/ask), never rounded up; server stream watches from market start; -10%/+25% daily cutoffs; version=${KalshiSlowBulkStrategy.VERSION}")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace

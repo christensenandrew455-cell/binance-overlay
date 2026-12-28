@@ -5,35 +5,33 @@ import java.time.Instant
 import java.time.ZoneId
 
 /**
- * Andrew's maker-30 method (approved 2026-12-27): BTC 15m only.
- * First side whose ask hits <=10c locks (cross from >10c). If the
- * locked side's ask reaches >=30c before 5 minutes are left, the
- * market is ineligible and never bought. Otherwise, in the last
- * 5 minutes (5-0 min left), while the locked ask is still <30c,
- * place ONE resting maker buy at exactly 30c and hold any fill to
- * settlement. No floor, no speed filter, no stop, no sell, once per
- * market. Stake = percent of balance floored, capped at $250/buy;
- * contracts = floor(stake/30c), capped at 833 (= $250 at 30c).
- * Ask triggers both sides; the order itself rests at 30c.
+ * Andrew's leave-10 method (approved 2026-12-28): BTC 15m only.
+ * First side whose ask hits <=10c locks (cross from >10c). Buy ONCE
+ * when that side leaves back up through 10c (prev ask <=10c, now
+ * >10c) with <=150 seconds left, at the current ask (taker IOC
+ * limit 99c server-side, no max buy price), hold to settlement.
+ * No stop, no trailing stop, no sell, once per market. Stake =
+ * percent of balance floored, capped at $304/buy; contracts =
+ * floor(stake/ask), never rounded up.
  */
 internal object KalshiSlowBulkStrategy {
-    const val VERSION = "btc-maker30-hit10-5min-v16"
+    const val VERSION = "btc-leave10-hit10-150s-hold-v17"
     // Ledger rule id kept at 95 so unresolved rows/exposure from the
     // previous build still reconcile under the same rule; VERSION is
     // the strategy gate the server checks.
     const val RULE_ID = 95
     const val MONITOR_MS = 250L
-    // Smallest stake that buys 1 contract at the 30c maker price.
+    // Smallest stake that can buy 1 contract just above 10c.
     // A stake below that must not trade (never rounded up).
-    const val MIN_BUDGET_CENTS = 30L
-    const val MAX_CONTRACTS = 833 // $250 stake cap / 30c, floored
-    const val MAX_STAKE_CENTS = 25_000L // $250 per buy cap (Andrew)
+    const val MIN_BUDGET_CENTS = 11L
+    const val MAX_CONTRACTS = 10_000
+    const val MAX_STAKE_CENTS = 30_400L // $304 per buy cap (Andrew)
     val PERCENTS = listOf(1, 2, 5, 10)
     const val DEFAULT_PERCENT = 5
     val coins = setOf("BTC")
     private val HIT = BigDecimal(10)
-    val MAKER_PRICE = BigDecimal(30)
-    const val WINDOW_MS = 300_000L // buy window: 5-0 min left
+    val LIMIT_PRICE = BigDecimal(99)
+    const val WINDOW_MS = 150_000L // buy window: 150-0s left
     private val zone = ZoneId.of("America/New_York")
     fun day(now: Instant = Instant.now()) = now.atZone(zone).toLocalDate().toString()
     fun percentStake(balance: Long, percent: Int = DEFAULT_PERCENT): Long {
@@ -45,8 +43,8 @@ internal object KalshiSlowBulkStrategy {
         return (cents / 100L * percent + (cents % 100L) * percent / 100L)
             .coerceAtMost(MAX_STAKE_CENTS)
     }
-    /** Exactly percent of balance floored, capped at $250. If that is
-     * below MIN_BUDGET_CENTS (1 contract at 30c) the stake cannot
+    /** Exactly percent of balance floored, capped at $304. If that is
+     * below MIN_BUDGET_CENTS (1 contract just above 10c) the stake cannot
      * trade: Andrew's rule is it should not trade at all, not bump up.
      * START logs STAKE_TOO_SMALL so this is never silent. */
     fun stake(balance: Long, percent: Int = DEFAULT_PERCENT): Long =
@@ -63,16 +61,16 @@ internal object KalshiSlowBulkStrategy {
         }
     }
 
-    /** Contracts for the one maker buy: floor(stake/30c), capped at
-     * 833, never rounded up. [buyLine] is kept for signature
-     * compatibility and ignored: the trigger/order price is always
-     * exactly 30c. A stake under 30c returns 0 = do not trade. */
+    /** Contracts for the one buy: floor(stake/ask), never rounded
+     * up. Stake too small for 1 contract at the ask returns 0. */
     fun contractsFor(stakeCents: Long, buyLine: BigDecimal): Int {
-        if (stakeCents < MIN_BUDGET_CENTS) return 0
-        return (stakeCents / MIN_BUDGET_CENTS).toInt().coerceIn(0, MAX_CONTRACTS)
+        if (stakeCents < MIN_BUDGET_CENTS || buyLine <= BigDecimal.ZERO) return 0
+        return (BigDecimal(stakeCents).divide(buyLine, 0, java.math.RoundingMode.FLOOR))
+            .toInt().coerceIn(0, MAX_CONTRACTS)
     }
-    /** Smallest stake (whole cents) that buys >= 1 contract: 30c. */
-    fun minStakeForLine(buyLine: BigDecimal): Long = MIN_BUDGET_CENTS
+    /** Smallest stake (whole cents) that buys >= 1 contract at ask. */
+    fun minStakeForLine(buyLine: BigDecimal): Long =
+        buyLine.setScale(0, java.math.RoundingMode.CEILING).toLong().coerceAtLeast(MIN_BUDGET_CENTS)
 
     /** Second into the 15-min market for a quote time, 0..899.
      * Kept for logging/trace helpers; no time-of-market gate uses it. */
@@ -128,10 +126,10 @@ internal object KalshiSlowBulkStrategy {
         connectivityBlocked -> "Connection lost / trade under review — server trading autonomously if armed"
         rejected > 0 -> "Setups seen but orders were rejected"
         errors > 0 -> "Errors are blocking trades"
-        else -> "No maker-30 setup seen (no side hit 10c and stayed under 30c into the last 5 minutes)"
+        else -> "No leave-10 setup seen (no side hit 10c then left back up through 10c in the last 150 seconds)"
     }
 
-    // Legacy sell pacing helpers: maker-30 never sells, but the worker's
+    // Legacy sell pacing helpers: leave-10 never sells, but the worker's
     // (now unreachable) sell-fallback code still references them.
     const val SELL_RETRY_MS = 250L
     const val MAX_SELL_ATTEMPTS = 1000
@@ -147,23 +145,21 @@ internal object KalshiSlowBulkStrategy {
         var side: String? = null; private set
         var holding: Boolean = false; private set
         var everBought: Boolean = false; private set
-        /** The one maker order for this market has been placed
-         * (resting, filled, or definitively zero-filled). Once per
+        /** The one buy order for this market has been placed
+         * (filled or definitively zero-filled). Once per
          * market: never orders again. A BUY *signal* alone does not
          * set this; see awaitingFill/onBuySkipped. */
         var ordered: Boolean = false; private set
-        /** Resting maker order live with quantity still unfilled.
-         * The stream must stay open while this is true: closing it
-         * disarms the server arm and cancels the resting order. */
+        /** Legacy resting flag (leave-10 IOC never rests). */
         var resting: Boolean = false; private set
         var classified: Boolean = false; private set
         var eligible: Boolean = false; private set
         var ineligibleReason: String? = null; private set
         var dt30Ms: Long? = null; private set
         var hit20AtMs: Long = 0L; private set // hit-10 time (legacy field name)
-        var hit40AtMs: Long = 0L; private set // crossed-30 time (legacy field name)
-        // Trigger/order price of the BUY signal: always exactly 30c.
-        var lastTrigger: BigDecimal = MAKER_PRICE; private set
+        var hit40AtMs: Long = 0L; private set // leave/order time (legacy field name)
+        // Entry ask of the BUY signal (the leave landing price).
+        var lastTrigger: BigDecimal = BigDecimal(10); private set
         var lastSellLine: BigDecimal? = null; private set
         var lastSellReason: String? = null; private set
         var fillPrice: BigDecimal? = null; private set
@@ -172,11 +168,8 @@ internal object KalshiSlowBulkStrategy {
         private var awaitingFill = false
 
         fun seedSide(s: String) { if (side == null && (s == "YES" || s == "NO")) side = s }
-        /** Server classification verdict (takeover/autonomous arm, or a
-         * fill proves eligibility). An ineligible verdict (crossed 30c
-         * before the window) overrides an earlier eligible seed while
-         * no order is placed; an eligible seed never overrides an
-         * ineligible verdict. */
+        /** Server classification verdict (takeover/autonomous arm, or
+         * a fill proves eligibility). */
         fun seedClassification(eligibleVerdict: Boolean, reason: String? = null,
                                dt30: Long? = null, hit40At: Long = 0L) {
             if (ordered || holding) return
@@ -191,58 +184,42 @@ internal object KalshiSlowBulkStrategy {
             if (hit40At > 0L) hit40AtMs = hit40At
         }
         fun noteSellReason(reason: String?) { if (!reason.isNullOrBlank()) lastSellReason = reason }
-        /** Maker-30 never sells: fills hold to settlement. */
+        /** Leave-10 never sells: fills hold to settlement. */
         fun sellDue(ask: BigDecimal, atEpochMs: Long): Boolean = false
         fun sellReason(ask: BigDecimal, atEpochMs: Long): String? = null
         fun sellFloor(): BigDecimal = BigDecimal.ONE
 
-        private fun markIneligible(at: Long) {
-            classified = true; eligible = false
-            ineligibleReason = "CROSSED_30_BEFORE_5MIN"
-            if (hit40AtMs == 0L) hit40AtMs = at
-        }
-
         fun observe(q: KalshiPatternCatalog.Quote): Signal {
             val at = q.observedAt.toEpochMilli()
             val askYes = q.ask("YES"); val askNo = q.ask("NO")
-            val s = side
+            val py = prevAskYes; val pn = prevAskNo
+            prevAskYes = askYes; prevAskNo = askNo
+            var s = side
             if (s == null) {
-                val py = prevAskYes; val pn = prevAskNo
-                prevAskYes = askYes; prevAskNo = askNo
                 // First side to hit 10c locks (cross from >10c, ask<100).
                 if (py != null && py > HIT && py < BigDecimal(100) && askYes <= HIT) {
                     side = "YES"; hit20AtMs = at
                 } else if (pn != null && pn > HIT && pn < BigDecimal(100) && askNo <= HIT) {
                     side = "NO"; hit20AtMs = at
                 } else return Signal.NONE
-                // Locked on this quote at ask <=10c (<30c): fall through
-                // so a lock inside the 5-0 window signals BUY at once.
-            } else {
-                prevAskYes = askYes; prevAskNo = askNo
+                s = side
+                return Signal.NONE // locked at <=10c; leave needs a later quote
             }
             if (ordered || holding || awaitingFill) return Signal.NONE
-            if (classified && !eligible) return Signal.NONE // ineligible: never buy
-            val ask = q.ask(side!!)
+            if (classified && !eligible) return Signal.NONE
+            val ask = q.ask(s!!)
+            val prevAsk = if (s == "YES") py else pn
             val msLeft = closeEpochMs - at
-            if (msLeft > WINDOW_MS) {
-                // Before 5 min left: reaching 30c kills the market.
-                if (ask >= MAKER_PRICE) markIneligible(at)
-                return Signal.NONE
-            }
-            if (msLeft <= 0L) return Signal.NONE // market closed
-            // 5-0 min left, locked, never crossed 30c before the
-            // window, ask still <30c: place the resting maker 30c buy,
-            // once. Ask >=30c in the window: no buy on this quote.
-            if (ask > BigDecimal.ZERO && ask < MAKER_PRICE) {
-                awaitingFill = true; lastTrigger = MAKER_PRICE
-                classified = true; eligible = true
+            if (msLeft > WINDOW_MS || msLeft <= 0L) return Signal.NONE
+            // Leave crossing in the last 150s: prev <=10c, now >10c.
+            if (prevAsk != null && prevAsk > BigDecimal.ZERO && prevAsk <= HIT && ask > HIT && ask < BigDecimal(100)) {
+                awaitingFill = true; lastTrigger = ask
+                classified = true; eligible = true; hit40AtMs = at
                 return Signal.BUY
             }
             return Signal.NONE
         }
-        /** Resting maker order placed with quantity still unfilled
-         * (filled may be 0 or partial). Holding-pending: no re-order,
-         * no sell, fills settle via settlement accounting. */
+        /** Legacy resting receipt handler (IOC never rests). */
         fun onOrderResting(partiallyFilled: Boolean = false) {
             ordered = true; resting = true; awaitingFill = false
             classified = true; eligible = true; ineligibleReason = null
@@ -260,9 +237,8 @@ internal object KalshiSlowBulkStrategy {
         fun onBuyNoFill(currentAsk: BigDecimal? = null) {
             ordered = true; resting = false; awaitingFill = false
         }
-        /** BUY signal definitively did not become an order (budget,
-         * entry gate, unsigned phone-watch quote): clear the signal
-         * latch so a later quote in the window can signal again. */
+        /** BUY signal definitively did not become an order: clear
+         * the latch so a later leave crossing can signal again. */
         fun onBuySkipped() { if (!ordered && !holding) awaitingFill = false }
         fun onSold(currentAsk: BigDecimal? = null) {
             // Never sells by design; if a legacy/external exit ever

@@ -1,8 +1,8 @@
 "use strict";
 // Build 1048 wifi-loss tests (live 2026-12-21 20:38-20:53: wifi died,
 // server takeover armed, phone DNS failed, review blocked entries,
-// false balance-too-low alert, 8s stream churn). Maker-30 update:
-// one resting buy per market, no sells/repeats chain.
+// false balance-too-low alert, 8s stream churn). Leave-10 update:
+// one buy per market, no sells/repeats chain.
 const test=require("node:test"),assert=require("node:assert/strict");
 const {serializeFastArm,serializeSellArm,rolloverFastArm}=require("../lib/kalshi-autonomous");
 const disarmLib=require("../lib/kalshi-disarm");
@@ -31,13 +31,8 @@ test("buy arm serializes lock seed for autonomous chain, round-trips",()=>{
     seed:{side:body.side,hitAtMs:body.hitAtMs,crossed30Before:body.crossed30Before},
     mode:body.mode,strategyVersion:body.strategyVersion,kalshi:async()=>{}});
   assert.equal(arm2.side,"YES");assert.equal(arm2.idleReason,null);
-  // Fired arm (resting order placed) never chains a second buy.
+  // Fired arm (buy attempted) never chains a second buy.
   arm.fired=true;assert.equal(serializeFastArm(arm),null);
-  // Ineligible/idle arm never chains.
-  const idle=new DeadZoneFastArm({claim,anchorCents:6000,wagerCents:300,percent:5,cycle:1,
-    seed:{...clsSeed,crossed30Before:true},
-    strategyVersion:dz.VERSION,now:()=>close-60000,kalshi:async()=>{}});
-  assert.equal(serializeFastArm(idle),null);
   // Unlocked arm chains fresh (server detects hit10 itself).
   const fresh=new DeadZoneFastArm({claim,anchorCents:6000,wagerCents:300,percent:5,cycle:1,
     strategyVersion:dz.VERSION,now:()=>close-60000,kalshi:async()=>{}});
@@ -54,15 +49,15 @@ test("no sell/repeat chain: serializeSellArm always null, repeat mode dead",()=>
     now:()=>close-60000,kalshi:async()=>{}}),/FAST_ARM_PARAMS/);
 });
 
-test("rollover arm is fresh cycle 1 maker-30, rejects bad stake",()=>{
+test("rollover arm is fresh cycle 1 leave-10, rejects bad stake",()=>{
   const body=rolloverFastArm({anchorCents:6000,wagerCents:300,percent:5});
   assert.equal(body.cycle,1);assert.equal(body.mode,"initial");
   assert.equal(body.strategyVersion,dz.VERSION);
   assert.equal(body.autoSell,false);assert.equal(body.autoRepeat,false);
-  assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:29,percent:5}),null);
-  assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:25001,percent:5}),null);
+  assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:10,percent:5}),null);
+  assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:30401,percent:5}),null);
   assert.equal(rolloverFastArm({anchorCents:0,wagerCents:300,percent:5}),null);
-  assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:25000,percent:5}).wagerCents,25000);
+  assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:30400,percent:5}).wagerCents,30400);
 });
 
 test("STOP disarm registry is session-scoped",()=>{

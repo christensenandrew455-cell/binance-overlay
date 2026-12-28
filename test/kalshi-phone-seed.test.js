@@ -9,26 +9,22 @@ function arm(seed){return new DeadZoneFastArm({claim,anchorCents:6000,wagerCents
 const q=(ask,sec)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,observedAt:open+sec*1000,
  streamId:"s",streamSeq:sec,yesBid:ask-100,yesAsk:ask});
 
-test("phoneSeed locked side: server watches crossed-30 and window",()=>{
+test("phoneSeed locked side: server watches locked side for leave",()=>{
  const a=arm({side:"YES",phoneSeed:true,hitAtMs:open+241000});
- assert.equal(a.observe(q(2000,500)),null);
- assert.equal(a.observe(q(2900,599)),null);
- const attempt=a.observe(q(2500,600)); // window, ask<30: place resting
+ assert.equal(a.observe(q(900,500)),null); // watching, still under
+ assert.equal(a.observe(q(2000,600)),null); // leave too early
+ assert.equal(a.observe(q(900,749)),null);
+ const attempt=a.observe(q(1430,751)); // leave in last 150s
  assert.ok(attempt);assert.equal(attempt.rule.side,"YES");
- assert.equal(a.observe(q(2500,601)),null); // once
+ assert.equal(a.observe(q(900,752)),null);
+ assert.equal(a.observe(q(1500,753)),null); // once
 });
 
-test("phoneSeed crossed 30 before window observed server-side: idle",()=>{
+test("phoneSeed never leaves back up: no buy",()=>{
  const a=arm({side:"YES",phoneSeed:true,hitAtMs:open+241000});
- assert.equal(a.observe(q(3100,500)),null);
- assert.equal(a.idleReason,"MAKER30_INELIGIBLE_CROSSED30_BEFORE_WINDOW");
- assert.equal(a.observe(q(2000,600)),null);
-});
-
-test("phoneSeed crossed30Before flag: born idle",()=>{
- const a=arm({side:"YES",phoneSeed:true,hitAtMs:open+241000,crossed30Before:true});
- assert.equal(a.eligible,false);
- assert.equal(a.observe(q(2000,600)),null);
+ assert.equal(a.observe(q(900,800)),null);
+ assert.equal(a.observe(q(500,899)),null);
+ assert.equal(a.fired,false);
 });
 
 test("phoneSeed stale hit / no hit time rejected",()=>{
@@ -43,5 +39,5 @@ test("signed hit seed validated: hit10 cross required",()=>{
  assert.throws(()=>arm({side:"YES",hitPrior:q(2100,240),hit:q(2000,241)}),/FAST_ARM_SEED/);
  const ok=arm({side:"YES",hitPrior:q(1500,240),hit:q(1000,241)});
  assert.equal(ok.hitAtMs,open+241000);
- assert.ok(ok.observe(q(2500,600)));
+ assert.equal(ok.observe(q(900,749)),null);assert.ok(ok.observe(q(1430,751)));
 });

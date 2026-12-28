@@ -204,7 +204,7 @@ class KalshiPhoneTradingService : Service() {
                         ledger.log("WAKE_LOCK","CPU monitoring lock acquired")
                         if(stopped.get())return@Thread
                         foreground(TradingNotifications.activeNotification(this))
-                        ledger.log("WORKER","Maker-30 BTC worker started; percent=${ledger.selectedPercent()}% per trade; ET daily cutoffs")
+                        ledger.log("WORKER","Leave-10 BTC worker started; percent=${ledger.selectedPercent()}% per trade; ET daily cutoffs")
                         beginRuntime()
                         val liveWorker=KalshiPatternLiveWorker(api,ledger,{stopped.get()},
                             {reason->TradingNotifications.showPositionWarning(this,reason)},

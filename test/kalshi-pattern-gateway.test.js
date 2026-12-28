@@ -4,16 +4,16 @@ const {matchesEvidence}=require("../lib/kalshi-pattern-schedule");
 const {enter,exit,fills,bookSample,exitBookSample,liveBookSample,
   submitResting,cancelResting,verifyOrder}=require("../lib/kalshi-pattern-gateway");
 const {RULE_ID}=require("../lib/kalshi-deadzone");
-const closeTime="2026-12-02T20:15:00Z",close=Date.parse(closeTime),entryAt=close-299000;
+const closeTime="2026-12-02T20:15:00Z",close=Date.parse(closeTime),entryAt=close-149000;
 const ticker="KXBTC15M-TEST";
-// Maker-30 YES: hit10 cross, entry in window (4:59 left) ask 25c.
+// Leave-10 YES: hit10 cross, prior 9c, entry leaves to 14.3c at 149s left.
 const hitPrior={ticker,closeTime,exchangeIndex:2,observedAt:close-660000,yesBid:1400,yesAsk:1500};
 const hit={ticker,closeTime,exchangeIndex:2,observedAt:close-659000,yesBid:900,yesAsk:1000};
-const prior={ticker,closeTime,exchangeIndex:2,observedAt:close-301000,yesBid:1900,yesAsk:2000};
-const entry={ticker,closeTime,exchangeIndex:2,observedAt:entryAt,yesBid:2400,yesAsk:2500};
+const prior={ticker,closeTime,exchangeIndex:2,observedAt:close-150000,yesBid:800,yesAsk:900};
+const entry={ticker,closeTime,exchangeIndex:2,observedAt:entryAt,yesBid:1330,yesAsk:1430};
 const funds=async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:100000});
 function fake(){
- const writes=[];let positions=[],fillRows=[],nextFill="0.00";
+ const writes=[];let positions=[],fillRows=[],nextFill=null;
  return {writes,setNextFill:q=>{nextFill=q;},setPositions:p=>{positions=p;},setFills:f=>{fillRows=f;},
   async kalshi(method,path,body){
    if(method==="GET"&&path.startsWith("/portfolio/positions"))return {market_positions:positions,cursor:""};
@@ -22,15 +22,15 @@ function fake(){
    if(method==="DELETE"&&path.startsWith("/portfolio/events/orders/")){writes.push([method,path]);return {};}
    if(method==="POST"&&path==="/portfolio/events/orders"){
     writes.push(body);
-    const requested=Number(body.count),filled=Number(nextFill);
+    const requested=Number(body.count),filled=nextFill===null?requested:Number(nextFill);
     return {order_id:"order-000"+writes.length,client_order_id:body.client_order_id,
-      fill_count:nextFill,remaining_count:(requested-filled).toFixed(2),status:"resting"};
+      fill_count:filled.toFixed(2),remaining_count:"0.00",status:"executed"};
    }
    throw Error("unexpected path "+method+" "+path);
   }};
 }
 const base={marketFunds:funds,hitPrior,hit,prior,entry,id:RULE_ID,mirrored:false,
-  markUnits:3000,cycle:1,percent:5,anchorCents:6000,wagerCents:300,now:()=>entryAt+1000};
+  markUnits:1430,cycle:1,percent:5,anchorCents:6000,wagerCents:300,now:()=>entryAt+1000};
 
 test("signed evidence: exact time, direction, same coin, no mirrored assumption",()=>{
  const p={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:6900,yesAsk:7100};
@@ -44,51 +44,48 @@ test("signed evidence: exact time, direction, same coin, no mirrored assumption"
  assert.equal(bookSample({yes_dollars:[["0.55","1.00"]],no_dollars:[["0.46","1.00"]]}),null);
 });
 
-test("enter places resting GTC post-only buy exactly 30c, receipt remaining",async()=>{
+test("enter places IOC limit-99c buy at ask, filled receipt",async()=>{
  const f=fake();
  const p=await enter({...base,kalshi:f.kalshi});
  assert.equal(f.writes.length,1);
  const order=f.writes[0];
- assert.equal(order.side,"bid");assert.equal(order.price,"0.3000");
- assert.equal(order.count,"10.00"); // floor(300/30)
- assert.equal(order.time_in_force,"good_till_canceled");
- assert.equal(order.post_only,true);
- assert.equal(order.expiration_time,Math.floor(close/1000));
+ assert.equal(order.side,"bid");assert.equal(order.price,"0.9900");
+ assert.equal(order.count,"20.00"); // floor(300/14.3)
+ assert.equal(order.time_in_force,"immediate_or_cancel");
+ assert.equal(order.post_only,undefined);
  assert.equal(order.reduce_only,false);
- assert.equal(p.limitUnits,3000);assert.equal(p.resting,true);
- assert.equal(p.receipt.filled,"0.00");assert.equal(p.receipt.remaining,"10.00");
- assert.equal(p.receipt.resting,true);assert.equal(p.receipt.status,"resting");
+ assert.equal(p.limitUnits,9900);assert.equal(p.resting,false);
+ assert.equal(p.receipt.filled,"20.00");assert.equal(p.receipt.remaining,"0.00");
  assert.equal(p.classification.eligible,true);
  assert.equal(p.classification.hit20AtMs,close-659000);
  assert.equal(p.classification.hit40AtMs,entryAt);
  // Later fills reconcile against the resting receipt.
  f.setFills([{fill_id:"buy1",ticker,order_id:"order-0001",book_side:"bid",
-   count_fp:"10.00",yes_price_dollars:"0.3000",fee_cost:"0.0000"}]);
- assert.deepEqual(await fills(f.kalshi,p),{quantity:"10.00",notionalMicros:3000000,feeMicros:0});
+   count_fp:"20.00",yes_price_dollars:"0.1430",fee_cost:"0.0000"}]);
+ assert.deepEqual(await fills(f.kalshi,p),{quantity:"20.00",notionalMicros:2860000,feeMicros:0});
 });
 
-test("enter NO side: ask-side price 0.7000",async()=>{
+test("enter NO side: ask-side price 0.0100",async()=>{
  const flip=q=>({...q,yesBid:10000-q.yesAsk,yesAsk:10000-q.yesBid});
  const f=fake();
  const p=await enter({...base,kalshi:f.kalshi,mirrored:true,
    hitPrior:flip(hitPrior),hit:flip(hit),prior:flip(prior),entry:flip(entry)});
  assert.equal(p.rule.side,"NO");
- assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.7000");
+ assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.0100");
 });
 
-test("sizing: percent stake caps wager, $250 cap, 833 contracts",async()=>{
+test("sizing: percent stake caps wager, $304 cap, floor(stake/ask)",async()=>{
  const f=fake();
- // equity $1000, 5% = $50 stake; wager $250 pinned -> budget $50.
- const p=await enter({...base,kalshi:f.kalshi,wagerCents:25000,
+ const p=await enter({...base,kalshi:f.kalshi,wagerCents:30400,
    marketFunds:async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:100000})});
- assert.equal(p.budgetCents,5000);assert.equal(f.writes[0].count,"166.00");
+ assert.equal(p.budgetCents,5000);assert.equal(f.writes[0].count,"349.00");
  const g=fake();
- const p2=await enter({...base,kalshi:g.kalshi,wagerCents:25000,percent:10,
+ const p2=await enter({...base,kalshi:g.kalshi,wagerCents:30400,percent:10,
    marketFunds:async()=>({equityCents:10000000,cashCents:10000000,exchangeCashCents:10000000})});
- assert.equal(p2.budgetCents,25000);assert.equal(g.writes[0].count,"833.00");
- await assert.rejects(enter({...base,kalshi:fake().kalshi,wagerCents:25001}),
+ assert.equal(p2.budgetCents,30400);assert.equal(g.writes[0].count,"2125.00");
+ await assert.rejects(enter({...base,kalshi:fake().kalshi,wagerCents:30401}),
    /PATTERN_INVALID_RISK_PARAMS/);
- await assert.rejects(enter({...base,kalshi:fake().kalshi,wagerCents:29}),
+ await assert.rejects(enter({...base,kalshi:fake().kalshi,wagerCents:10}),
    /PATTERN_INVALID_RISK_PARAMS/);
 });
 
@@ -97,34 +94,35 @@ test("blocked/stale/crossed entries do not submit",async()=>{
  await assert.rejects(enter({...base,kalshi:f.kalshi,now:()=>entryAt+6001}),/PATTERN_QUOTE_STALE/);
  await assert.rejects(enter({...base,kalshi:f.kalshi,id:91}),/PATTERN_NOT_MATCHED_RULE/);
  await assert.rejects(enter({...base,kalshi:f.kalshi,markUnits:3975}),/PATTERN_NOT_MATCHED_MARK/);
- await assert.rejects(enter({...base,kalshi:f.kalshi,crossed30Before:true}),
-   /PATTERN_NOT_MATCHED_CROSSED30_BEFORE_WINDOW/);
  await assert.rejects(enter({...base,kalshi:f.kalshi,
-   entry:{...entry,yesBid:2900,yesAsk:3000}}),/PATTERN_NOT_MATCHED_ENTRY_ASK/);
+   entry:{...entry,yesBid:900,yesAsk:1000},markUnits:1000}),/PATTERN_NOT_MATCHED_ENTRY_NOT_LEAVE/);
  await assert.rejects(enter({...base,kalshi:f.kalshi,
-   entry:{...entry,observedAt:close-300001},now:()=>close-300000}),
+   prior:{...prior,yesBid:1100,yesAsk:1200}}),/PATTERN_NOT_MATCHED_PRIOR_NOT_LE_10/);
+ await assert.rejects(enter({...base,kalshi:f.kalshi,
+   prior:{...prior,observedAt:close-151000},
+   entry:{...entry,observedAt:close-150001},now:()=>close-150000}),
    /PATTERN_NOT_MATCHED_NOT_IN_WINDOW/);
  f.setPositions([{ticker,exchange_index:2,position_fp:"1.00"}]);
  await assert.rejects(enter({...base,kalshi:f.kalshi}),/OPEN_POSITION_EXISTS/);
  assert.equal(f.writes.length,0);
 });
 
-test("requireFunded: destination cash must cover count*30",async()=>{
+test("requireFunded: destination cash must cover count*ask",async()=>{
  const f=fake();
  await assert.rejects(enter({...base,kalshi:f.kalshi,requireFunded:true,
-   marketFunds:async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:299})}),
+   marketFunds:async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:285})}),
    /PATTERN_FUNDING_REQUIRED/);
  assert.equal(f.writes.length,0);
  const p=await enter({...base,kalshi:f.kalshi,requireFunded:true,
-   marketFunds:async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:300})});
- assert.equal(p.receipt.remaining,"10.00");
+   marketFunds:async()=>({equityCents:100000,cashCents:100000,exchangeCashCents:286})});
+ assert.equal(p.receipt.filled,"20.00");
 });
 
-test("exit disabled: maker-30 holds to settlement, no order",async()=>{
+test("exit disabled: leave-10 holds to settlement, no order",async()=>{
  const f=fake();
  const p=await enter({...base,kalshi:f.kalshi});
  await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:entry,attempt:1,now:()=>entryAt+1000}),
-   /PATTERN_EXIT_DISABLED_MAKER30_HOLD_TO_SETTLEMENT/);
+   /PATTERN_EXIT_DISABLED_LEAVE10_HOLD_TO_SETTLEMENT/);
  assert.equal(f.writes.length,1); // only the buy
 });
 

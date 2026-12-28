@@ -4,95 +4,89 @@ const s=require("../lib/kalshi-deadzone");
 const close=Date.parse("2026-12-05T00:15:00Z");
 const q=(yesBid,yesAsk,at)=>({ticker:"KXBTC15M-TEST",closeTime:new Date(close).toISOString(),exchangeIndex:0,observedAt:at,yesBid,yesAsk});
 
-test("maker-30 identity and constants",()=>{
- assert.equal(s.VERSION,"btc-maker30-hit10-5min-v16");
- assert.equal(s.RULE_ID,95); // ledger id kept; VERSION is the gate
- assert.equal(s.HIT_UNITS,1000);assert.equal(s.BUY_UNITS,3000);
- assert.equal(s.WINDOW_MS,300000);
- assert.equal(s.MAX_CONTRACTS,833);assert.equal(s.MIN_BUDGET_CENTS,30);
- assert.equal(s.STAKE_CAP_CENTS,25000);
+test("leave-10 identity and constants",()=>{
+ assert.equal(s.VERSION,"btc-leave10-hit10-150s-hold-v17");
+ assert.equal(s.RULE_ID,95);
+ assert.equal(s.HIT_UNITS,1000);assert.equal(s.BUY_UNITS,9900);
+ assert.equal(s.WINDOW_MS,150000);
+ assert.equal(s.MAX_CONTRACTS,10000);assert.equal(s.MIN_BUDGET_CENTS,11);
+ assert.equal(s.STAKE_CAP_CENTS,30400);
  assert.deepEqual(s.PERCENTS,[1,2,5,10]);assert.equal(s.DEFAULT_PERCENT,5);
- assert.equal(s.buyLimit(),3000);assert.equal(s.sizingUnits(),3000);
+ assert.equal(s.buyLimit(),9900);assert.equal(s.sizingUnits(1430),1430);
 });
 
-test("stake: exact percent, never rounds up, $250 cap",()=>{
- assert.equal(s.stake(6000,5),300); // $60 at 5% = $3.00
- assert.equal(s.stake(6000),300); // default 5%
+test("stake: exact percent, never rounds up, $304 cap",()=>{
+ assert.equal(s.stake(6000,5),300);
+ assert.equal(s.stake(6000),300);
  assert.equal(s.stake(8500,2),170);assert.equal(s.stake(47,1),0);
- assert.equal(s.stake(1000000,5),25000); // cap
- assert.equal(s.stake(500000,10),25000); // cap
- assert.equal(s.stake(499999,5),24999); // floor, under cap
+ assert.equal(s.stake(1000000,5),30400);
+ assert.equal(s.stake(500000,10),30400);
+ assert.equal(s.stake(607999,5),30399);
  assert.throws(()=>s.stake(6000,3),/INVALID_RISK_STATE/);
 });
 
-test("contracts: floor(wager/30), cap 833, wager bounds",()=>{
- assert.equal(s.contractsFor(30),1);
- assert.equal(s.contractsFor(29),0); // too small: must not trade
- assert.equal(s.contractsFor(300),10);
- assert.equal(s.contractsFor(25000),833);
- assert.equal(s.contractsFor(24990),833);
- assert.throws(()=>s.contractsFor(25001),/INVALID_WAGER/);
- assert.throws(()=>s.contractsFor(-1),/INVALID_WAGER/);
+test("contracts: floor(stake/ask), too small = 0, wager bounds",()=>{
+ assert.equal(s.contractsFor(300,1430),20); // $3.00 at 14.3c
+ assert.equal(s.contractsFor(30400,1430),2125); // $304 cap at 14.3c
+ assert.equal(s.contractsFor(10,1010),0); // too small: must not trade
+ assert.equal(s.contractsFor(11,1010),1);
+ assert.equal(s.contractsFor(30400,9900),307); // no max price: 99c ask still buys
+ assert.throws(()=>s.contractsFor(30401,1430),/INVALID_WAGER/);
+ assert.throws(()=>s.contractsFor(-1,1430),/INVALID_WAGER/);
+ assert.throws(()=>s.contractsFor(300,0),/INVALID_ASK/);
 });
 
-test("window: 5-0 min left inclusive start, exclusive close",()=>{
- assert.equal(s.windowStartMs(close),close-300000);
- assert.equal(s.inWindow(close,close-300001),false);
- assert.equal(s.inWindow(close,close-300000),true);
+test("window: 150-0s left inclusive start, exclusive close",()=>{
+ assert.equal(s.windowStartMs(close),close-150000);
+ assert.equal(s.inWindow(close,close-150001),false);
+ assert.equal(s.inWindow(close,close-150000),true);
  assert.equal(s.inWindow(close,close-1),true);
  assert.equal(s.inWindow(close,close),false);
 });
 
-// YES: hit10 cross at close-660s, entry in window ask 25c.
-const hitPrior=q(1400,1500,close-660000),hit=q(900,1000,close-659000);
-const prior=q(1900,2000,close-301000),entry=q(2400,2500,close-299000);
-const opts={id:95,mirrored:false,markUnits:3000,cycle:1,percent:5};
+// YES: hit10 cross early, prior ask 9c, entry leaves to 14.3c at 149s left.
+const hitPrior=q(1400,1500,close-660000),hit=q(800,900,close-659000);
+const prior=q(800,900,close-150000),entry=q(1330,1430,close-149000);
+const opts={id:95,mirrored:false,markUnits:1430,cycle:1,percent:5};
 
-test("evidence: hit10 cross + window entry ask<30 + mark 3000",()=>{
+test("evidence: hit10 cross + leave crossing in window, mark = entry ask",()=>{
  const r=s.evidence(hitPrior,hit,prior,entry,opts);
- assert.equal(r.side,"YES");assert.equal(r.triggerUnits,3000);
- assert.equal(r.limitUnits,3000);assert.equal(r.markUnits,3000);
- assert.equal(r.resting,true);assert.equal(r.eligible,true);
- assert.equal(r.hitAtMs,close-659000);assert.equal(r.windowAtMs,close-299000);
- assert.equal(r.cross40AtMs,close-299000); // compat alias = window time
+ assert.equal(r.side,"YES");assert.equal(r.triggerUnits,1430);
+ assert.equal(r.limitUnits,9900);assert.equal(r.markUnits,1430);
+ assert.equal(r.resting,false);assert.equal(r.eligible,true);
+ assert.equal(r.hitAtMs,close-659000);assert.equal(r.windowAtMs,close-149000);
 });
 
-test("evidence rejects: wrong mark/rule/mode, crossed-before flag",()=>{
+test("evidence: no max buy price, leave to 60c still valid",()=>{
+ const e=q(5900,6000,close-149000);
+ const r=s.evidence(hitPrior,hit,prior,e,{...opts,markUnits:6000});
+ assert.equal(r.triggerUnits,6000);assert.equal(r.limitUnits,9900);
+});
+
+test("evidence rejects: wrong mark/rule/mode",()=>{
  assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,markUnits:3975}),{reason:"MARK"});
  assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,id:94}),{reason:"RULE"});
  assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,mode:"repeat"}),{reason:"PARAMS"});
- assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,crossed30Before:true}),
-  {reason:"CROSSED30_BEFORE_WINDOW"});
- assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,entry,{...opts,eligible:false}),
-  {reason:"CROSSED30_BEFORE_WINDOW"});
 });
 
-test("evidence rejects: no hit10 cross, entry outside window, ask>=30",()=>{
- // No cross: ask stays above 10c.
+test("evidence rejects: no hit10 cross, leave too early, no leave crossing",()=>{
  assert.deepEqual(s.evidenceWithReason(q(1400,1500,close-660000),q(1400,1500,close-659000),prior,entry,opts),
   {reason:"HIT_CROSS"});
- // Entry before the window (5 min left not reached).
- assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,q(2400,2500,close-300001),opts),
+ // Leave crossing with >150s left: no buy.
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,q(800,900,close-151000),q(1330,1430,close-150001),opts),
   {reason:"NOT_IN_WINDOW"});
- // Entry ask exactly 30c: cannot place maker, missed.
- assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,q(2900,3000,close-299000),opts),
-  {reason:"ENTRY_ASK"});
- // Prior already >=30c: 30 was reached before this entry.
- assert.deepEqual(s.evidenceWithReason(hitPrior,hit,q(3400,3500,close-301000),entry,opts),
-  {reason:"CROSSED30"});
+ // Prior already above 10c: not a leave crossing.
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,q(1100,1200,close-150000),entry,opts),
+  {reason:"PRIOR_NOT_LE_10"});
+ // Entry still at/below 10c: has not left.
+ assert.deepEqual(s.evidenceWithReason(hitPrior,hit,prior,q(900,1000,close-149000),{...opts,markUnits:1000}),
+  {reason:"ENTRY_NOT_LEAVE"});
 });
 
-test("classification shape kept, maker-30 semantics, round-trip",()=>{
+test("classification shape kept, round-trip",()=>{
  const locked=s.classificationObject({side:"YES",hitAtMs:123,eligible:null});
  assert.deepEqual(locked,{classified:false,eligible:false,ineligibleReason:null,
   side:"YES",dt30Ms:null,hit20AtMs:123,hit40AtMs:0});
- const crossed=s.classificationObject({side:"NO",hitAtMs:123,crossed30Before:true,
-  eligible:false,idleReason:"MAKER30_INELIGIBLE_CROSSED30_BEFORE_WINDOW"});
- assert.equal(crossed.classified,true);assert.equal(crossed.eligible,false);
- assert.equal(crossed.ineligibleReason,"CROSSED30_BEFORE_WINDOW");
- assert.deepEqual(s.parseClassification(crossed),
-  {side:"NO",hitAtMs:123,windowAtMs:undefined,cross40AtMs:undefined,
-   crossed30Before:true,eligible:false});
  const placed=s.classificationObject({side:"YES",hitAtMs:123,windowAtMs:456,eligible:true});
  assert.equal(placed.hit40AtMs,456);assert.equal(placed.eligible,true);
  assert.deepEqual(s.parseClassification(placed),

@@ -497,7 +497,7 @@ internal class KalshiPhoneLedger(context: Context) :
         // verifiedQty=2 at settlement). Crash before patternOpen: row stays
         // CLAIMED with buy_order set, recovery overwrites from exchange.
     }
-    /** Maker-30 resting order recorded: row goes OPEN with the buy
+    /** Legacy resting order recorded: row goes OPEN with the buy
      * order id, quantity/remaining left null (fills are not known
      * yet and may still arrive). Settlement reconciles the verified
      * aggregate quantity wholesale (patternFinishManaged RECONCILE_FLAT),
@@ -507,7 +507,7 @@ internal class KalshiPhoneLedger(context: Context) :
             "UPDATE pattern_orders SET status='OPEN',buy_order=? WHERE ticker=? AND status IN ('CLAIMED','OPEN') AND paid_micros=0")
         st.use{it.bindString(1,receipt.orderId);it.bindString(2,ticker)
             check(it.executeUpdateDelete()==1){"RESTING_ROW_MISMATCH ticker=$ticker order=${receipt.orderId}"}}
-        log("MAKER30_RESTING_RECORDED","market=$ticker order=${receipt.orderId} filled=${receipt.filled} remaining=${receipt.remaining}; resting maker 30c, hold to settlement")
+        log("LEAVE10_RESTING_RECORDED","market=$ticker order=${receipt.orderId} filled=${receipt.filled} remaining=${receipt.remaining}; legacy resting order, hold to settlement")
     }
     /** Resting maker order expired unfilled, proven by exchange review
      * (NO_FILL): release the OPEN row as NO_FILL. Only for a recorded
@@ -516,8 +516,8 @@ internal class KalshiPhoneLedger(context: Context) :
         val st=writableDatabase.compileStatement(
             "UPDATE pattern_orders SET status='NO_FILL' WHERE ticker=? AND buy_order=? AND status='OPEN' AND paid_micros=0 AND (quantity IS NULL OR quantity='0')")
         val updated=st.use{it.bindString(1,ticker);it.bindString(2,orderId);it.executeUpdateDelete()}
-        if(updated==1)log("MAKER30_RESTING_NO_FILL","market=$ticker order=$orderId resting order expired unfilled, exchange confirmed; no trade")
-        else log("MAKER30_RESTING_NO_FILL_BLOCKED","market=$ticker order=$orderId row not a resting unfilled order; left unresolved for exchange review")
+        if(updated==1)log("LEAVE10_RESTING_NO_FILL","market=$ticker order=$orderId resting order expired unfilled, exchange confirmed; no trade")
+        else log("LEAVE10_RESTING_NO_FILL_BLOCKED","market=$ticker order=$orderId row not a resting unfilled order; left unresolved for exchange review")
     }
     @Synchronized fun pendingAccounting(reason:String){
         writableDatabase.execSQL("UPDATE state SET reason=? WHERE id=1 AND active=1 AND locked=0",arrayOf(reason.take(100)))

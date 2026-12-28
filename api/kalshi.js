@@ -350,7 +350,7 @@ module.exports=async function handler(req,res){
       patternStreamVersion:"btc-full-window-recording-v2",
       patternManagedCycleVersion:require("../lib/kalshi-deadzone").enabled()?require("../lib/kalshi-deadzone").VERSION:"deadzone-disabled",
       patternFastPreviewVersion:"server-prepared-read-only-v1",
-      tradingEnabled:false, // legacy permanently disabled, maker-30 only
+      tradingEnabled:false, // legacy permanently disabled, leave-10 only
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json({...startSession(body),serverTimeMs:Date.now()});
@@ -563,8 +563,8 @@ module.exports=async function handler(req,res){
         if(!dz.enabled())return reject(res,409,"PATTERN_NOT_MATCHED_DISABLED");
         // Version gate: old clients (slow-bulk v15 and earlier)
         // send rule 95 with a different/no strategyVersion and stand
-        // down; they never get maker-30 orders under old state-
-        // machine assumptions. linesChecksum is ignored: maker-30
+        // down; they never get leave-10 orders under old state-
+        // machine assumptions. linesChecksum is ignored: leave-10
         // has no lines, VERSION is the gate.
         if(body.strategyVersion!==dz.VERSION||body.ruleId!==dz.RULE_ID)
           return reject(res,409,"PATTERN_NOT_MATCHED_RULE");
@@ -582,13 +582,13 @@ module.exports=async function handler(req,res){
         // Receipt carries filled + remaining: a resting order may be
         // unfilled (filled 0.00, remaining >0) until it fills,
         // expires at close, or is canceled on STOP.
-        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,resting:true,hitAtMs:record.hitAtMs,windowAtMs:record.windowAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,token:patternProof(req,"receipt",record)});
+        return res.status(200).json({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,resting:false,hitAtMs:record.hitAtMs,windowAtMs:record.windowAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,token:patternProof(req,"receipt",record)});
       }
       const position=readPatternProof(req,body.position,"receipt");
       if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");
       if(action==="pattern_fills")return res.status(200).json(await gateway.fills(kalshi,position));
       // Maker-30 holds to settlement: no sell path.
-      return reject(res,409,"PATTERN_SELL_DISABLED_MAKER30_HOLD_TO_SETTLEMENT");
+      return reject(res,409,"PATTERN_SELL_DISABLED_LEAVE10_HOLD_TO_SETTLEMENT");
     }
     if(action==="pattern_brti_stream"){
       // Recorder-only feed disabled by default: a second always-open
@@ -628,7 +628,7 @@ module.exports=async function handler(req,res){
       }
       let fast=null;
       if(body.fastArm!=null){
-        // Server-side maker-30 buy trigger inside this stream.
+        // Server-side leave-10 buy trigger inside this stream.
         // Version gate: old clients (no/wrong strategyVersion) are
         // refused definite and stand down; capabilities VERSION
         // mismatch already stops them at START.
@@ -638,7 +638,7 @@ module.exports=async function handler(req,res){
           return reject(res,409,"FAST_ARM_INVALID");
         const a=body.fastArm;
         // Flat lock seed; phoneSeed object accepted as alias.
-        // linesChecksum ignored (no lines in maker-30).
+        // linesChecksum ignored (no lines in leave-10).
         const ps=a.phoneSeed!=null&&typeof a.phoneSeed==="object"?a.phoneSeed:{};
         const cls=dz.parseClassification(a.classification);
         let seed=null;
@@ -657,7 +657,7 @@ module.exports=async function handler(req,res){
         }
         try{
           const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
-          // No auto-sell/auto-repeat in maker-30, whatever the
+          // No auto-sell/auto-repeat in leave-10, whatever the
           // phone sends; mode must be initial (arm enforces).
           fast=new DeadZoneFastArm({claim:claims[0],anchorCents:a.anchorCents,
             wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,
@@ -674,7 +674,7 @@ module.exports=async function handler(req,res){
       // of expecting an exit that will never fire.
       const sellArm=null;
       if(body.sellArm!=null)
-        return reject(res,409,"SELL_ARM_DISABLED_MAKER30_HOLD_TO_SETTLEMENT");
+        return reject(res,409,"SELL_ARM_DISABLED_LEAVE10_HOLD_TO_SETTLEMENT");
       const disarmLib=require("../lib/kalshi-disarm");
       const verifySession=()=>{
         authenticate(req);
@@ -728,15 +728,15 @@ module.exports=async function handler(req,res){
       return await streamPatternQuotes(req,res,claims,wsAuthHeaders(),verifySession,
         sample=>patternProof(req,"quote",sample),preview,adaptive,fast,
         record=>({receipt:record.receipt,rule:record.rule,budgetCents:record.budgetCents,equityCents:record.equityCents,
-          cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,resting:true,hitAtMs:record.hitAtMs,windowAtMs:record.windowAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,
+          cashCents:record.cashCents,exchangeCashCents:record.exchangeCashCents,limitUnits:record.limitUnits,resting:false,hitAtMs:record.hitAtMs,windowAtMs:record.windowAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,
           timing:record.timing,fillLog:record.fillLog,fillUnits:record.fillUnits,token:patternProof(req,"receipt",record)}),
         sellArm,
         record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
           attempt:record.attempt,cycle:record.cycle,peakUnits:record.peakUnits,lineUnits:record.lineUnits,sellLineUnits:record.sellLineUnits,hitAtMs:record.hitAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,
           bidUnits:record.bidUnits,askUnits:record.askUnits,floorUnits:record.floorUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
-        null, // makeAutoSellArm: no sells in maker-30
-        null, // makeAutoBuybackArm: no repeats in maker-30
+        null, // makeAutoSellArm: no sells in leave-10
+        null, // makeAutoBuybackArm: no repeats in leave-10
         autonomousEnabled?{enabled:true,chain:chainAutonomous,
           positionToken:null}:null);
     }
