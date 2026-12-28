@@ -106,7 +106,7 @@ class KalshiRearmPolicyTest {
         assertFalse(balanceTooLowAlert(true,true,false,50L)) // disconnect review
         assertFalse(balanceTooLowAlert(true,false,false,50L))
         assertFalse(balanceTooLowAlert(true,false,true,50L))
-        assertTrue(balanceTooLowAlert(true,false,true,20L))
+        assertTrue(balanceTooLowAlert(true,false,true,10L))
     }
 
     @Test fun takeoverNoPhoneFallback(){

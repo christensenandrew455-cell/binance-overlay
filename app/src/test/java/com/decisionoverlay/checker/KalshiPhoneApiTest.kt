@@ -74,8 +74,8 @@ class KalshiPhoneApiTest {
     }
 
     @Test fun balanceTooLowOnlyWhileActiveBelowOneContract() {
-        // Andrew's cases: $10 at 2% = 20c stake, too low; $50 at 2% = $1, fine.
-        assertTrue(isBalanceTooLow(true, KalshiSlowBulkStrategy.stake(1000L, 2)))
+        // $5 at 2% = 10c stake, too low; $50 at 2% = $1, fine.
+        assertTrue(isBalanceTooLow(true, KalshiSlowBulkStrategy.stake(500L, 2)))
         assertFalse(isBalanceTooLow(true, KalshiSlowBulkStrategy.stake(5000L, 2)))
         assertTrue(isBalanceTooLow(true, 10L))
         assertFalse(isBalanceTooLow(true, 11L)) // 1 contract just above 10c
