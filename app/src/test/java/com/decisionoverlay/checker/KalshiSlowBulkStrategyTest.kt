@@ -15,7 +15,21 @@ class KalshiSlowBulkStrategyTest {
         return KalshiPatternCatalog.Quote("KXBTC15M-TEST",
             Instant.ofEpochMilli(open + sec * 1000L), yesBid, yesBid + BigDecimal.ONE)
     }
-    private fun state() = KalshiSlowBulkStrategy.State(close)
+    // Passing BTC: within $34 of target, rising, tiny 5-min range.
+    private fun passingBtc(dir: Double = 1.0): KalshiSlowBulkStrategy.BtcTracker {
+        val b = KalshiSlowBulkStrategy.BtcTracker()
+        var t = open - 600_000L
+        while (t <= close) { b.push(t, 100000.0 + dir * (t - (open - 600_000L)) / 1000.0 * 0.01); t += 1000L }
+        return b
+    }
+    private fun fallingBtc(): KalshiSlowBulkStrategy.BtcTracker {
+        val b = KalshiSlowBulkStrategy.BtcTracker()
+        var t = open - 600_000L
+        while (t <= close) { b.push(t, 100050.0 - (t - (open - 600_000L)) / 1000.0 * 0.1); t += 1000L }
+        return b
+    }
+    private fun state(dir: Double = 1.0) = KalshiSlowBulkStrategy.State(close).also {
+        it.btc = passingBtc(dir); it.targetUsd = 100000.0 }
     private val NONE = KalshiSlowBulkStrategy.Signal.NONE
     private val BUY = KalshiSlowBulkStrategy.Signal.BUY
     /** YES locks at sec10 (ask 50 -> 10); phone keeps watching it. */
@@ -89,7 +103,8 @@ class KalshiSlowBulkStrategyTest {
         assertEquals(NONE, s.observe(q(900, 20)))
         assertEquals(NONE, s.observe(q(901, 20)))
     }
-    @Test fun fillHoldsNeverSells() {
+    @Test fun sellAt7OnlyIfEmaFalling() {
+        // EMA rising (passingBtc): hold even at bid 1c.
         val s = locked()
         s.observe(q(749, 9)); assertEquals(BUY, s.observe(q(751, 14)))
         s.onBuyFilled(BigDecimal(14))
@@ -97,6 +112,36 @@ class KalshiSlowBulkStrategyTest {
         assertEquals(NONE, s.observe(q(800, 1)))
         assertFalse(s.sellDue(BigDecimal(1), close - 60_000L))
         assertNull(s.sellReason(BigDecimal(1), close - 60_000L))
+        // EMA falling + bid <=7c: SELL. Bid 8c: hold.
+        val s2 = state(); s2.btc = fallingBtc()
+        s2.observe(q(0, 50)); s2.observe(q(10, 10))
+        s2.onBuyFilled(BigDecimal(14))
+        assertEquals(NONE, s2.observe(q(800, 9))) // bid 8
+        assertEquals(KalshiSlowBulkStrategy.Signal.SELL, s2.observe(q(801, 8))) // bid 7
+        assertEquals("SELL7_EMA10_FALLING", s2.lastSellReason)
+    }
+    @Test fun filtersBlockBuy() {
+        // BTC too far from target
+        val s = state(); val far = KalshiSlowBulkStrategy.BtcTracker()
+        var t = open - 600_000L
+        while (t <= close) { far.push(t, 100100.0); t += 1000L }
+        s.btc = far
+        s.observe(q(0, 50)); s.observe(q(10, 10)); s.observe(q(749, 9))
+        assertEquals(NONE, s.observe(q(751, 14)))
+        assertTrue(s.classified); assertFalse(s.eligible)
+        assertEquals("FILTERED_BTC_TOO_FAR_FROM_TARGET", s.ineligibleReason)
+        assertEquals(NONE, s.observe(q(760, 9)))
+        assertEquals(NONE, s.observe(q(761, 20))) // no later retry
+        // BTC falling prior 60s (YES)
+        val s2 = state(-1.0)
+        s2.observe(q(0, 50)); s2.observe(q(10, 10)); s2.observe(q(749, 9))
+        assertEquals(NONE, s2.observe(q(751, 14)))
+        assertEquals("FILTERED_BTC_FALLING_60S", s2.ineligibleReason)
+        // No BTC data fails closed
+        val s3 = state(); s3.btc = KalshiSlowBulkStrategy.BtcTracker()
+        s3.observe(q(0, 50)); s3.observe(q(10, 10)); s3.observe(q(749, 9))
+        assertEquals(NONE, s3.observe(q(751, 14)))
+        assertEquals("FILTERED_BTC_DATA_MISSING", s3.ineligibleReason)
     }
     @Test fun zeroFillStandsDownNoRepeat() {
         val s = locked()
@@ -128,7 +173,7 @@ class KalshiSlowBulkStrategyTest {
         assertEquals(BUY, s.observe(q(751, 14)))
     }
     @Test fun noSideMirrorBuys() {
-        val s = state()
+        val s = state(-1.0) // BTC falling = oriented not-falling for NO
         s.observe(qNo(0, 50)); s.observe(qNo(10, 10))
         assertEquals("NO", s.side)
         assertEquals(NONE, s.observe(qNo(749, 9)))
@@ -145,7 +190,7 @@ class KalshiSlowBulkStrategyTest {
         assertEquals(20L, KalshiSlowBulkStrategy.stake(1000, 2))
         assertEquals(0L, KalshiSlowBulkStrategy.stake(0, 5))
         assertEquals(5, KalshiSlowBulkStrategy.DEFAULT_PERCENT)
-        assertEquals(listOf(1, 2, 5, 10), KalshiSlowBulkStrategy.PERCENTS)
+        assertEquals(listOf(1, 2, 5, 10, 15, 20, 30, 40, 50), KalshiSlowBulkStrategy.PERCENTS)
         assertEquals(11L, KalshiSlowBulkStrategy.MIN_BUDGET_CENTS)
         // Contracts: floor(stake/ask), never round up.
         assertEquals(20, KalshiSlowBulkStrategy.contractsFor(300L, BigDecimal("14.3")))
@@ -155,9 +200,29 @@ class KalshiSlowBulkStrategyTest {
         assertEquals(15L, KalshiSlowBulkStrategy.minStakeForLine(BigDecimal("14.3")))
     }
     @Test fun versionAndRuleId() {
-        assertEquals("btc-leave10-hit10-150s-hold-v17", KalshiSlowBulkStrategy.VERSION)
+        assertEquals("btc-leave10-filtered-sell7ema-v18", KalshiSlowBulkStrategy.VERSION)
         assertEquals(95, KalshiSlowBulkStrategy.RULE_ID)
         assertEquals(10000, KalshiSlowBulkStrategy.MAX_CONTRACTS)
+    }
+    @Test fun sizingFullAutomaticVsCustom() {
+        // Full: 50% under $3,000, ~$200/buy at/above, cap $304.
+        assertEquals(3000L, KalshiSlowBulkStrategy.stakeFor(6000, false))
+        assertEquals(30400L, KalshiSlowBulkStrategy.stakeFor(299_999, false))
+        assertEquals(20000L, KalshiSlowBulkStrategy.stakeFor(300_000, false))
+        assertEquals(20000L, KalshiSlowBulkStrategy.stakeFor(1_000_000, false))
+        // Custom (test): chosen percent, max 50%.
+        assertEquals(300L, KalshiSlowBulkStrategy.stakeFor(6000, true, 5))
+        assertEquals(3000L, KalshiSlowBulkStrategy.stakeFor(6000, true, 50))
+        assertEquals(50.0, KalshiSlowBulkStrategy.effectivePercent(6000, false), 0.001)
+        assertEquals(6.6667, KalshiSlowBulkStrategy.effectivePercent(300_000, false), 0.001)
+    }
+    @Test fun dailyCutoff2000FirstDayExempt() {
+        assertNull(KalshiSlowBulkStrategy.cutoff(6000, 199_999, false))
+        assertEquals("DAILY_PROFIT_CUTOFF", KalshiSlowBulkStrategy.cutoff(6000, 200_000, false))
+        assertNull(KalshiSlowBulkStrategy.cutoff(6000, 99_999_999, true))
+        assertNull(KalshiSlowBulkStrategy.cutoff(6000, -50_000, false)) // no -10% cutoff
+        assertTrue(KalshiSlowBulkStrategy.dailyCutoffHit(200_000, false))
+        assertFalse(KalshiSlowBulkStrategy.dailyCutoffHit(200_000, true))
     }
     @Test fun alertHelpers() {
         val t = KalshiSlowBulkStrategy.NoTradeAlertTimer(0L)
