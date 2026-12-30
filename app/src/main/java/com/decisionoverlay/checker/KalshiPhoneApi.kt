@@ -430,7 +430,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(KalshiServerClock.ready()){"SERVER_CLOCK_SYNC_UNAVAILABLE"}
         return j.optBoolean("patternLiveExecutionEnabled",false)
     }
-    data class PatternMarket(val ticker:String,val close:Instant,val proof:String,val exchangeIndex:Int)
+    data class PatternMarket(val ticker:String,val close:Instant,val proof:String,val exchangeIndex:Int,val targetUsd:Double=0.0)
     data class PatternSample(val quote:KalshiPatternCatalog.Quote,val proof:String,val close:Instant)
     data class PatternReceipt(val orderId:String,val filled:BigDecimal,val token:String,
         val requested:BigDecimal?,val budgetCents:Long?,val equityCents:Long?,val cashCents:Long?,val exchangeCashCents:Long?,val limitUnits:Int?,
@@ -451,7 +451,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(nextCloseMs==null||close.toEpochMilli()==nextCloseMs)
         val proof=m.getString("marketProof")
         require(proof.length in 40..8192)
-        return PatternMarket(ticker,close,proof,m.optInt("exchangeIndex",-1))
+        return PatternMarket(ticker,close,proof,m.optInt("exchangeIndex",-1),m.optDouble("floor_strike",0.0))
     }
     data class PatternBatch(val samples:List<PatternSample>,val diagnostics:JSONObject?)
     fun patternSamples(markets:List<PatternMarket>,targetMs:Long,direct:Boolean=false):PatternBatch {
@@ -502,7 +502,7 @@ internal class KalshiPhoneApi(private val context: Context) {
     fun patternFundingStatus(clientId:String):JSONObject =
         call(JSONObject().put("action","pattern_funding_status").put("clientId",clientId))
 
-    fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Int,anchor:Long,wager:Long,mode:String="initial",dt30Ms:Long=-1L,hit40AtMs:Long=0L):PatternReceipt {
+    fun patternBuy(rule:KalshiPatternCatalog.Rule,hitPrior:PatternSample,hit:PatternSample,prior:PatternSample,entry:PatternSample,markUnits:Int,cycle:Int,percent:Double,anchor:Long,wager:Long,mode:String="initial",dt30Ms:Long=-1L,hit40AtMs:Long=0L,marketProof:String?=null,btcHistory:org.json.JSONArray?=null,dailyNetCents:Long=0L,firstDay:Boolean=false):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
         // markUnits = entry ask in hundredths of a cent (leave
         // crossing landing price, once per market, hold).
@@ -513,12 +513,20 @@ internal class KalshiPhoneApi(private val context: Context) {
             .put("mirrored",rule.mirrored).put("markUnits",markUnits).put("cycle",cycle).put("percent",percent).put("mode",mode)
             .put("dt30Ms",dt30Ms).put("hit40AtMs",hit40AtMs)
             .put("linesChecksum",KalshiSlowBulkLines.CHECKSUM_SHA256)
-            .put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true),urgent=true))
+            .put("anchorCents",anchor).put("wagerCents",wager).put("requireFunded",true)
+            .put("strategyVersion",KalshiSlowBulkStrategy.VERSION)
+            .put("market",marketProof?:org.json.JSONObject.NULL)
+            .put("btcHistory",btcHistory?:org.json.JSONArray())
+            .put("dailyNetCents",dailyNetCents).put("firstDay",firstDay),urgent=true))
     }
-    fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int,floorUnits:Int?=null):PatternReceipt {
+    fun patternSell(position:PatternReceipt,quote:PatternSample,attempt:Int,floorUnits:Int?=null,marketProof:String?=null,btcHistory:org.json.JSONArray?=null):PatternReceipt {
         if(inRateLimitCooldown())error("HTTP_429_KALSHI_RATE_LIMITED")
         return patternReceipt(callSerial(JSONObject().put("action","pattern_sell")
-            .put("position",position.token).put("quote",quote.proof).put("attempt",attempt).put("floorUnits",floorUnits?:org.json.JSONObject.NULL),urgent=true))
+            .put("position",position.token).put("quote",quote.proof).put("attempt",attempt)
+            .put("floorUnits",floorUnits?:org.json.JSONObject.NULL)
+            .put("strategyVersion",KalshiSlowBulkStrategy.VERSION)
+            .put("market",marketProof?:org.json.JSONObject.NULL)
+            .put("btcHistory",btcHistory?:org.json.JSONArray()),urgent=true))
     }
     fun patternFills(receipt:PatternReceipt):PatternFill {
         val j=call(JSONObject().put("action","pattern_fills").put("position",receipt.token))
