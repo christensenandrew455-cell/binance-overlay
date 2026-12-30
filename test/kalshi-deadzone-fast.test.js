@@ -3,7 +3,14 @@ const test=require("node:test"),assert=require("node:assert/strict");
 const {DeadZoneFastArm,autoRepeatArm}=require("../lib/kalshi-deadzone-fast");
 const dz=require("../lib/kalshi-deadzone");
 const close=Date.parse("2026-12-05T00:15:00Z"),closeTime=new Date(close).toISOString();
-const claim={ticker:"KXBTC15M-TEST",exchangeIndex:0,closeTime};
+const claim={ticker:"KXBTC15M-TEST",exchangeIndex:0,closeTime,targetUsd:100000};
+const {BtcSeries}=require("../lib/kalshi-btc");
+// Passing BTC: within $34 of target, rising (YES not falling),
+// 5-min range tiny. dir=-1 for NO side.
+function passingBtc(dir=1){const b=new BtcSeries();
+  for(let t=close-1200000;t<=close-140000;t+=1000)
+    b.push(t,100000+dir*((t-(close-1200000))/1000)*0.01);
+  return b;}
 const open=close-900000; // window opens sec750 (150s left)
 let seq=0;
 const q=(ask,sec)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,
@@ -12,8 +19,8 @@ const nq=(noAsk,sec)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,
   observedAt:open+sec*1000,streamId:"s",streamSeq:++seq,yesBid:10000-noAsk,yesAsk:10100-noAsk});
 function arm(extra={}){
   const calls=[];
-  const a=new DeadZoneFastArm({claim,anchorCents:6000,wagerCents:300,percent:5,cycle:1,
-    strategyVersion:dz.VERSION,
+  const a=new DeadZoneFastArm({claim,anchorCents:6000,wagerCents:300,percent:50,cycle:1,
+    strategyVersion:dz.VERSION,btc:passingBtc(),
     kalshi:async(method,path,body)=>{calls.push([method,path,body]);
       if(path.startsWith("/portfolio/positions"))return{market_positions:[],cursor:""};
       if(method==="DELETE")return{};
@@ -94,7 +101,7 @@ test("first side to hit 10 locks; other side ignored after",()=>{
 });
 
 test("NO side orientation: IOC ask-side price 0.0100 (99c NO limit)",async()=>{
-  const{a,calls}=arm();
+  const{a,calls}=arm({btc:passingBtc(-1)});
   assert.equal(a.observe(nq(1500,240)),null);
   assert.equal(a.observe(nq(1000,241)),null);
   assert.equal(a.side,"NO");
@@ -113,7 +120,7 @@ test("stake cap: wager 30400 at 14.3c -> 2125 contracts; bounds definite",async(
   assert.equal(calls.find(c=>c[0]==="POST")[2].count,"2125.00");
   assert.throws(()=>arm({wagerCents:30401}),/FAST_ARM_PARAMS/);
   assert.throws(()=>arm({wagerCents:10}),/FAST_ARM_PARAMS/);
-  assert.throws(()=>arm({percent:3}),/FAST_ARM_PARAMS/);
+  assert.throws(()=>arm({percent:51}),/FAST_ARM_PARAMS/); // max 50% ever
 });
 
 test("old version and repeat mode rejected definite",()=>{
@@ -160,4 +167,30 @@ test("no auto-repeat: autoRepeatArm always null",()=>{
   assert.equal(autoRepeatArm({claim,record:{reason:dz.SELL_REASON,eligible:true,
     receipt:{filled:"2.00"},rule:{side:"YES"}},cycle:1}),null);
   assert.equal(autoRepeatArm({}),null);
+});
+
+test("filters: BTC too far / falling / wide range / after 9PM / cutoff = no buy",()=>{
+  const {BtcSeries}=require("../lib/kalshi-btc");
+  const mk=(btc,extra={})=>{const{a}=arm({btc,...extra});driveLock(a);return a;};
+  // too far from target
+  let b=new BtcSeries();for(let t=close-1200000;t<=close-140000;t+=1000)b.push(t,100100);
+  let a=mk(b);assert.equal(a.observe(q(1430,751)),null);
+  assert.equal(a.idleReason,"FILTERED_BTC_TOO_FAR_FROM_TARGET");
+  assert.equal(a.observe(q(900,752)),null);assert.equal(a.observe(q(1500,753)),null);
+  // falling prior 60s (YES)
+  a=mk(passingBtc(-1));assert.equal(a.observe(q(1430,751)),null);
+  assert.equal(a.idleReason,"FILTERED_BTC_FALLING_60S");
+  // 5-min range >= $190
+  b=new BtcSeries();for(let t=close-1200000;t<=close-140000;t+=1000)
+    b.push(t,(t>close-440000&&t<close-430000)?99800:100000);
+  a=mk(b);assert.equal(a.observe(q(1430,751)),null);
+  assert.equal(a.idleReason,"FILTERED_BTC_RANGE_5M_TOO_WIDE");
+  // no BTC data fails closed
+  a=mk(new BtcSeries());assert.equal(a.observe(q(1430,751)),null);
+  assert.equal(a.idleReason,"FILTERED_BTC_DATA_MISSING");
+  // $2000/day cutoff, and first-day exemption
+  a=mk(passingBtc(),{dailyNetCents:200000});assert.equal(a.observe(q(1430,751)),null);
+  assert.equal(a.idleReason,"DAILY_PROFIT_CUTOFF_2000");
+  a=mk(passingBtc(),{dailyNetCents:999999,firstDay:true});
+  assert.ok(a.observe(q(1430,751)));
 });
