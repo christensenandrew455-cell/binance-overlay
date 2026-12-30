@@ -258,7 +258,16 @@ function quote(book,outcome) {
   return Number.isFinite(best) ? Math.round((1-best)*10000)/10000 : null;
 }
 function parseMarket(m) {
-  return {ticker:m.ticker,close_time:m.close_time,status:m.status,result:m.result??null};
+  const target=Number(m.floor_strike);
+  return {ticker:m.ticker,close_time:m.close_time,status:m.status,
+    result:m.result??null,
+    floor_strike:Number.isFinite(target)&&target>0?target:null};
+}
+function marketClaim(m){
+  const target=Number(m.floor_strike);
+  return {ticker:m.ticker,closeTime:m.close_time,
+    exchangeIndex:m.exchange_index,
+    targetUsd:Number.isFinite(target)&&target>0?target:null};
 }
 function clientOrderId(ticker) {
   const hex=crypto.createHash("sha256").update("kalshi-phone:"+ticker).digest("hex");
@@ -394,7 +403,7 @@ module.exports=async function handler(req,res){
       const r=await kalshi("GET",path);
       const m=discovery.selectMarket(r,body.coin,target,Date.now());
       if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return res.status(200).json({market:null});
-      const claim={ticker:m.ticker,closeTime:m.close_time,exchangeIndex:m.exchange_index};
+      const claim=marketClaim(m);
       return res.status(200).json({market:{...parseMarket(m),exchangeIndex:m.exchange_index,marketProof:patternProof(req,"market",claim)}});
     }
     if(action==="pattern_market_status"){
@@ -574,7 +583,13 @@ module.exports=async function handler(req,res){
         const started=Date.now();
         const readFastFunds=market=>require("../lib/kalshi-pattern-funding").readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index});
         const cls=dz.parseClassification(body.classification);
+        const {BtcSeries}=require("../lib/kalshi-btc");
+        const btc=new BtcSeries();btc.seed(body.btcHistory);
+        const marketClaimBody=readPatternProof(req,body.market,"market");
         const record=await gateway.enter({kalshi,marketFunds:readFastFunds,hitPrior,hit,prior,entry,id:body.ruleId,mirrored:body.mirrored,markUnits:body.markUnits,cycle:body.cycle,percent:body.percent,mode:body.mode,
+          btc,targetUsd:marketClaimBody?.ticker===entry.ticker?marketClaimBody.targetUsd:null,
+          dailyNetCents:Number.isSafeInteger(body.dailyNetCents)?body.dailyNetCents:0,
+          firstDay:body.firstDay===true,
           crossed30Before:body.crossed30Before===true||cls.crossed30Before===true,
           eligible:body.eligible??cls.eligible,
           anchorCents:body.anchorCents,wagerCents:body.wagerCents,requireFunded:body.requireFunded===true});
@@ -587,8 +602,26 @@ module.exports=async function handler(req,res){
       const position=readPatternProof(req,body.position,"receipt");
       if(!position)return reject(res,400,"INVALID_PATTERN_RECEIPT");
       if(action==="pattern_fills")return res.status(200).json(await gateway.fills(kalshi,position));
-      // Maker-30 holds to settlement: no sell path.
-      return reject(res,409,"PATTERN_SELL_DISABLED_LEAVE10_HOLD_TO_SETTLEMENT");
+      // Phone fallback sell-7 EMA gate, verified server-side.
+      const dz=require("../lib/kalshi-deadzone");
+      if(body.strategyVersion!==dz.VERSION)
+        return reject(res,409,"PATTERN_SELL_VERSION");
+      const quote=readPatternProof(req,body.quote,"quote")||
+        readPatternProof(req,body.quote,"exit_quote");
+      if(!quote)return reject(res,409,"INVALID_PATTERN_EXIT_QUOTE");
+      const {BtcSeries}=require("../lib/kalshi-btc");
+      const btc=new BtcSeries();btc.seed(body.btcHistory);
+      const marketClaimBody=readPatternProof(req,body.market,"market");
+      const record=await gateway.exit({kalshi,position,quote,
+        attempt:body.attempt,btc,
+        targetUsd:marketClaimBody?.ticker===quote.ticker?marketClaimBody.targetUsd:null});
+      return res.status(200).json({receipt:record.receipt,rule:record.rule,
+        reason:record.reason,attempt:record.attempt,cycle:record.cycle,
+        lineUnits:record.lineUnits,sellLineUnits:record.sellLineUnits,
+        bidUnits:record.bidUnits,askUnits:record.askUnits,
+        floorUnits:record.floorUnits,limitUnits:record.limitUnits,
+        strategyVersion:record.strategyVersion,
+        token:patternProof(req,"receipt",record)});
     }
     if(action==="pattern_brti_stream"){
       // Recorder-only feed disabled by default: a second always-open
@@ -659,8 +692,13 @@ module.exports=async function handler(req,res){
           const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
           // No auto-sell/auto-repeat in leave-10, whatever the
           // phone sends; mode must be initial (arm enforces).
+          const {BtcSeries}=require("../lib/kalshi-btc");
+          const armBtc=new BtcSeries();armBtc.seed(a.btcHistory);
           fast=new DeadZoneFastArm({claim:claims[0],anchorCents:a.anchorCents,
             wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,
+            btc:armBtc,sizingMode:a.sizingMode||"full",
+            dailyNetCents:Number.isSafeInteger(a.dailyNetCents)?a.dailyNetCents:0,
+            firstDay:a.firstDay===true,
             mode:a.mode||"initial",strategyVersion:a.strategyVersion,kalshi,
             readFunds:market=>require("../lib/kalshi-pattern-funding")
               .readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index})});
@@ -669,12 +707,32 @@ module.exports=async function handler(req,res){
         }
         fast.start();
       }
-      // Maker-30 holds to settlement: sell arms are refused
-      // definite so an old/misconfigured phone stands down instead
-      // of expecting an exit that will never fire.
-      const sellArm=null;
-      if(body.sellArm!=null)
-        return reject(res,409,"SELL_ARM_DISABLED_LEAVE10_HOLD_TO_SETTLEMENT");
+      // Sell-7 EMA arm (phone-armed on rotation, or chained).
+      let sellArm=null;
+      if(body.sellArm!=null){
+        const dz=require("../lib/kalshi-deadzone");
+        const a=body.sellArm;
+        if(!adaptive||claims.length!==1||!patternExecutionEnabled()||
+           !dz.enabled()||a.strategyVersion!==dz.VERSION)
+          return reject(res,409,"SELL_ARM_INVALID");
+        const position=readPatternProof(req,a.position,"receipt");
+        if(!position||position.order?.ticker!==claims[0].ticker)
+          return reject(res,409,"SELL_ARM_INVALID");
+        try{
+          const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
+          const {BtcSeries}=require("../lib/kalshi-btc");
+          const armBtc=new BtcSeries();armBtc.seed(a.btcHistory);
+          const cls=dz.parseClassification(a.classification);
+          sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,
+            qty:a.qty,cycle:a.cycle,attempt:a.attempt,
+            strategyVersion:a.strategyVersion,btc:armBtc,kalshi,
+            anchorCents:a.anchorCents,wagerCents:a.wagerCents,
+            percent:a.percent,sizingMode:a.sizingMode||"full",
+            dailyNetCents:Number.isSafeInteger(a.dailyNetCents)?a.dailyNetCents:0,
+            firstDay:a.firstDay===true,
+            hitAtMs:cls.hitAtMs??null,eligible:true});
+        }catch(e){return reject(res,409,"SELL_ARM_INVALID");}
+      }
       const disarmLib=require("../lib/kalshi-disarm");
       const verifySession=()=>{
         authenticate(req);
@@ -701,7 +759,7 @@ module.exports=async function handler(req,res){
           const m=discovery.selectMarket(r,"BTC",undefined,Date.now());
           if(m&&Date.parse(m.close_time)<=Date.parse(state.closeTime))return false;
           if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return false;
-          const claim={ticker:m.ticker,closeTime:m.close_time,exchangeIndex:m.exchange_index};
+          const claim=marketClaim(m);
           markets=[patternProof(req,"market",claim)];
           fastArm=require("../lib/kalshi-autonomous").rolloverFastArm(state);
           sellArmBody=null;
@@ -735,8 +793,8 @@ module.exports=async function handler(req,res){
           attempt:record.attempt,cycle:record.cycle,peakUnits:record.peakUnits,lineUnits:record.lineUnits,sellLineUnits:record.sellLineUnits,hitAtMs:record.hitAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,
           bidUnits:record.bidUnits,askUnits:record.askUnits,floorUnits:record.floorUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,
           token:patternProof(req,"receipt",record)}),
-        null, // makeAutoSellArm: no sells in leave-10
-        null, // makeAutoBuybackArm: no repeats in leave-10
+        (record,arm,btc)=>require("../lib/kalshi-deadzone-sell-fast").autoSellArm(record,arm,btc),
+        null, // makeAutoBuybackArm: no repeats
         autonomousEnabled?{enabled:true,chain:chainAutonomous,
           positionToken:null}:null);
     }
