@@ -9,7 +9,7 @@ class KalshiPhoneApiTest {
         // client version and build (CI run number) on every payload.
         val payload = stampClientVersion(
             org.json.JSONObject().put("action", "capabilities"), 1053L)
-        assertEquals("btc-leave10-hit10-150s-hold-v17",
+        assertEquals("btc-leave10-filtered-sell7ema-v18",
             payload.getString("strategyVersion"))
         assertEquals(CLIENT_VERSION, payload.getString("clientVersion"))
         assertEquals("1.4.0", CLIENT_VERSION)
@@ -116,7 +116,7 @@ class KalshiPhoneApiTest {
     }
 
     @Test fun percentChoicesDefaultFiveEveryStart() {
-        assertEquals(listOf(1, 2, 5, 10), KalshiSlowBulkStrategy.PERCENTS)
+        assertEquals(listOf(1, 2, 5, 10, 15, 20, 30, 40, 50), KalshiSlowBulkStrategy.PERCENTS)
         assertEquals(2, KalshiSlowBulkStrategy.PERCENTS
             .indexOf(KalshiSlowBulkStrategy.DEFAULT_PERCENT))
         assertEquals(5, KalshiSlowBulkStrategy.DEFAULT_PERCENT)
