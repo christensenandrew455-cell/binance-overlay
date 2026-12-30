@@ -3,9 +3,14 @@ const test=require("node:test"),assert=require("node:assert/strict");
 const {DeadZoneFastArm}=require("../lib/kalshi-deadzone-fast");
 const dz=require("../lib/kalshi-deadzone");
 const close=Date.parse("2026-12-05T00:15:00Z"),closeTime=new Date(close).toISOString(),open=close-900000;
-const claim={ticker:"KXBTC15M-26DEC181415-15",exchangeIndex:0,closeTime};
+const claim={ticker:"KXBTC15M-26DEC181415-15",exchangeIndex:0,closeTime,targetUsd:100000};
+const {BtcSeries}=require("../lib/kalshi-btc");
+function passingBtc(){const b=new BtcSeries();
+  for(let t=close-1200000;t<=close-140000;t+=1000)
+    b.push(t,100000+((t-(close-1200000))/1000)*0.01);
+  return b;}
 function arm(seed){return new DeadZoneFastArm({claim,anchorCents:6000,wagerCents:300,percent:5,cycle:1,seed,
- strategyVersion:dz.VERSION,now:()=>close-60000,kalshi:async()=>{throw Error("no order in observe test")},readFunds:async()=>({})});}
+ strategyVersion:dz.VERSION,btc:passingBtc(),now:()=>close-60000,kalshi:async()=>{throw Error("no order in observe test")},readFunds:async()=>({})});}
 const q=(ask,sec)=>({ticker:claim.ticker,closeTime,exchangeIndex:0,observedAt:open+sec*1000,
  streamId:"s",streamSeq:sec,yesBid:ask-100,yesAsk:ask});
 
