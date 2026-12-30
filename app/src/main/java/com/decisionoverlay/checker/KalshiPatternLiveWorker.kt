@@ -383,8 +383,8 @@ internal class KalshiPatternLiveWorker(
     @Synchronized private fun maintainLiveStream(now:Long){
         drainFastEvents()
         if(liveStream==null||!liveStreamArmed)streamOffDeadlineMs=0L
-        // Leave-10: no sell arm, no repeat arm, ever. Fills hold to
-        // settlement; a resting order stays on this stream until it
+        // Filtered leave-10: sell-7 EMA arm while holding, no
+        // repeat buy. A resting order stays on this stream until it
         // fills or the market closes (closing cancels it server-side).
         // Stop revokes this stream's new-order authority. Keep the durable
         // position until its actual orders and settlement reconcile.
@@ -557,7 +557,7 @@ internal class KalshiPatternLiveWorker(
     private var balanceRefreshNeeded=false
     private var lastBalanceAttempt=0L
     private var wager:Long?=ledger.status().let{s->
-        s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&(s.equity?:0L)>s.anchor/2L&&it>=KalshiSlowBulkStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=KalshiSlowBulkStrategy.MIN_BUDGET_CENTS}
+        s.wager.takeIf{s.active&&!s.locked&&s.anchor>0L&&it>=KalshiSlowBulkStrategy.MIN_BUDGET_CENTS&&(s.cash?:0L)>=KalshiSlowBulkStrategy.MIN_BUDGET_CENTS}
     }
     private var lastSettlement=0L
     private var settlementFailures=0;private var nextSettlementAt=0L
@@ -577,8 +577,9 @@ internal class KalshiPatternLiveWorker(
         var remaining:BigDecimal,var attempt:Int=0,var exitReason:String?=null
     )
     private var position:Position?=null
-    private class Sb(val market:KalshiPhoneApi.PatternMarket){
-        val state=KalshiSlowBulkStrategy.State(market.close.toEpochMilli())
+    private inner class Sb(val market:KalshiPhoneApi.PatternMarket){
+        val state=KalshiSlowBulkStrategy.State(market.close.toEpochMilli()).also{
+            it.btc=btc;it.targetUsd=market.targetUsd}
         var prev:KalshiPhoneApi.PatternSample?=null
         var hitPrior:KalshiPhoneApi.PatternSample?=null
         var hit:KalshiPhoneApi.PatternSample?=null
@@ -592,6 +593,9 @@ internal class KalshiPatternLiveWorker(
         var nextSellAt=0L
     }
     private val sbMarkets=linkedMapOf<String,Sb>()
+    // Shared BTC series from server BRTI relay frames; survives
+    // stream rotations, seeds every arm.
+    private val btc=KalshiSlowBulkStrategy.BtcTracker()
     private val marketStakes=hashMapOf<String,Long>() // stake $ pinned per market
     private data class PendingEntry(val market:KalshiPhoneApi.PatternMarket,val rule:KalshiPatternCatalog.Rule,val receipt:KalshiPhoneApi.PatternReceipt)
     private var pendingEntry:PendingEntry?=null
@@ -740,8 +744,12 @@ internal class KalshiPatternLiveWorker(
         if(rearmPendingTicker==m.ticker)rearmPendingTicker=null
         val side=sb.state.side
         val arm=org.json.JSONObject().put("anchorCents",anchor).put("wagerCents",budget)
-            .put("percent",ledger.selectedPercent()).put("cycle",armedCycle)
-            .put("mode","initial").put("autoSell",false).put("autoRepeat",false)
+            .put("percent",ledger.effectivePercent()).put("cycle",armedCycle)
+            .put("sizingMode",if(ledger.isCustomMode())"custom" else "full")
+            .put("dailyNetCents",ledger.dailyNetCents())
+            .put("firstDay",ledger.isFirstDay())
+            .put("btcHistory",btc.exportJson())
+            .put("mode","initial").put("autoSell",true).put("autoRepeat",false)
             .put("strategyVersion",KalshiSlowBulkStrategy.VERSION)
             .put("linesChecksum",KalshiSlowBulkLines.CHECKSUM_SHA256)
             .put("crossSecond",KalshiSlowBulkLines.CROSS_SECOND)
@@ -751,13 +759,45 @@ internal class KalshiPatternLiveWorker(
             arm.put("hitPrior",sb.hitPrior!!.proof).put("hit",sb.hit!!.proof)
         else if(side!=null&&sb.hitAtMs>0L)
             arm.put("phoneSeed",org.json.JSONObject().put("side",side).put("hitAtMs",sb.hitAtMs))
-        ledger.log("SLOWBULK_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} classified=${sb.state.classified} eligible=${sb.state.eligible} hit10AtMs=${sb.state.hit20AtMs} stakeCents=$budget leave10 buy on leave crossing in last 150s at ask, hold to settlement")
+        ledger.log("SLOWBULK_FAST_ARM","market=${m.ticker} cycle=$armedCycle side=${side?:"detect"} classified=${sb.state.classified} eligible=${sb.state.eligible} hit10AtMs=${sb.state.hit20AtMs} stakeCents=$budget btcSamples=${btc.size()} targetUsd=${m.targetUsd} filtered leave10 buy last 150s, sell7 EMA gate")
         return arm
     }
-    /** Leave-10 never sells: fills hold to settlement. No sell arm
-     * is ever built (autoSell=false on the buy arm too). Kept as a
-     * stub so the stream-open path shape is unchanged. */
-    private fun buildSellArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?=null
+    /** Sell-7 EMA arm for a held position (rotation re-arm; the
+     * server also auto-arms in-stream on the buy fill). */
+    private fun buildSellArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?{
+        val m=eligible.singleOrNull()?:return null
+        if(stopped()||m.ticker==sellArmSuppressedTicker)return null
+        if(pendingExit!=null||uncertainExit)return null
+        val p=position;val pending=pendingEntry
+        val token:String;val side:String;val qty:java.math.BigDecimal
+        when{
+            p!=null&&p.market.ticker==m.ticker&&pending==null->{
+                if(p.remaining.signum()<=0)return null
+                token=p.receipt.token;side=p.rule.side;qty=p.remaining}
+            p==null&&pending!=null&&pending.market.ticker==m.ticker->{
+                if(pending.receipt.filled.signum()<=0)return null
+                token=pending.receipt.token;side=pending.rule.side;qty=pending.receipt.filled}
+            else->return null
+        }
+        val sb=sbMarkets[m.ticker]?:return null
+        if(!sb.state.holding||sb.attempt>=KalshiSlowBulkStrategy.MAX_SELL_ATTEMPTS)return null
+        sellArmedTicker=m.ticker;exitOwnerTicker=m.ticker;sellArmedAttempt=sb.attempt+1
+        val arm=org.json.JSONObject().put("position",token)
+            .put("side",side).put("qty",qty.toPlainString())
+            .put("mode","sell7ema")
+            .put("strategyVersion",KalshiSlowBulkStrategy.VERSION)
+            .put("classification",classificationJson(sb.state))
+            .put("cycle",sb.cycle).put("attempt",sellArmedAttempt)
+            .put("autoRepeat",false).put("anchorCents",ledger.status().anchor)
+            .put("wagerCents",marketStakes[m.ticker]?:ledger.dailyStake())
+            .put("percent",ledger.effectivePercent())
+            .put("sizingMode",if(ledger.isCustomMode())"custom" else "full")
+            .put("dailyNetCents",ledger.dailyNetCents())
+            .put("firstDay",ledger.isFirstDay())
+            .put("btcHistory",btc.exportJson())
+        ledger.log("SLOWBULK_SELL_ARM","market=${m.ticker} side=$side qty=$qty sell7 EMA10 falling 15s attempt=$sellArmedAttempt btcSamples=${btc.size()}")
+        return arm
+    }
     /** Zero-fill verification with delayed recheck: fills reads lag
      * (live 2026-12-19 16:56 cycle3 zero-fill, 2467ms round trip, really
      * filled 2; one immediate fills read still said 0, phone re-bought
@@ -860,6 +900,11 @@ internal class KalshiPatternLiveWorker(
     private fun handleFastEvent(e:org.json.JSONObject){
         val ticker=e.optString("ticker")
         when(e.optString("type")){
+            "brti"->{
+                val src=e.optLong("sourceMs",0L)
+                val price=e.optString("price").toDoubleOrNull()
+                if(src>0L&&price!=null)btc.push(src,price)
+            }
             "fast_result"->{
                 val m=marketForTicker(ticker)?:run{
                     if(fastResultNoMarketDegrades(exposure())){
@@ -913,6 +958,7 @@ internal class KalshiPatternLiveWorker(
                             queueEntry(PendingEntry(m,rule,adopted))
                             ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
                             sb.state.seedSide(side);seedClassificationFrame(sb.state,result);sb.state.onBuyFilled(null,KalshiServerClock.nowMs())
+                            exitOwnerTicker=ticker;autoSellDeadlineMs=KalshiServerClock.nowMs()+15_000L
                             recoverAccounting(KalshiServerClock.nowMs())
                             return
                         }
@@ -928,7 +974,10 @@ internal class KalshiPatternLiveWorker(
                     sb.receipt=receipt;sb.totalBought+=receipt.filled;sb.attempt=0;sb.rejectedAttempts=0;noteFill();exitOwnerTicker=null
                     queueEntry(PendingEntry(m,rule,receipt))
                     ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
-                    sb.state.seedSide(side);seedClassificationFrame(sb.state,result);sb.state.onBuyFilled(null,KalshiServerClock.nowMs()) // holding state starts at fill, not accounting; hold to settlement, no sell
+                    sb.state.seedSide(side);seedClassificationFrame(sb.state,result);sb.state.onBuyFilled(null,KalshiServerClock.nowMs())
+                    // Server auto-arms sell-7 EMA in-stream; sell_armed
+                    // frame confirms. Until then/deadline, no phone sell.
+                    exitOwnerTicker=ticker;autoSellDeadlineMs=KalshiServerClock.nowMs()+15_000L
                     recoverAccounting(KalshiServerClock.nowMs())
                 }catch(ex:Exception){force("SLOWBULK_FAST_RESULT_REVIEW: "+errorCode(ex))}
             }
@@ -1009,7 +1058,7 @@ internal class KalshiPatternLiveWorker(
                 // verdict, never buy or re-arm this market, server stops
                 // watching it (stream gating closes the stream).
                 sbMarkets[ticker]?.state?.let{seedClassificationFrame(it,e)}
-                val ineligibleVerdict=reason.contains("INELIGIBLE")||reason.contains("CROSSED_30")
+                val ineligibleVerdict=reason.contains("INELIGIBLE")||reason.contains("CROSSED_30")||reason.startsWith("FILTERED_")||reason.startsWith("DAILY_PROFIT_CUTOFF")
                 if(ineligibleVerdict){
                     sbMarkets[ticker]?.state?.seedClassification(false,reason)
                     armSuppressedTicker=ticker
@@ -1332,8 +1381,9 @@ internal class KalshiPatternLiveWorker(
                 "priorAsk=${evidencePrior.quote.ask(rule.side)}@${evidencePrior.quote.observedAt.toEpochMilli()} "+
                 "entryAsk=${entry.quote.ask(rule.side)}@${entry.quote.observedAt.toEpochMilli()}")
             val receipt=api.patternBuy(rule,hitPrior,hit,evidencePrior,entry,
-                sb.state.lastTrigger.movePointRight(2).toInt(),sb.cycle,ledger.selectedPercent(),anchor,budget,
-                "initial",sb.state.dt30Ms?:-1L,sb.state.hit40AtMs)
+                sb.state.lastTrigger.movePointRight(2).toInt(),sb.cycle,ledger.effectivePercent(),anchor,budget,
+                "initial",sb.state.dt30Ms?:-1L,sb.state.hit40AtMs,
+                m.proof,btc.exportJson(),ledger.dailyNetCents(),ledger.isFirstDay())
             ledger.log("SLOWBULK_BUY","market=${m.ticker} side=${rule.side} trigger=${sb.state.lastTrigger} cycle=${sb.cycle} order=${receipt.orderId} filled=${receipt.filled} remaining=${receipt.remaining} limitUnits=${receipt.limitUnits}")
             if(receipt.remaining.signum()>0){
                 // Resting maker order: record and hold to settlement.
@@ -1382,7 +1432,7 @@ internal class KalshiPatternLiveWorker(
                     ?:if("PATTERN_NOT_MATCHED" in code)"NONE_RETURNED_BY_SERVER" else code
                 ledger.log("SLOWBULK_BUY_REJECTED","market=${m.ticker} code=$code reason=$reason "+
                     "side=${rule.side} trigger=${sb.state.lastTrigger} cycle=${sb.cycle} "+
-                    "percent=${ledger.selectedPercent()} stakeCents=$budget "+
+                    "percent=${ledger.effectivePercent()} stakeCents=$budget "+
                     "hitPriorAsk=${hitPrior.quote.ask(rule.side)}@${hitPrior.quote.observedAt.toEpochMilli()} "+
                     "hitAsk=${hit.quote.ask(rule.side)}@${hit.quote.observedAt.toEpochMilli()} "+
                     "priorAsk=${evidencePrior.quote.ask(rule.side)}@${evidencePrior.quote.observedAt.toEpochMilli()} "+
@@ -1430,12 +1480,12 @@ internal class KalshiPatternLiveWorker(
         }
         sb.nextSellAt=nowMs+KalshiSlowBulkStrategy.SELL_RETRY_MS
         sb.pendingSell=signal;sb.attempt++
-        val reason=sb.state.sellReason(sample.quote.ask(p.rule.side),sample.quote.observedAt.toEpochMilli())?:sb.state.lastSellReason?:"SLOWBULK_LINE_SELL"
+        val reason=sb.state.sellReason(sample.quote.bid(p.rule.side),sample.quote.observedAt.toEpochMilli())?:sb.state.lastSellReason?:"SELL7_EMA10_FALLING"
         sb.state.noteSellReason(reason)
         ledger.log("SLOWBULK_SELL","market=${m.ticker} side=${p.rule.side} sellLine=${sb.state.lastSellLine} ask=${sample.quote.ask(p.rule.side)} bid=${sample.quote.bid(p.rule.side)} floor=${sb.state.sellFloor()} reason=$reason attempt=${sb.attempt}")
         ledger.patternExitPending(m.ticker,reason)
         try{
-            val receipt=api.patternSell(p.receipt,sample,sb.attempt,sb.state.sellFloor().movePointRight(2).toInt())
+            val receipt=api.patternSell(p.receipt,sample,sb.attempt,sb.state.sellFloor().movePointRight(2).toInt(),m.proof,btc.exportJson())
             if(receipt.filled.signum()>0)noteFill() else missed("sell",m.ticker,"FILLED_0")
             ledger.patternReceiptRecorded(m.ticker,receipt,exit=true)
             queueExit(receipt,m.ticker);ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING");lastFillRead=0L
@@ -1584,8 +1634,8 @@ internal class KalshiPatternLiveWorker(
         // Exits are line-based; the actual fill price moves nothing.
         sbMarkets[e.market.ticker]?.state?.onBuyFilled()
         pendingEntry=null
-        // Leave-10: hold to settlement, no sell arm, no rotation
-        // (rotating would close the stream for nothing).
+        // Server sell-7 EMA arm already live in-stream (auto-arm
+        // on fill); no rotation needed here.
         nextExitPoll=0L
         wager=null
         return true
@@ -1632,7 +1682,8 @@ internal class KalshiPatternLiveWorker(
             if(pendingEntry!=null||queuedEntry!=null)force("SLOWBULK_PARTIAL_SELL_WITH_BUYBACK market=${p.market.ticker} remaining=$remaining")
             ledger.log("PATTERN_EXIT_REMAINING","market=${p.market.ticker} remaining=$remaining; retrying on fresh bid")
             nextExitPoll=if(f.quantity.signum()>0)0L else KalshiServerClock.nowMs()+exitPollMs
-            // Leave-10 never sells; no sell re-arm for any remainder.
+            // Partial sell: re-arm sell-7 EMA for the remainder.
+            if(!stopped())rotateStreamForRearm()
         }
     }
     private fun recoverAccounting(now:Long){
@@ -1842,7 +1893,7 @@ internal class KalshiPatternLiveWorker(
         val sb=sbMarkets[p.market.ticker]?:return false
         if(!sb.state.holding||!KalshiSlowBulkStrategy.sellRetryDue(sb.nextSellAt,now))return false
         val last=sb.prev?:return false
-        return sb.state.sellDue(last.quote.ask(p.rule.side),last.quote.observedAt.toEpochMilli())
+        return sb.state.sellDue(last.quote.bid(p.rule.side),last.quote.observedAt.toEpochMilli())
     }
     private fun managePosition(q:KalshiPhoneApi.PatternSample){
         val p=position?:return
@@ -1875,7 +1926,7 @@ internal class KalshiPatternLiveWorker(
         val s=ledger.status()
         val equity=s.equity?:return 0L
         val cash=s.cash?:return 0L
-        if(s.anchor<=0L||equity<=s.anchor/2L||!entryAllowed(ticker))return 0L
+        if(s.anchor<=0L||!entryAllowed(ticker))return 0L // no drawdown gate: 50% sizing by design
         // Andrew: compounding per MARKET. Stake $ pinned at first arm/buy
         // of a market (contracts vary by price); % recalculated only for
         // the next market from the updated balance (balance itself only
@@ -2028,7 +2079,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","LEAVE-10 BTC only; first side ask hits 10c locks; buy once when it leaves back up through 10c with <=150s left at current ask (IOC limit 99c, no max price), hold to settlement, no sell/stop/repeat; percent=${ledger.selectedPercent()}% per buy pinned per market, stake capped $304, contracts=floor(stake/ask), never rounded up; server stream watches from market start; -10%/+25% daily cutoffs; version=${KalshiSlowBulkStrategy.VERSION}")
+        ledger.log("PATTERN_LIVE","FILTERED LEAVE-10 BTC only; first side ask hits 10c locks; buy once at first leave back up through 10c <=150s left only if before 9PM ET + BTC within $34 of target + BTC not falling 60s + 5min range <$190; sell at bid<=7c only if BTC EMA10 falling 15s else hold settlement; mode=${if(ledger.isCustomMode())"CUSTOM_TEST percent=${ledger.selectedPercent()}" else "FULL_AUTOMATIC (<$3000 50%, >=$3000 ~$200/buy)"} stakeCents=${ledger.dailyStake()} capped $304 contracts=floor(stake/ask); daily profit cutoff $2000 firstDay=${ledger.isFirstDay()} (first day exempt); version=${KalshiSlowBulkStrategy.VERSION}")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
