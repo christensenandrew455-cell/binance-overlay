@@ -67,13 +67,45 @@ internal object KalshiLedgerRules {
 
 /** Single-account, durable journal. Never stores API secrets. */
 internal class KalshiPhoneLedger(context: Context) :
-    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 9) {
+    SQLiteOpenHelper(context, "kalshi_phone_trades.db", null, 10) {
     val traceDirectory=java.io.File(context.applicationContext.filesDir,"kalshi-live-traces")
     @Volatile var liveTrace:KalshiLivePriceTrace?=null
     private val zone = ZoneId.of("America/New_York")
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
     @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
     @Synchronized fun selectedPercent():Int=readableDatabase.rawQuery("SELECT percent FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)}
+    /** Custom balance = test mode (Andrew picks %); full = automatic. */
+    @Synchronized fun isCustomMode():Boolean=readableDatabase.rawQuery("SELECT custom_mode FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)!=0}
+    @Synchronized fun effectivePercent():Double=
+        KalshiSlowBulkStrategy.effectivePercent(liveBalance(),isCustomMode(),selectedPercent())
+    /** First trading day (first START on this strategy) is exempt
+     * from the $2,000/day profit cutoff; every later day is capped. */
+    @Synchronized fun firstTradingDay():String=readableDatabase.rawQuery("SELECT first_day FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());it.getString(0)?:""}
+    @Synchronized fun isFirstDay(now:Instant=Instant.now()):Boolean=
+        firstTradingDay()==KalshiSlowBulkStrategy.day(now)
+    @Synchronized fun dailyNetCents(now:Instant=Instant.now()):Long{
+        val db=readableDatabase
+        var net=strategyNet(db,now)
+        // Sold flat but not yet settlement-accounted: realized P&L
+        // already counts toward the $2,000/day cutoff before the
+        // next market arms (no overshoot by one market).
+        val date=now.atZone(zone).toLocalDate()
+        val from=date.atStartOfDay(zone).toInstant().toEpochMilli()
+        val to=date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        db.rawQuery("""SELECT paid_micros,fees_micros,returned_micros,remaining
+            FROM pattern_orders WHERE status IN ('OPEN','EXIT_PENDING')
+            AND rule_id IN (?,?) AND created>=? AND created<?""",
+            arrayOf(KalshiLedgerRules.LEGACY_FAST_RULE_ID.toString(),
+                KalshiSlowBulkStrategy.RULE_ID.toString(),
+                from.toString(),to.toString())).use{rows->
+            while(rows.moveToNext()){
+                val remaining=rows.getString(3)?.toBigDecimalOrNull()
+                if(remaining!=null&&remaining.signum()==0&&rows.getLong(2)>0L)
+                    net+=KalshiLedgerRules.pnlCents(rows.getLong(2)-rows.getLong(0)-rows.getLong(1))
+            }
+        }
+        return net
+    }
     /** Manual watch-mode switch (Andrew 2026-12-18): false=Regular
      * (phone watches, server on at 35), true=Server Only (server stream
      * armed all market, detects hit-20 itself). Persisted preference,
@@ -106,7 +138,7 @@ internal class KalshiPhoneLedger(context: Context) :
             log("STOP_POSITION_LEFT_OPEN","market=${t.ticker} side=${t.side} status=${t.status} remaining=${t.remaining} paidMicros=${t.paidMicros} feesMicros=${t.feeMicros} returnedMicros=${t.returnedMicros}; no further orders; settles on Kalshi on its own; reconcile at next START")
         if(fundingPending()!=null)log("STOP_FUNDING_LEFT_PENDING","funding transfer record kept; reconcile at next START; no new orders")
     }
-    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiSlowBulkStrategy.DEFAULT_PERCENT){
+    @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiSlowBulkStrategy.DEFAULT_PERCENT,custom:Boolean=false){
         require(percent in KalshiSlowBulkStrategy.PERCENTS)
         check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
         require(balance in 1L..9_007_199_254_740_991L)
@@ -119,14 +151,16 @@ internal class KalshiPhoneLedger(context: Context) :
             val saved=db.rawQuery("SELECT day,opening_cents FROM daily_settings WHERE id=1",null).use{
                 check(it.moveToFirst());Pair(it.getString(0),it.getLong(1))
             }
-            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=?,percent=?,session_started_ms=? WHERE id=1",
-                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor,percent,System.currentTimeMillis()))
+            db.execSQL("UPDATE live_settings SET balance_cents=?,trail_cents=0,session_anchor=?,percent=?,custom_mode=?,session_started_ms=? WHERE id=1",
+                arrayOf(balance,if(anchor<=0||previous!=balance)balance else anchor,percent,if(custom)1 else 0,System.currentTimeMillis()))
             // Changing the session allocation must not clear the same-day cutoff.
             if(saved.first!=today||saved.second<=0L)setDayStake(db,today,balance)
-            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stake(balance,percent)))
+            // First START ever on this strategy stamps the exempt first day.
+            db.execSQL("UPDATE daily_settings SET first_day=? WHERE id=1 AND (first_day IS NULL OR first_day='')",arrayOf(today))
+            db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stakeFor(balance,custom,percent)))
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
-        log("SESSION_BUDGET","selectedCents=$balance percent=$percent mode=ADAPTIVE nextStakeCents=${KalshiSlowBulkStrategy.stake(balance,percent)}")
+        log("SESSION_BUDGET","selectedCents=$balance mode=${if(custom)"CUSTOM_TEST percent=$percent" else "FULL_AUTOMATIC"} firstDay=${isFirstDay()} nextStakeCents=${KalshiSlowBulkStrategy.stakeFor(balance,custom,percent)}")
     }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
@@ -146,19 +180,19 @@ internal class KalshiPhoneLedger(context: Context) :
         createDailySettings(db)
     }
     private fun createLiveSettings(db:SQLiteDatabase){
-        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT ${KalshiSlowBulkStrategy.DEFAULT_PERCENT},session_started_ms INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS live_settings(id INTEGER PRIMARY KEY CHECK(id=1),balance_cents INTEGER NOT NULL,trail_cents INTEGER NOT NULL,session_anchor INTEGER NOT NULL DEFAULT 0,percent INTEGER NOT NULL DEFAULT ${KalshiSlowBulkStrategy.DEFAULT_PERCENT},session_started_ms INTEGER NOT NULL DEFAULT 0,custom_mode INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("INSERT OR IGNORE INTO live_settings(id,balance_cents,trail_cents) VALUES(1,?,?)",arrayOf(livePrefs.getLong("balanceCents",0L),livePrefs.getInt("trailCents",Kalshi60LiveStrategy.DEFAULT_TRAIL)))
     }
     private fun createDailySettings(db:SQLiteDatabase){
-        db.execSQL("CREATE TABLE IF NOT EXISTS daily_settings(id INTEGER PRIMARY KEY CHECK(id=1),day TEXT NOT NULL,opening_cents INTEGER NOT NULL,paused INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS daily_settings(id INTEGER PRIMARY KEY CHECK(id=1),day TEXT NOT NULL,opening_cents INTEGER NOT NULL,paused INTEGER NOT NULL DEFAULT 0,first_day TEXT NOT NULL DEFAULT '')")
         db.execSQL("INSERT OR IGNORE INTO daily_settings(id,day,opening_cents) VALUES(1,'',0)")
     }
     private fun setDayStake(db:SQLiteDatabase,day:String,opening:Long){
         db.execSQL("UPDATE daily_settings SET day=?,opening_cents=?,paused=0 WHERE id=1",arrayOf(day,opening))
-        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stake(opening,selectedPercent())))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stakeFor(opening,isCustomMode(),selectedPercent())))
     }
     @Synchronized fun dailyStake(now:Instant=Instant.now()):Long =
-        KalshiSlowBulkStrategy.stake(liveBalance(),selectedPercent())
+        KalshiSlowBulkStrategy.stakeFor(liveBalance(),isCustomMode(),selectedPercent())
     @Synchronized fun refreshDailyStake(now:Instant=Instant.now()):Boolean {
         val today=KalshiSlowBulkStrategy.day(now)
         val db=writableDatabase
@@ -172,17 +206,20 @@ internal class KalshiPhoneLedger(context: Context) :
         }finally{db.endTransaction()}
     }
     @Synchronized fun sessionAnchor():Long=readableDatabase.rawQuery("SELECT session_anchor FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
-    @Synchronized fun dailyProfitReached(now:Instant=Instant.now()):Boolean =
-        readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
+    @Synchronized fun dailyProfitReached(now:Instant=Instant.now()):Boolean {
+        val paused=readableDatabase.rawQuery("SELECT day,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());it.getString(0)==KalshiSlowBulkStrategy.day(now)&&it.getInt(1)!=0
         }
+        return paused||KalshiSlowBulkStrategy.dailyCutoffHit(dailyNetCents(now),isFirstDay(now))
+    }
     @Synchronized fun dailyCutoffReason(now:Instant=Instant.now()):String? {
         val today=KalshiSlowBulkStrategy.day(now)
         val row=readableDatabase.rawQuery("SELECT day,opening_cents,paused FROM daily_settings WHERE id=1",null).use{
             check(it.moveToFirst());Triple(it.getString(0),it.getLong(1),it.getInt(2))
         }
-        if(row.first!=today||row.third==0)return null
-        return if(row.third==2)"DAILY_LOSS_CUTOFF" else "DAILY_PROFIT_CUTOFF"
+        if(row.first==today&&row.third!=0)return "DAILY_PROFIT_CUTOFF"
+        return if(KalshiSlowBulkStrategy.dailyCutoffHit(dailyNetCents(now),isFirstDay(now)))
+            "DAILY_PROFIT_CUTOFF" else null
     }
     private fun strategyNet(db:SQLiteDatabase,now:Instant):Long {
         val date=now.atZone(zone).toLocalDate()
@@ -206,15 +243,15 @@ internal class KalshiPhoneLedger(context: Context) :
         val after=Kalshi60LiveStrategy.balanceAfterTrade(before,pnl)
         if(saved.first!=day||saved.second<=0L)setDayStake(db,day,if(KalshiSlowBulkStrategy.day(Instant.ofEpochMilli(settledAt))==day)before else after)
         db.execSQL("UPDATE live_settings SET balance_cents=? WHERE id=1",arrayOf(after))
-        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stake(after,selectedPercent())))
+        db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stakeFor(after,isCustomMode(),selectedPercent())))
         if(KalshiLedgerRules.isFastReviewRule(ruleId)){
             val row=db.rawQuery("SELECT opening_cents,paused FROM daily_settings WHERE id=1",null).use{check(it.moveToFirst());Pair(it.getLong(0),it.getInt(1))}
             val net=strategyNet(db,now)
-            val reason=KalshiSlowBulkStrategy.cutoff(row.first,net)
-            log("DAILY_NET","day=$day openingCents=${row.first} netCents=$net balanceCents=$after nextStakeCents=${KalshiSlowBulkStrategy.stake(after,selectedPercent())}")
+            val reason=KalshiSlowBulkStrategy.cutoff(row.first,net,isFirstDay(now))
+            log("DAILY_NET","day=$day openingCents=${row.first} netCents=$net balanceCents=$after firstDay=${isFirstDay(now)} nextStakeCents=${KalshiSlowBulkStrategy.stakeFor(after,isCustomMode(),selectedPercent())}")
             if(reason!=null&&row.second==0){
-                db.execSQL("UPDATE daily_settings SET paused=? WHERE id=1",arrayOf(if(reason=="DAILY_LOSS_CUTOFF")2 else 1))
-                log(reason,"day=$day openingCents=${row.first} realizedNetCents=$net; no new entries until midnight Eastern")
+                db.execSQL("UPDATE daily_settings SET paused=1 WHERE id=1")
+                log(reason,"day=$day openingCents=${row.first} realizedNetCents=$net capCents=${KalshiSlowBulkStrategy.DAILY_PROFIT_CAP_CENTS}; no new entries until midnight Eastern")
             }
         }
         log("LIVE_BALANCE","beforeCents=$before netPnlCents=$pnl balanceCents=$after")
@@ -249,6 +286,8 @@ internal class KalshiPhoneLedger(context: Context) :
         addColumnIfMissing(db,"live_settings","session_anchor","INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(db,"live_settings","percent","INTEGER NOT NULL DEFAULT ${KalshiSlowBulkStrategy.DEFAULT_PERCENT}")
         addColumnIfMissing(db,"live_settings","session_started_ms","INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db,"live_settings","custom_mode","INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db,"daily_settings","first_day","TEXT NOT NULL DEFAULT ''")
         if(old<7)db.execSQL("UPDATE daily_settings SET day='',opening_cents=0,paused=0 WHERE id=1")
     }
     private fun createFundingJournal(db:SQLiteDatabase){
@@ -834,14 +873,12 @@ internal class KalshiPhoneLedger(context: Context) :
             return "UNKNOWN_ORDER: review before restarting"
         }
         updateFunds(funds)
-        if(s.anchor>0L && funds.equityCents<=s.anchor/2L){
-            forceStop("50% drawdown: automatic trading locked")
-            return "LOCKED: 50% drawdown"
-        }
+        // No 50% drawdown lock: Andrew sizing is 50%/buy under
+        // $3,000 (2026-12-30), so one settling loss halves the
+        // balance by design and trading must continue compounding.
         val manual=liveBalance()
         if(manual<=0L)return "Set trading balance first"
         if(manual>funds.cashCents)return "Trading balance exceeds available cash"
-        if(sessionAnchor()>0L&&manual<=sessionAnchor()/2L){forceStop("50% session drawdown: automatic trading locked");return "LOCKED: 50% session drawdown"}
         val anchor=if(s.anchor == 0L) funds.equityCents else s.anchor
         refreshDailyStake()
         val wager=dailyStake()
@@ -891,13 +928,7 @@ internal class KalshiPhoneLedger(context: Context) :
         var s=status()
         if (!s.active || s.locked) return null
         if(s.anchor <= 0) { forceStop("INVALID_ANCHOR"); return null }
-        if (funds.equityCents <= s.anchor / 2) {
-            forceStop("50% drawdown: automatic trading locked")
-            return null
-        }
-        if(sessionAnchor()>0L&&liveBalance()<=sessionAnchor()/2L){
-            forceStop("50% session drawdown: automatic trading locked");return null
-        }
+        // No drawdown lock (50% sizing by design, see activate()).
         // Roll the Eastern day: opening becomes the current session
         // balance and yesterday's cutoff latch clears. A position held
         // over midnight settles into the new day's net (applyLivePnl).
