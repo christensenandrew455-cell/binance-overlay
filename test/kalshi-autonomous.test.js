@@ -22,7 +22,7 @@ test("buy arm serializes lock seed for autonomous chain, round-trips",()=>{
   const body=serializeFastArm(arm);
   assert.equal(body.strategyVersion,dz.VERSION);
   assert.equal(body.side,"YES");assert.equal(body.hitAtMs,open+241000);
-  assert.equal(body.wagerCents,300);assert.equal(body.autoSell,false);
+  assert.equal(body.wagerCents,300);assert.equal(body.autoSell,true);
   assert.equal(body.autoRepeat,false);assert.equal(body.mode,"initial");
   assert.equal(body.classification.classified,false);
   assert.equal(body.classification.hit20AtMs,open+241000);
@@ -39,11 +39,13 @@ test("buy arm serializes lock seed for autonomous chain, round-trips",()=>{
   assert.equal(serializeFastArm(fresh).side,undefined);
 });
 
-test("no sell/repeat chain: serializeSellArm always null, repeat mode dead",()=>{
+test("sell arm chains with token; repeat mode dead",()=>{
   const sell=new DeadZoneSellArm({claim,side:"YES",qty:"2.00",cycle:1,attempt:1,
     strategyVersion:dz.VERSION,kalshi:async()=>{}});
-  assert.equal(serializeSellArm(sell,null),null);
-  assert.equal(serializeSellArm(sell,"signed-token"),null);
+  assert.equal(serializeSellArm(sell,null),null); // no token, no chain
+  const body=serializeSellArm(sell,"signed-token");
+  assert.equal(body.position,"signed-token");assert.equal(body.qty,"2");
+  assert.equal(body.strategyVersion,dz.VERSION);
   assert.throws(()=>new DeadZoneFastArm({claim,anchorCents:6000,wagerCents:300,percent:5,
     cycle:3,seed:clsSeed,mode:"repeat",strategyVersion:dz.VERSION,
     now:()=>close-60000,kalshi:async()=>{}}),/FAST_ARM_PARAMS/);
@@ -53,7 +55,9 @@ test("rollover arm is fresh cycle 1 leave-10, rejects bad stake",()=>{
   const body=rolloverFastArm({anchorCents:6000,wagerCents:300,percent:5});
   assert.equal(body.cycle,1);assert.equal(body.mode,"initial");
   assert.equal(body.strategyVersion,dz.VERSION);
-  assert.equal(body.autoSell,false);assert.equal(body.autoRepeat,false);
+  assert.equal(body.autoSell,true);assert.equal(body.autoRepeat,false);
+  assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:300,percent:50,dailyNetCents:200000}),null);
+  assert.ok(rolloverFastArm({anchorCents:6000,wagerCents:300,percent:50,dailyNetCents:999999,firstDay:true}));
   assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:10,percent:5}),null);
   assert.equal(rolloverFastArm({anchorCents:6000,wagerCents:30401,percent:5}),null);
   assert.equal(rolloverFastArm({anchorCents:0,wagerCents:300,percent:5}),null);
