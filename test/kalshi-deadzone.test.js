@@ -5,13 +5,15 @@ const close=Date.parse("2026-12-05T00:15:00Z");
 const q=(yesBid,yesAsk,at)=>({ticker:"KXBTC15M-TEST",closeTime:new Date(close).toISOString(),exchangeIndex:0,observedAt:at,yesBid,yesAsk});
 
 test("leave-10 identity and constants",()=>{
- assert.equal(s.VERSION,"btc-leave10-hit10-150s-hold-v17");
+ assert.equal(s.VERSION,"btc-leave10-filtered-sell7ema-v18");
  assert.equal(s.RULE_ID,95);
  assert.equal(s.HIT_UNITS,1000);assert.equal(s.BUY_UNITS,9900);
  assert.equal(s.WINDOW_MS,150000);
  assert.equal(s.MAX_CONTRACTS,10000);assert.equal(s.MIN_BUDGET_CENTS,11);
  assert.equal(s.STAKE_CAP_CENTS,30400);
- assert.deepEqual(s.PERCENTS,[1,2,5,10]);assert.equal(s.DEFAULT_PERCENT,5);
+ assert.deepEqual(s.PERCENTS,[1,2,5,10,15,20,30,40,50]);assert.equal(s.DEFAULT_PERCENT,5);
+ assert.equal(s.SELL_UNITS,700);assert.equal(s.DAILY_PROFIT_CAP_CENTS,200000);
+ assert.equal(s.SELL_REASON,"SELL7_EMA10_FALLING");
  assert.equal(s.buyLimit(),9900);assert.equal(s.sizingUnits(1430),1430);
 });
 
@@ -22,7 +24,9 @@ test("stake: exact percent, never rounds up, $304 cap",()=>{
  assert.equal(s.stake(1000000,5),30400);
  assert.equal(s.stake(500000,10),30400);
  assert.equal(s.stake(607999,5),30399);
- assert.throws(()=>s.stake(6000,3),/INVALID_RISK_STATE/);
+ assert.equal(s.stake(6000,3),180); // fractional/effective percents ok
+ assert.throws(()=>s.stake(6000,51),/INVALID_RISK_STATE/); // max 50% ever
+ assert.throws(()=>s.stake(6000,0),/INVALID_RISK_STATE/);
 });
 
 test("contracts: floor(stake/ask), too small = 0, wager bounds",()=>{
@@ -93,4 +97,22 @@ test("classification shape kept, round-trip",()=>{
   {side:"YES",hitAtMs:123,windowAtMs:456,cross40AtMs:456,
    crossed30Before:undefined,eligible:true});
  assert.deepEqual(s.parseClassification(null),{});
+});
+
+test("sizing: full automatic 50% under $3000, ~$200 at/above; custom chosen %",()=>{
+ assert.equal(s.stakeFor(6000,"full"),3000); // $60 -> $30
+ assert.equal(s.stakeFor(299999,"full"),30400); // 50% capped $304
+ assert.equal(s.stakeFor(300000,"full"),20000); // ~$200/buy
+ assert.equal(s.stakeFor(1000000,"full"),20000);
+ assert.equal(s.stakeFor(6000,"custom",5),300);
+ assert.equal(s.stakeFor(6000,"custom",50),3000);
+ assert.throws(()=>s.stakeFor(6000,"custom",51),/INVALID_RISK_STATE/);
+ assert.ok(Math.abs(s.effectivePercent(300000,"full")-6.6667)<0.001);
+ assert.equal(s.effectivePercent(6000,"full"),50);
+});
+test("daily cutoff: $2000 net, first day exempt",()=>{
+ assert.equal(s.dailyCutoffHit(199999,false),false);
+ assert.equal(s.dailyCutoffHit(200000,false),true);
+ assert.equal(s.dailyCutoffHit(99999999,true),false);
+ assert.equal(s.dailyCutoffHit(-5000,false),false);
 });
