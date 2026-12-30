@@ -29,8 +29,17 @@ function fake(){
    throw Error("unexpected path "+method+" "+path);
   }};
 }
+const {BtcSeries}=require("../lib/kalshi-btc");
+function passingBtc(dir=1){const b=new BtcSeries();
+  for(let t=close-1200000;t<=close-140000;t+=1000)
+    b.push(t,100000+dir*((t-(close-1200000))/1000)*0.01);
+  return b;}
+function fallingBtc(){const b=new BtcSeries();
+  for(let t=close-600000;t<=close;t+=1000)b.push(t,100050-((t-(close-600000))/1000)*0.1);
+  return b;}
 const base={marketFunds:funds,hitPrior,hit,prior,entry,id:RULE_ID,mirrored:false,
-  markUnits:1430,cycle:1,percent:5,anchorCents:6000,wagerCents:300,now:()=>entryAt+1000};
+  markUnits:1430,cycle:1,percent:5,anchorCents:6000,wagerCents:300,
+  btc:passingBtc(),targetUsd:100000,now:()=>entryAt+1000};
 
 test("signed evidence: exact time, direction, same coin, no mirrored assumption",()=>{
  const p={ticker,closeTime,exchangeIndex:2,observedAt:close-12*60000,yesBid:6900,yesAsk:7100};
@@ -68,7 +77,7 @@ test("enter places IOC limit-99c buy at ask, filled receipt",async()=>{
 test("enter NO side: ask-side price 0.0100",async()=>{
  const flip=q=>({...q,yesBid:10000-q.yesAsk,yesAsk:10000-q.yesBid});
  const f=fake();
- const p=await enter({...base,kalshi:f.kalshi,mirrored:true,
+ const p=await enter({...base,kalshi:f.kalshi,mirrored:true,btc:passingBtc(-1),
    hitPrior:flip(hitPrior),hit:flip(hit),prior:flip(prior),entry:flip(entry)});
  assert.equal(p.rule.side,"NO");
  assert.equal(f.writes[0].side,"ask");assert.equal(f.writes[0].price,"0.0100");
@@ -118,12 +127,27 @@ test("requireFunded: destination cash must cover count*ask",async()=>{
  assert.equal(p.receipt.filled,"20.00");
 });
 
-test("exit disabled: leave-10 holds to settlement, no order",async()=>{
+test("exit: sell at bid<=7c only if EMA falling; filters/cutoff block enter",async()=>{
  const f=fake();
  const p=await enter({...base,kalshi:f.kalshi});
- await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:entry,attempt:1,now:()=>entryAt+1000}),
-   /PATTERN_EXIT_DISABLED_LEAVE10_HOLD_TO_SETTLEMENT/);
- assert.equal(f.writes.length,1); // only the buy
+ f.setPositions([{ticker,exchange_index:2,position_fp:"20.00"}]);
+ const sellQuote={ticker,closeTime,exchangeIndex:2,observedAt:close-60000,yesBid:700,yesAsk:800};
+ // EMA rising (passingBtc rises): no sell
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,quote:sellQuote,attempt:1,
+   btc:passingBtc(),targetUsd:100000,now:()=>close-59000}),/PATTERN_EXIT_EMA_NOT_FALLING/);
+ // bid above 7c: no sell
+ await assert.rejects(exit({kalshi:f.kalshi,position:p,
+   quote:{...sellQuote,yesBid:800,yesAsk:900},attempt:1,
+   btc:fallingBtc(),targetUsd:100000,now:()=>close-59000}),/PATTERN_EXIT_NOT_AT_7C/);
+ const r=await exit({kalshi:f.kalshi,position:p,quote:sellQuote,attempt:1,
+   btc:fallingBtc(),targetUsd:100000,now:()=>close-59000});
+ assert.equal(r.reason,"SELL7_EMA10_FALLING");
+ assert.equal(f.writes.length,2); // buy + sell
+ // enter blocked by filter + cutoff
+ await assert.rejects(enter({...base,kalshi:fake().kalshi,btc:new BtcSeries()}),
+   /PATTERN_FILTERED_BTC_DATA_MISSING/);
+ await assert.rejects(enter({...base,kalshi:fake().kalshi,dailyNetCents:200000}),
+   /PATTERN_DAILY_PROFIT_CUTOFF_2000/);
 });
 
 test("exit-only bid does not require an opposite book",()=>{
