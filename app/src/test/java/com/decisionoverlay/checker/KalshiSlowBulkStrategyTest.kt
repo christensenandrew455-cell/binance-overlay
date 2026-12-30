@@ -16,16 +16,19 @@ class KalshiSlowBulkStrategyTest {
             Instant.ofEpochMilli(open + sec * 1000L), yesBid, yesBid + BigDecimal.ONE)
     }
     // Passing BTC: within $34 of target, rising, tiny 5-min range.
+    // Stop at +810s: pushing through close would let the tracker's
+    // 420s retention prune the 5-min window the buy at +751s needs
+    // (live samples arrive in real time, never from the future).
     private fun passingBtc(dir: Double = 1.0): KalshiSlowBulkStrategy.BtcTracker {
         val b = KalshiSlowBulkStrategy.BtcTracker()
         var t = open - 600_000L
-        while (t <= close) { b.push(t, 100000.0 + dir * (t - (open - 600_000L)) / 1000.0 * 0.01); t += 1000L }
+        while (t <= open + 810_000L) { b.push(t, 100000.0 + dir * (t - (open - 600_000L)) / 1000.0 * 0.01); t += 1000L }
         return b
     }
     private fun fallingBtc(): KalshiSlowBulkStrategy.BtcTracker {
         val b = KalshiSlowBulkStrategy.BtcTracker()
         var t = open - 600_000L
-        while (t <= close) { b.push(t, 100050.0 - (t - (open - 600_000L)) / 1000.0 * 0.1); t += 1000L }
+        while (t <= open + 810_000L) { b.push(t, 100050.0 - (t - (open - 600_000L)) / 1000.0 * 0.1); t += 1000L }
         return b
     }
     private fun state(dir: Double = 1.0) = KalshiSlowBulkStrategy.State(close).also {

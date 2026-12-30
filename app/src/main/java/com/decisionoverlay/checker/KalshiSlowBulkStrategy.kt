@@ -313,8 +313,11 @@ internal object KalshiSlowBulkStrategy {
             // FIRST leave crossing in the last 150s decides: every
             // BTC filter must pass or no buy this market.
             if (prevAsk != null && prevAsk > BigDecimal.ZERO && prevAsk <= HIT && ask > HIT && ask < BigDecimal(100)) {
-                val reason = btc?.filterReason(s!!, targetUsd, at)
-                    ?: "BTC_DATA_MISSING"
+                // filterReason returns null on PASS; do not elvis it
+                // into DATA_MISSING (that blocked every phone buy).
+                val tracker = btc
+                val reason = if (tracker == null) "BTC_DATA_MISSING"
+                    else tracker.filterReason(s!!, targetUsd, at)
                 classified = true; hit40AtMs = at
                 if (reason != null) {
                     eligible = false; ineligibleReason = "FILTERED_$reason"
