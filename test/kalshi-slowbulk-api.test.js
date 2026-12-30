@@ -17,7 +17,7 @@ test("capabilities advertise leave-10 version (old phone START stands down)",asy
   assert.equal(r.status,200);
   assert.equal(r.payload.patternScheduleVersion,dz.VERSION);
   assert.equal(r.payload.patternManagedCycleVersion,dz.VERSION);
-  assert.equal(r.payload.patternScheduleVersion,"btc-leave10-hit10-150s-hold-v17");
+  assert.equal(r.payload.patternScheduleVersion,"btc-leave10-filtered-sell7ema-v18");
   assert.notEqual(r.payload.patternScheduleVersion,
     "btc-slowbulk-minutes-hours-nopurple-v15");
 });
