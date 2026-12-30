@@ -189,7 +189,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                 chooseBudget(password,request)
             }.show()
     }
-    private fun authorizeAndStart(password:String,request:Int,customCents:Long?,percent:Int){
+    private fun authorizeAndStart(password:String,request:Int,customCents:Long?,percent:Int,custom:Boolean=false){
                 refresh()
                 Thread({
                     val api=KalshiPhoneApi(this)
@@ -268,7 +268,7 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                             val funds=attempt.getOrThrow()
                             val maximum=minOf(funds.cashCents,funds.equityCents)
                             val cents=customCents?:maximum
-                            val saved=runCatching{require(maximum>0L&&cents in 1L..maximum);ledger.saveLiveSettings(cents,percent)}
+                            val saved=runCatching{require(maximum>0L&&cents in 1L..maximum);ledger.saveLiveSettings(cents,percent,custom)}
                             if(saved.isFailure){
                                 ledger.log("START_REJECTED","INVALID_BUDGET_OR_UNRESOLVED_POSITION maximumCents=$maximum chosenCents=$cents")
                                 cancelStart()
@@ -291,19 +291,27 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         // Provisional only, for the dialog text; the real verified
         // maximum is checked in authorizeAndStart before any trade.
         val provisional=maxOf(ledger.liveBalance(),ledger.status().equity?:0L)
+        // Full = automatic percentage, no choice (Andrew 2026-12-30):
+        // below $3,000 -> 50%, at/above -> ~$200/buy.
+        // Custom = test mode: he chooses the percentage (max 50%).
         fun launchBudget(cents:Long?){
+            if(cents==null){
+                authorizeAndStart(password,request,null,
+                    KalshiSlowBulkStrategy.DEFAULT_PERCENT,custom=false)
+                return
+            }
             val labels=KalshiSlowBulkStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
             var chosen=KalshiSlowBulkStrategy.PERCENTS.indexOf(KalshiSlowBulkStrategy.DEFAULT_PERCENT)
-            AlertDialog.Builder(this).setTitle("Percent of balance per trade")
+            AlertDialog.Builder(this).setTitle("Custom (test) percent per trade")
                 .setSingleChoiceItems(labels,chosen){_,which->chosen=which}
                 .setNegativeButton("Cancel"){_,_->cancelStart()}
                 .setOnCancelListener{cancelStart()}
-                .setPositiveButton("Start"){_,_->authorizeAndStart(password,request,cents,KalshiSlowBulkStrategy.PERCENTS[chosen])}
+                .setPositiveButton("Start"){_,_->authorizeAndStart(password,request,cents,KalshiSlowBulkStrategy.PERCENTS[chosen],custom=true)}
                 .show()
         }
         AlertDialog.Builder(this).setTitle("Trading balance")
-            .setMessage(if(provisional>0L)"Full: all verified spendable funds (last known "+money(provisional)+"). Custom: choose an amount below that balance."
-                        else "Full: all verified spendable funds. Custom: choose an amount below that balance.")
+            .setMessage(if(provisional>0L)"Full: all verified spendable funds (last known "+money(provisional)+"), automatic percent (50% under $3,000, about $200/buy above). Custom (test): choose amount and percent."
+                        else "Full: all verified spendable funds, automatic percent (50% under $3,000, about $200/buy above). Custom (test): choose amount and percent.")
             .setNegativeButton("Cancel"){_,_->cancelStart()}
             .setNeutralButton("Custom"){_,_->
                 val amount=EditText(this).apply{
