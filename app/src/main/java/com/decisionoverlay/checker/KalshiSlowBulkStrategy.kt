@@ -5,17 +5,20 @@ import java.time.Instant
 import java.time.ZoneId
 
 /**
- * Andrew's leave-10 method (approved 2026-12-28): BTC 15m only.
- * First side whose ask hits <=10c locks (cross from >10c). Buy ONCE
- * when that side leaves back up through 10c (prev ask <=10c, now
- * >10c) with <=150 seconds left, at the current ask (taker IOC
- * limit 99c server-side, no max buy price), hold to settlement.
- * No stop, no trailing stop, no sell, once per market. Stake =
- * percent of balance floored, capped at $304/buy; contracts =
- * floor(stake/ask), never rounded up.
+ * Andrew's filtered leave-10 method (approved 2026-12-30): BTC 15m
+ * only. First side ask <=10c locks. Buy ONCE at the FIRST leave
+ * back up through 10c with <=150s left, only if every BTC filter
+ * passes: before 9 PM ET, BTC within $34 of target, BTC not
+ * falling prior 60s (oriented), prior 5-min BTC range < $190.
+ * Sell whole position at bid <=7c only if BTC EMA10 (oriented)
+ * falling over 15s; otherwise hold to settlement. No other
+ * sells/stops/repeats. Sizing: custom = test, chosen % (max 50%);
+ * full = automatic, no choice (<$3,000: 50%; >=$3,000: ~$200/buy).
+ * Stake cap $304; contracts=floor(stake/ask), never rounded up.
+ * Daily profit cutoff $2,000 net, first trading day exempt.
  */
 internal object KalshiSlowBulkStrategy {
-    const val VERSION = "btc-leave10-hit10-150s-hold-v17"
+    const val VERSION = "btc-leave10-filtered-sell7ema-v18"
     // Ledger rule id kept at 95 so unresolved rows/exposure from the
     // previous build still reconcile under the same rule; VERSION is
     // the strategy gate the server checks.
@@ -26,8 +29,14 @@ internal object KalshiSlowBulkStrategy {
     const val MIN_BUDGET_CENTS = 11L
     const val MAX_CONTRACTS = 10_000
     const val MAX_STAKE_CENTS = 30_400L // $304 per buy cap (Andrew)
-    val PERCENTS = listOf(1, 2, 5, 10)
+    // Custom (test) choices only; full is automatic. Max 50% ever.
+    val PERCENTS = listOf(1, 2, 5, 10, 15, 20, 30, 40, 50)
     const val DEFAULT_PERCENT = 5
+    const val MAX_PERCENT = 50
+    const val AUTO_SWITCH_CENTS = 300_000L // $3,000
+    const val AUTO_STAKE_CENTS = 20_000L // ~$200/buy at/above $3,000
+    const val DAILY_PROFIT_CAP_CENTS = 200_000L // $2,000/day
+    val SELL_PRICE = BigDecimal(7)
     val coins = setOf("BTC")
     private val HIT = BigDecimal(10)
     val LIMIT_PRICE = BigDecimal(99)
@@ -35,7 +44,7 @@ internal object KalshiSlowBulkStrategy {
     private val zone = ZoneId.of("America/New_York")
     fun day(now: Instant = Instant.now()) = now.atZone(zone).toLocalDate().toString()
     fun percentStake(balance: Long, percent: Int = DEFAULT_PERCENT): Long {
-        require(percent in PERCENTS)
+        require(percent in 1..MAX_PERCENT)
         // A non-positive balance stakes 0 (cannot trade); never throw inside
         // settlement/heartbeat accounting and strand a settled position.
         if (balance <= 0L) return 0L
@@ -49,17 +58,24 @@ internal object KalshiSlowBulkStrategy {
      * START logs STAKE_TOO_SMALL so this is never silent. */
     fun stake(balance: Long, percent: Int = DEFAULT_PERCENT): Long =
         percentStake(balance, percent)
-    // Daily realized cutoffs retained from the previous live strategy.
-    fun cutoff(opening: Long, net: Long): String? {
-        if (opening <= 0) return null
-        val loss = opening / 10L + if (opening % 10L == 0L) 0L else 1L
-        val profit = opening / 4L + if (opening % 4L == 0L) 0L else 1L
-        return when {
-            net <= -loss -> "DAILY_LOSS_CUTOFF"
-            net >= profit -> "DAILY_PROFIT_CUTOFF"
-            else -> null
-        }
+    /** Andrew sizing: full automatic vs custom test chosen %. */
+    fun stakeFor(balance: Long, custom: Boolean, percent: Int = DEFAULT_PERCENT): Long {
+        if (balance <= 0L) return 0L
+        if (custom) return percentStake(balance, percent)
+        return if (balance < AUTO_SWITCH_CENTS)
+            (balance / 2L).coerceAtMost(MAX_STAKE_CENTS)
+        else AUTO_STAKE_CENTS.coerceAtMost(MAX_STAKE_CENTS)
     }
+    /** Effective % of balance the stake represents (wire value). */
+    fun effectivePercent(balance: Long, custom: Boolean, percent: Int = DEFAULT_PERCENT): Double =
+        if (balance <= 0L) 0.0
+        else minOf(MAX_PERCENT.toDouble(), stakeFor(balance, custom, percent) * 100.0 / balance)
+    // $2,000/day net profit cutoff; first trading day exempt.
+    // Old +25%/-10% cutoffs are gone.
+    fun cutoff(opening: Long, net: Long, firstDay: Boolean = false): String? =
+        if (!firstDay && net >= DAILY_PROFIT_CAP_CENTS) "DAILY_PROFIT_CUTOFF" else null
+    fun dailyCutoffHit(net: Long, firstDay: Boolean): Boolean =
+        !firstDay && net >= DAILY_PROFIT_CAP_CENTS
 
     /** Contracts for the one buy: floor(stake/ask), never rounded
      * up. Stake too small for 1 contract at the ask returns 0. */
@@ -126,14 +142,80 @@ internal object KalshiSlowBulkStrategy {
         connectivityBlocked -> "Connection lost / trade under review — server trading autonomously if armed"
         rejected > 0 -> "Setups seen but orders were rejected"
         errors > 0 -> "Errors are blocking trades"
-        else -> "No leave-10 setup seen (no side hit 10c then left back up through 10c in the last 150 seconds)"
+        else -> "No filtered leave-10 setup seen (hit 10c, leave in last 150s, BTC filters pass)"
     }
 
-    // Legacy sell pacing helpers: leave-10 never sells, but the worker's
-    // (now unreachable) sell-fallback code still references them.
+    // Sell pacing helpers for the sell-7 EMA fallback.
     const val SELL_RETRY_MS = 250L
     const val MAX_SELL_ATTEMPTS = 1000
     fun sellRetryDue(nextAttemptAt: Long, now: Long): Boolean = now >= nextAttemptAt
+
+    /** BTC 1s series (BRTI relay frames), mirror of server
+     * lib/kalshi-btc.js: buy filters + EMA10 sell gate.
+     * Missing/stale/short history fails closed. */
+    class BtcTracker {
+        private val samples = ArrayDeque<Pair<Long, Double>>() // ms, usd
+        @Synchronized fun push(t: Long, p: Double) {
+            if (t <= 0L || !p.isFinite() || p <= 0.0) return
+            val last = samples.lastOrNull()
+            if (last != null && t < last.first) return
+            if (last != null && t / 1000L == last.first / 1000L) {
+                samples.removeLast(); samples.addLast(t to p)
+            } else samples.addLast(t to p)
+            while (samples.isNotEmpty() && samples.first().first < t - 420_000L)
+                samples.removeFirst()
+        }
+        @Synchronized fun exportJson(): org.json.JSONArray {
+            val a = org.json.JSONArray()
+            for ((t, p) in samples) a.put(org.json.JSONArray().put(t).put(p))
+            return a
+        }
+        @Synchronized fun size() = samples.size
+        private fun latestAtOrBefore(atMs: Long): Pair<Long, Double>? =
+            samples.lastOrNull { it.first <= atMs }
+        /** null = pass; otherwise the filter reason. */
+        @Synchronized fun filterReason(side: String, targetUsd: Double, atMs: Long): String? {
+            val hour = Instant.ofEpochMilli(atMs).atZone(zone).hour
+            if (hour >= 21) return "AFTER_9PM_ET"
+            if (!targetUsd.isFinite() || targetUsd <= 0.0) return "BTC_TARGET_MISSING"
+            val now = latestAtOrBefore(atMs) ?: return "BTC_DATA_MISSING"
+            if (atMs - now.first > 5_000L) return "BTC_DATA_MISSING"
+            if (kotlin.math.abs(now.second - targetUsd) > 34.0)
+                return "BTC_TOO_FAR_FROM_TARGET"
+            val ago60 = latestAtOrBefore(atMs - 60_000L)
+                ?: return "BTC_HISTORY_SHORT"
+            if ((atMs - 60_000L) - ago60.first > 5_000L) return "BTC_HISTORY_SHORT"
+            val sign = if (side == "YES") 1.0 else -1.0
+            if (sign * (now.second - ago60.second) < 0.0) return "BTC_FALLING_60S"
+            val start = atMs - 300_000L
+            val first = samples.firstOrNull { it.first >= start - 5_000L }
+                ?: return "BTC_HISTORY_SHORT"
+            if (first.first > start + 5_000L) return "BTC_HISTORY_SHORT"
+            var hi = Double.NEGATIVE_INFINITY; var lo = Double.POSITIVE_INFINITY
+            for ((t, p) in samples) if (t in start..atMs) {
+                if (p > hi) hi = p; if (p < lo) lo = p
+            }
+            if (!(hi - lo < 190.0)) return "BTC_RANGE_5M_TOO_WIDE"
+            return null
+        }
+        @Synchronized fun emaFalling(side: String, targetUsd: Double, atMs: Long): Boolean {
+            if (!targetUsd.isFinite() || targetUsd <= 0.0) return false
+            val rows = samples.filter { it.first <= atMs }
+            if (rows.size < 26) return false
+            if (atMs - rows.last().first > 5_000L) return false
+            val sign = if (side == "YES") 1.0 else -1.0
+            val alpha = 2.0 / 11.0
+            var ema = sign * (rows[0].second - targetUsd)
+            var agoEma: Double? = null; var agoT = 0L
+            for ((i, r) in rows.withIndex()) {
+                if (i > 0) ema = alpha * (sign * (r.second - targetUsd)) + (1 - alpha) * ema
+                if (r.first <= atMs - 15_000L) { agoEma = ema; agoT = r.first }
+            }
+            val ago = agoEma ?: return false
+            if ((atMs - 15_000L) - agoT > 5_000L) return false
+            return ema <= ago
+        }
+    }
 
     /** Pure per-market state machine. Prices are each side's ask in
      * cents; [closeEpochMs] anchors the 5-0 min-left buy window.
@@ -166,6 +248,9 @@ internal object KalshiSlowBulkStrategy {
         private var prevAskYes: BigDecimal? = null
         private var prevAskNo: BigDecimal? = null
         private var awaitingFill = false
+        // Set by the worker: shared BTC tracker + this market target.
+        var btc: BtcTracker? = null
+        var targetUsd: Double = 0.0
 
         fun seedSide(s: String) { if (side == null && (s == "YES" || s == "NO")) side = s }
         /** Server classification verdict (takeover/autonomous arm, or
@@ -184,9 +269,14 @@ internal object KalshiSlowBulkStrategy {
             if (hit40At > 0L) hit40AtMs = hit40At
         }
         fun noteSellReason(reason: String?) { if (!reason.isNullOrBlank()) lastSellReason = reason }
-        /** Leave-10 never sells: fills hold to settlement. */
-        fun sellDue(ask: BigDecimal, atEpochMs: Long): Boolean = false
-        fun sellReason(ask: BigDecimal, atEpochMs: Long): String? = null
+        /** Sell at bid <=7c only if BTC EMA10 oriented falling 15s. */
+        fun sellDue(bid: BigDecimal, atEpochMs: Long): Boolean {
+            val s = side ?: return false
+            return holding && bid > BigDecimal.ZERO && bid <= SELL_PRICE &&
+                btc?.emaFalling(s, targetUsd, atEpochMs) == true
+        }
+        fun sellReason(bid: BigDecimal, atEpochMs: Long): String? =
+            if (sellDue(bid, atEpochMs)) "SELL7_EMA10_FALLING" else null
         fun sellFloor(): BigDecimal = BigDecimal.ONE
 
         fun observe(q: KalshiPatternCatalog.Quote): Signal {
@@ -205,16 +295,33 @@ internal object KalshiSlowBulkStrategy {
                 s = side
                 return Signal.NONE // locked at <=10c; leave needs a later quote
             }
-            if (ordered || holding || awaitingFill) return Signal.NONE
+            if (holding) {
+                val bid = q.bid(s!!)
+                if (sellDue(bid, at)) {
+                    lastSellLine = SELL_PRICE
+                    lastSellReason = "SELL7_EMA10_FALLING"
+                    return Signal.SELL
+                }
+                return Signal.NONE
+            }
+            if (ordered || awaitingFill) return Signal.NONE
             if (classified && !eligible) return Signal.NONE
             val ask = q.ask(s!!)
             val prevAsk = if (s == "YES") py else pn
             val msLeft = closeEpochMs - at
             if (msLeft > WINDOW_MS || msLeft <= 0L) return Signal.NONE
-            // Leave crossing in the last 150s: prev <=10c, now >10c.
+            // FIRST leave crossing in the last 150s decides: every
+            // BTC filter must pass or no buy this market.
             if (prevAsk != null && prevAsk > BigDecimal.ZERO && prevAsk <= HIT && ask > HIT && ask < BigDecimal(100)) {
+                val reason = btc?.filterReason(s!!, targetUsd, at)
+                    ?: "BTC_DATA_MISSING"
+                classified = true; hit40AtMs = at
+                if (reason != null) {
+                    eligible = false; ineligibleReason = "FILTERED_$reason"
+                    return Signal.NONE
+                }
                 awaitingFill = true; lastTrigger = ask
-                classified = true; eligible = true; hit40AtMs = at
+                eligible = true; ineligibleReason = null
                 return Signal.BUY
             }
             return Signal.NONE
@@ -241,8 +348,7 @@ internal object KalshiSlowBulkStrategy {
          * the latch so a later leave crossing can signal again. */
         fun onBuySkipped() { if (!ordered && !holding) awaitingFill = false }
         fun onSold(currentAsk: BigDecimal? = null) {
-            // Never sells by design; if a legacy/external exit ever
-            // lands, the market does NOT re-arm: once per market.
+            // Sold: market does NOT re-arm a buy: once per market.
             holding = false; resting = false; awaitingFill = false
             lastSellLine = null; lastSellReason = null
         }
