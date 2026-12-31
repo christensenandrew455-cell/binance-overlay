@@ -921,7 +921,7 @@ internal class KalshiPatternLiveWorker(
         val rows=a.optJSONArray("rows")?:return
         for(i in 0 until rows.length()){
             val r=rows.optJSONArray(i)?:continue
-            ledger.log("MARKET_AUDIT_ROW","market=${a.optString("ticker")} secLeft=${r.opt(0)} yesAskC=${r.opt(1)} noAskC=${r.opt(2)} btcUsd=${r.opt(3)} btcEma10=${r.opt(4)}")
+            ledger.log("MARKET_AUDIT_ROW","market=${a.optString("ticker")} secLeft=${r.opt(0)} observedAtMs=${r.opt(1)} yesAskC=${r.opt(2)} noAskC=${r.opt(3)} btcUsd=${r.opt(4)} btcEma10=${r.opt(5)} yesEma10C=${r.opt(6)} noEma10C=${r.opt(7)}")
         }
     }
     private fun fetchMarketAudits(now:Long){
