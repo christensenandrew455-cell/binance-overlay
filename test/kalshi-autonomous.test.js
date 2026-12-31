@@ -120,3 +120,17 @@ test("armed autonomous stream survives client disconnect and chains at rotation"
     delete require.cache[require.resolve("../lib/kalshi-pattern-live-stream")];
   }
 });
+
+test("newer stream supersedes disconnected zombie; no duplicate chain",()=>{
+  disarmLib._clear();
+  const req={headers:{authorization:"Bearer "+"x".repeat(40)}};
+  const first=disarmLib.noteStreamOpen(req,1000);
+  assert.equal(disarmLib.superseded(req,first),false);
+  // Planned rotation / phone reconnect opens a newer stream.
+  const second=disarmLib.noteStreamOpen(req,2000);
+  assert.equal(disarmLib.superseded(req,first),true);
+  assert.equal(disarmLib.superseded(req,second),false);
+  // Different session unaffected.
+  const other={headers:{authorization:"Bearer "+"y".repeat(40)}};
+  assert.equal(disarmLib.superseded(other,first),false);
+});

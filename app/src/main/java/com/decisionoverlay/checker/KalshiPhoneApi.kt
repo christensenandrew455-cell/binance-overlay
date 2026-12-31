@@ -208,7 +208,7 @@ internal class KalshiPhoneApi(private val context: Context) {
             .post(raw.toRequestBody("text/plain; charset=utf-8".toMediaType()))
         // balance is authenticated server-side: equity/cash must never be
         // readable by anyone who merely knows the API URL.
-        if(payload.optString("action") in setOf("balance","order","fills","prepare_order") || payload.optString("action").startsWith("pattern_")) {
+        if(payload.optString("action") in setOf("balance","order","fills","prepare_order","refresh_session") || payload.optString("action").startsWith("pattern_")) {
             val session=activeSession ?: error("TRADING_PASSWORD_REQUIRED")
             builder.header("Authorization","Bearer $session")
         }
@@ -309,6 +309,32 @@ internal class KalshiPhoneApi(private val context: Context) {
         activeSessionExpiresAt=expires
         activeSession=token
     }
+    /** Auto-refresh before the 8h expiry while trading stays active.
+     * Server caps the chain at 7 days from the password START, then
+     * this fails and the worker stops for re-authorization as before.
+     * Returns true only when a fresh token was installed; a STOP
+     * (clearSession) during the call discards the returned token. */
+    fun refreshSessionIfNeeded(now:Long=KalshiServerClock.nowMs()):Boolean {
+        val current=activeSession ?: return false
+        if(activeSessionExpiresAt-now>2L*3600_000L) return false
+        val captured=sessionGate.capture()
+        val j=call(JSONObject().put("action","refresh_session"))
+        if(!sessionGate.isCurrent(captured)||activeSession!=current)
+            error("TRADING_SESSION_CLEARED")
+        val token=j.getString("sessionToken")
+        require(token.length in 60..2048) {"TRADING_SESSION_INVALID"}
+        val expires=j.getLong("expiresAt")
+        val at=KalshiServerClock.nowMs()
+        if(expires<=at) error("TRADING_SESSION_EXPIRED")
+        require(KalshiApiErrors.sessionExpiryValid(expires,at)){"TRADING_SESSION_INVALID"}
+        if(!sessionGate.isCurrent(captured)||activeSession!=current)
+            error("TRADING_SESSION_CLEARED")
+        activeSessionExpiresAt=expires
+        activeSession=token
+        return true
+    }
+    fun sessionExpiresAt():Long=activeSessionExpiresAt
+    fun appContext():Context=context
     /** STOP signal to the server (build 1048): autonomous arms survive
      * a dropped connection, so STOP must say so explicitly. Best
      * effort on its own thread with the captured token; never blocks
@@ -330,6 +356,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         },"kalshi-disarm").apply{isDaemon=true}.start()
     }
     fun clearSession() {
+        KalshiNetworkFallback.release(context)
         sessionGate.invalidate()
         activeSession=null;activeSessionExpiresAt=0L
     }

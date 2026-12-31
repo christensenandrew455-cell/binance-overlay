@@ -515,7 +515,11 @@ internal class KalshiPatternLiveWorker(
             val sellArm=if(arm==null)buildSellArm(eligible) else null
             liveStreamArmed=arm!=null
             sellStreamArmed=sellArm!=null
-            liveStream=api.patternLiveStream(eligible,arm,sellArm,serverTakeover||sellArm!=null||exposure(),{event->fastEvents.offer(event)},
+            // Always autonomous while trading: wifi death must hand the
+            // armed market to the server chain (discovery included),
+            // not end the invocation. Planned rotations/reconnects
+            // supersede the old stream server-side; STOP disarms.
+            liveStream=api.patternLiveStream(eligible,arm,sellArm,true,{event->fastEvents.offer(event)},
                 {detail->ledger.log("STREAM_TIMESTAMP_DIAGNOSTIC",detail)},
                 {frame,close->trace?.quote(frame,close)},
                 {lastQuoteMs=KalshiServerClock.nowMs()})
@@ -2077,6 +2081,7 @@ internal class KalshiPatternLiveWorker(
             ledger.log("NO_TRADES_ALERT","reason=$reason")
             runCatching{noTradeAlert(reason)}
         }
+        if(active())KalshiNetworkFallback.check(api.appContext()){msg->ledger.log("NETWORK_FALLBACK",msg)}
         ledger.log("PATTERN_HEARTBEAT","active=${active()} exposure=${exposure()} market=${m?.ticker?:"NONE"} stakeCents=${ledger.dailyStake()} availableStakeCents=${desiredBudget(m?.ticker)} balanceCents=${ledger.liveBalance()} cooldown=${KalshiPhoneApi.inRateLimitCooldown()} leave10Window=${m?.close?.minusSeconds(300)}..${m?.close} feed=${feedLabel(liveStream?.closed==false,if(lastPhonePollOkMs==0L)Long.MAX_VALUE else now-lastPhonePollOkMs,serverTakeover)} mode=ADAPTIVE takeover=$serverTakeover pollFailures=$phonePollFailures")
     }
     private fun auditQuote(now:Long){
@@ -2094,6 +2099,7 @@ internal class KalshiPatternLiveWorker(
         }
     }
     private var lastDailyTarget=Long.MIN_VALUE
+    private var nextSessionRefreshAt=0L
     fun run(){
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
@@ -2112,6 +2118,22 @@ internal class KalshiPatternLiveWorker(
         try {
         while(!stopped()&&(active()||exposure()||sbMarkets.values.any{it.claimed})){ // STOP ends worker no matter what; open position left to settle on Kalshi
             try{
+                // Auto-refresh the 8h authorization well before expiry
+                // (outside the leave-10 window so it never blocks a buy);
+                // server caps the chain at 7 days from password START.
+                run {
+                    val nowMs=KalshiServerClock.nowMs()
+                    val closeMs=markets.values.firstOrNull()?.close?.toEpochMilli()?:0L
+                    if(active()&&nowMs>=nextSessionRefreshAt&&closeMs>nowMs+180_000L){
+                        nextSessionRefreshAt=nowMs+300_000L
+                        try{
+                            if(api.refreshSessionIfNeeded(nowMs))
+                                ledger.log("SESSION_REFRESHED","authorization extended; expiresAt=${api.sessionExpiresAt()}")
+                        }catch(e:Exception){
+                            ledger.log("SESSION_REFRESH_FAILED","code=${errorCode(e)}; will retry, re-authorization still required at expiry")
+                        }
+                    }
+                }
                 if(!exposure()&&sbMarkets.values.none{it.claimed}&&!api.canOpenNewPosition()){
                     // Not while a claimed market still awaits settlement:
                     // breaking here would strand its accounting until the

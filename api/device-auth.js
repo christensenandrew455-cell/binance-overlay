@@ -6,6 +6,11 @@ const crypto=require("node:crypto");
 // (KalshiPhoneApi.sessionExpiryValid rejects expiries beyond ~8h10m; a 24h
 // orders session made START fail with TRADING_SESSION_INVALID).
 const LIFETIME_MS=8*60*60*1000;
+// A password START may auto-refresh its 8h tokens while trading stays
+// active, but the chain dies 7 days after the password was entered:
+// then START + password are required again. A stolen token therefore
+// cannot be extended forever, and STOP clears the phone's token.
+const MAX_CHAIN_MS=7*24*60*60*1000;
 const HISTORY_SCOPE="kalshi-history-v1";
 function fail(error,status=403) {
   throw Object.assign(new Error(error),{status});
@@ -48,11 +53,11 @@ function startSession(body,scope="kalshi-orders-v1") {
   }
   return issueSession(scope);
 }
-function issueSession(scope) {
+function issueSession(scope,authAt=Date.now()) {
   const now=Date.now();
-  const expiresAt=now+LIFETIME_MS;
+  const expiresAt=Math.min(now+LIFETIME_MS,authAt+MAX_CHAIN_MS);
   const data=Buffer.from(JSON.stringify({
-    scope,issuedAt:now,expiresAt,
+    scope,issuedAt:now,expiresAt,authAt,
     nonce:crypto.randomBytes(16).toString("hex")
   })).toString("base64url");
   return {sessionToken:data+"."+hmac(data,scope).toString("base64url"),expiresAt};
@@ -83,5 +88,15 @@ function authenticate(req,scope="kalshi-orders-v1") {
       session.expiresAt>session.issuedAt+LIFETIME_MS ||
       session.expiresAt<=now)
     fail("TRADING_SESSION_EXPIRED");
+  const authAt=session.authAt??session.issuedAt; // pre-refresh tokens
+  if(!Number.isSafeInteger(authAt) || authAt>session.issuedAt+10000 ||
+      now>=authAt+MAX_CHAIN_MS)
+    fail("TRADING_SESSION_EXPIRED");
+  return {...session,authAt};
 }
-module.exports={startSession,authenticate,startHistorySession:()=>issueSession(HISTORY_SCOPE)};
+// Exchange a still-valid orders token for a fresh 8h one, same chain.
+function refreshSession(req) {
+  const session=authenticate(req);
+  return issueSession(session.scope,session.authAt);
+}
+module.exports={startSession,authenticate,refreshSession,startHistorySession:()=>issueSession(HISTORY_SCOPE)};

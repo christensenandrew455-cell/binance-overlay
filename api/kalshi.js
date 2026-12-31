@@ -3,7 +3,7 @@
 // Balance, real-money orders and fill history require a password-authorized Start session.
 const crypto = require("node:crypto");
 const {validEntryWindow}=require("../lib/kalshi-range-schedule");
-const {startSession,startHistorySession,authenticate} = require("./device-auth");
+const {startSession,startHistorySession,authenticate,refreshSession} = require("./device-auth");
 const ORIGIN = "https://external-api.kalshi.com/trade-api/v2";
 const SERIES = "KXBTC15M";
 const patternSchedule=require("../lib/kalshi-pattern-schedule");
@@ -363,6 +363,9 @@ module.exports=async function handler(req,res){
       reason:process.env.PASSWORD?"PASSWORD_START_AVAILABLE":"PASSWORD_NOT_CONFIGURED"
     });
     if(action==="start_session") return res.status(200).json({...startSession(body),serverTimeMs:Date.now()});
+    // Auto-refresh while trading is active: valid token in, fresh 8h
+    // token out, chain capped 7 days from the password START.
+    if(action==="refresh_session") return res.status(200).json({...refreshSession(req),serverTimeMs:Date.now()});
     if(action==="history_session") return res.status(200).json(startHistorySession());
     // STOP signal (build 1048): distinct from a dropped connection, so
     // an autonomous server arm knows to die instead of trading on.
@@ -741,9 +744,14 @@ module.exports=async function handler(req,res){
         }catch(e){return reject(res,409,"SELL_ARM_INVALID");}
       }
       const disarmLib=require("../lib/kalshi-disarm");
+      const streamOpenedAt=disarmLib.noteStreamOpen(req);
       const verifySession=()=>{
         authenticate(req);
         if(disarmLib.isDisarmed(req))throw Object.assign(new Error("SESSION_DISARMED"),{status:403});
+        // A newer stream for this session (rotation/reconnect) owns
+        // trading; this disconnected zombie must not order.
+        if(disarmLib.superseded(req,streamOpenedAt))
+          throw Object.assign(new Error("SESSION_SUPERSEDED"),{status:403});
       };
       // Server autonomy (build 1048): only streams the phone opened as
       // autonomous (takeover/holding) or a chain invocation continue
@@ -752,6 +760,8 @@ module.exports=async function handler(req,res){
       const autonomousEnabled=body.autonomous===true;
       const chainAutonomous=async state=>{
         if(disarmLib.isDisarmed(req))return false;
+        // Phone reconnected / rotated: newer stream owns trading.
+        if(disarmLib.superseded(req,streamOpenedAt))return false;
         const host=String(req.headers?.host||"");
         if(!/^[A-Za-z0-9.-]+(:[0-9]+)?$/.test(host))return false;
         let markets=body.markets,fastArm=state.fastArm,sellArmBody=state.sellArm;
