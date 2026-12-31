@@ -259,6 +259,7 @@ internal class KalshiPatternLiveWorker(
     private val discovered=HashMap<String,Long>()
     private val upcoming=linkedMapOf<String,KalshiPhoneApi.PatternMarket>()
     private val prefetched=HashMap<String,Long>()
+    private val targetRefreshed=HashMap<String,Long>()
     private var prefetchClose=0L
     private var lastMinute=Long.MIN_VALUE
     @Volatile private var liveStream:KalshiPatternStream?=null
@@ -1580,6 +1581,24 @@ internal class KalshiPatternLiveWorker(
     }
     private fun refreshOneMarket(now:Long){
         rollMarkets(now)
+        // Prefetched future markets have no floor_strike yet (price to
+        // beat is set at open), so their claim proof carries targetUsd
+        // null and every buy filters BTC_TARGET_MISSING. Re-discover
+        // the now-current market until the target lands, then re-arm
+        // with the fresh proof (server claim target too).
+        val missing=markets.entries.firstOrNull{it.value.targetUsd<=0.0 &&
+            now-(targetRefreshed[it.key]?:0L)>=15_000L}
+        if(missing!=null){
+            targetRefreshed[missing.key]=now
+            val fresh=api.patternCurrentMarket(missing.key)
+            if(fresh!=null && fresh.ticker==missing.value.ticker && fresh.targetUsd>0.0){
+                markets[missing.key]=fresh
+                sbMarkets[fresh.ticker]?.state?.targetUsd=fresh.targetUsd
+                ledger.log("TARGET_REFRESH","market=${fresh.ticker} targetUsd=${fresh.targetUsd} prefetched strike was missing; re-armed with fresh proof")
+                if(armedTicker==fresh.ticker)rotateStreamForRearm()
+            }
+            return
+        }
         val coin=KalshiSlowBulkStrategy.coins.firstOrNull{
             it !in markets && now-(discovered[it]?:0L)>=15_000L
         }

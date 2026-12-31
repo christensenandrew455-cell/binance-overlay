@@ -451,7 +451,7 @@ internal class KalshiPhoneApi(private val context: Context) {
         require(nextCloseMs==null||close.toEpochMilli()==nextCloseMs)
         val proof=m.getString("marketProof")
         require(proof.length in 40..8192)
-        return PatternMarket(ticker,close,proof,m.optInt("exchangeIndex",-1),m.optDouble("floor_strike",0.0))
+        return PatternMarket(ticker,close,proof,m.optInt("exchangeIndex",-1),m.optDouble("floor_strike",m.optDouble("targetUsd",0.0)))
     }
     data class PatternBatch(val samples:List<PatternSample>,val diagnostics:JSONObject?)
     fun patternSamples(markets:List<PatternMarket>,targetMs:Long,direct:Boolean=false):PatternBatch {

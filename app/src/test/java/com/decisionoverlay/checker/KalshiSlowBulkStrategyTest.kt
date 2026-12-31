@@ -45,6 +45,15 @@ class KalshiSlowBulkStrategyTest {
         return s
     }
 
+
+    @Test fun targetRefreshedAfterPrefetchAllowsBuy() {
+        // Prefetched market: strike missing at arm (target 0), then
+        // TARGET_REFRESH sets it before the leave window.
+        val s = locked(); s.targetUsd = 0.0
+        s.observe(q(749, 9))
+        s.targetUsd = 100000.0
+        assertEquals(BUY, s.observe(q(751, 14)))
+    }
     @Test fun noLockWithoutCrossFromAbove10() {
         val s = state()
         assertEquals(NONE, s.observe(q(0, 10)))
