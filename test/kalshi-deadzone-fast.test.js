@@ -169,7 +169,7 @@ test("no auto-repeat: autoRepeatArm always null",()=>{
   assert.equal(autoRepeatArm({}),null);
 });
 
-test("filters: BTC too far / falling / wide range / after 9PM / cutoff = no buy",()=>{
+test("filters: BTC too far / falling / wide range / cutoff = no buy (24h, no time gate)",()=>{
   const {BtcSeries}=require("../lib/kalshi-btc");
   const mk=(btc,extra={})=>{const{a}=arm({btc,...extra});driveLock(a);return a;};
   // too far from target

@@ -132,6 +132,14 @@ class KalshiSlowBulkStrategyTest {
         assertEquals(KalshiSlowBulkStrategy.Signal.SELL, s2.observe(q(801, 8))) // bid 7
         assertEquals("SELL7_EMA10_FALLING", s2.lastSellReason)
     }
+    @Test fun all24HoursNoTimeGate() {
+        // Andrew 2026-12-30: buys all 24 hours. 23:30 ET passes.
+        val at = Instant.parse("2026-12-06T04:30:00Z").toEpochMilli() // 23:30 EST
+        val b = KalshiSlowBulkStrategy.BtcTracker()
+        var t = at - 600_000L
+        while (t <= at) { b.push(t, 100000.0); t += 1000L }
+        assertNull(b.filterReason("YES", 100000.0, at))
+    }
     @Test fun filtersBlockBuy() {
         // BTC too far from target
         val s = state(); val far = KalshiSlowBulkStrategy.BtcTracker()
@@ -212,7 +220,7 @@ class KalshiSlowBulkStrategyTest {
         assertEquals(15L, KalshiSlowBulkStrategy.minStakeForLine(BigDecimal("14.3")))
     }
     @Test fun versionAndRuleId() {
-        assertEquals("btc-leave10-filtered-sell7ema-v18", KalshiSlowBulkStrategy.VERSION)
+        assertEquals("btc-leave10-filtered-sell7ema-24h-v19", KalshiSlowBulkStrategy.VERSION)
         assertEquals(95, KalshiSlowBulkStrategy.RULE_ID)
         assertEquals(10000, KalshiSlowBulkStrategy.MAX_CONTRACTS)
     }

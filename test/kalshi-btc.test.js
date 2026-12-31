@@ -1,19 +1,18 @@
 "use strict";
 const test=require("node:test"),assert=require("node:assert/strict");
-const {BtcSeries,beforeNinePmEt,etHour}=require("../lib/kalshi-btc");
-// 2026-12-04 19:12 EST = 2026-12-05T00:12Z (before 9 PM ET)
+const {BtcSeries}=require("../lib/kalshi-btc");
+// 2026-12-04 19:12 EST = 2026-12-05T00:12Z
 const at=Date.parse("2026-12-05T00:12:30Z");
 function series(fn,end=at){const b=new BtcSeries();
   for(let t=end-600000;t<=end;t+=1000)b.push(t,fn(t));return b;}
 
-test("before 9 PM ET gate",()=>{
-  assert.equal(etHour(at),19);
-  assert.equal(beforeNinePmEt(at),true);
-  assert.equal(beforeNinePmEt(Date.parse("2026-12-05T02:00:00Z")),false); // 21:00 EST
-  assert.equal(beforeNinePmEt(Date.parse("2026-12-05T01:59:59Z")),true);
-  const b=series(()=>100000,Date.parse("2026-12-05T02:12:30Z"));
-  assert.equal(b.filterCheck({side:"YES",targetUsd:100000,
-    atMs:Date.parse("2026-12-05T02:12:30Z")}).reason,"AFTER_9PM_ET");
+test("all 24 hours: after 9 PM ET passes filters (Andrew 2026-12-30)",()=>{
+  for(const iso of ["2026-12-05T02:12:30Z","2026-12-05T05:12:30Z",
+      "2026-12-05T10:12:30Z"]){ // 21:12, 00:12, 05:12 EST
+    const end=Date.parse(iso);
+    const b=series(()=>100000,end);
+    assert.equal(b.filterCheck({side:"YES",targetUsd:100000,atMs:end}).ok,true,iso);
+  }
 });
 test("distance: within $34 passes, $34.01 fails",()=>{
   assert.equal(series(()=>100034).filterCheck(

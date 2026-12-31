@@ -8,7 +8,8 @@ import java.time.ZoneId
  * Andrew's filtered leave-10 method (approved 2026-12-30): BTC 15m
  * only. First side ask <=10c locks. Buy ONCE at the FIRST leave
  * back up through 10c with <=150s left, only if every BTC filter
- * passes: before 9 PM ET, BTC within $34 of target, BTC not
+ * passes (all 24 hours, Andrew 2026-12-30): BTC within $34
+ * of target, BTC not
  * falling prior 60s (oriented), prior 5-min BTC range < $190.
  * Sell whole position at bid <=7c only if BTC EMA10 (oriented)
  * falling over 15s; otherwise hold to settlement. No other
@@ -18,7 +19,7 @@ import java.time.ZoneId
  * Daily profit cutoff $2,000 net, first trading day exempt.
  */
 internal object KalshiSlowBulkStrategy {
-    const val VERSION = "btc-leave10-filtered-sell7ema-v18"
+    const val VERSION = "btc-leave10-filtered-sell7ema-24h-v19"
     // Ledger rule id kept at 95 so unresolved rows/exposure from the
     // previous build still reconcile under the same rule; VERSION is
     // the strategy gate the server checks.
@@ -175,8 +176,6 @@ internal object KalshiSlowBulkStrategy {
             samples.lastOrNull { it.first <= atMs }
         /** null = pass; otherwise the filter reason. */
         @Synchronized fun filterReason(side: String, targetUsd: Double, atMs: Long): String? {
-            val hour = Instant.ofEpochMilli(atMs).atZone(zone).hour
-            if (hour >= 21) return "AFTER_9PM_ET"
             if (!targetUsd.isFinite() || targetUsd <= 0.0) return "BTC_TARGET_MISSING"
             val now = latestAtOrBefore(atMs) ?: return "BTC_DATA_MISSING"
             if (atMs - now.first > 5_000L) return "BTC_DATA_MISSING"

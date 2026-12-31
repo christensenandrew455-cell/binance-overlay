@@ -2098,7 +2098,7 @@ internal class KalshiPatternLiveWorker(
         if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
-        ledger.log("PATTERN_LIVE","FILTERED LEAVE-10 BTC only; first side ask hits 10c locks; buy once at first leave back up through 10c <=150s left only if before 9PM ET + BTC within $34 of target + BTC not falling 60s + 5min range <$190; sell at bid<=7c only if BTC EMA10 falling 15s else hold settlement; mode=${if(ledger.isCustomMode())"CUSTOM_TEST percent=${ledger.selectedPercent()}" else "FULL_AUTOMATIC (<$3000 50%, >=$3000 ~$200/buy)"} stakeCents=${ledger.dailyStake()} capped $304 contracts=floor(stake/ask); daily profit cutoff $2000 firstDay=${ledger.isFirstDay()} (first day exempt); version=${KalshiSlowBulkStrategy.VERSION}")
+        ledger.log("PATTERN_LIVE","FILTERED LEAVE-10 BTC only; first side ask hits 10c locks; buy once at first leave back up through 10c <=150s left all 24 hours, only if BTC within $34 of target + BTC not falling 60s + 5min range <$190; sell at bid<=7c only if BTC EMA10 falling 15s else hold settlement; mode=${if(ledger.isCustomMode())"CUSTOM_TEST percent=${ledger.selectedPercent()}" else "FULL_AUTOMATIC (<$3000 50%, >=$3000 ~$200/buy)"} stakeCents=${ledger.dailyStake()} capped $304 contracts=floor(stake/ask); daily profit cutoff $2000 firstDay=${ledger.isFirstDay()} (first day exempt); version=${KalshiSlowBulkStrategy.VERSION}")
         lastFundingCheck=KalshiServerClock.nowMs()+5000L // stagger startup API calls; equity/discovery/arm first
         trace=KalshiLivePriceTrace(ledger.traceDirectory){name,message->ledger.log(name,message)}
         ledger.liveTrace=trace
