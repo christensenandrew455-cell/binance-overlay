@@ -709,6 +709,8 @@ module.exports=async function handler(req,res){
             btc:armBtc,sizingMode:a.sizingMode||"full",
             dailyNetCents:Number.isSafeInteger(a.dailyNetCents)?a.dailyNetCents:0,
             firstDay:a.firstDay===true,
+            equityAnchorCents:Number.isSafeInteger(a.equityAnchorCents)?a.equityAnchorCents:null,
+            dayKey:typeof a.dayKey==="string"?a.dayKey:null,
             mode:a.mode||"initial",strategyVersion:a.strategyVersion,kalshi,
             readFunds:market=>require("../lib/kalshi-pattern-funding")
               .readMarketFunds({readTotal:()=>funds(),kalshi,exchangeIndex:market.exchange_index})});
@@ -740,6 +742,8 @@ module.exports=async function handler(req,res){
             percent:a.percent,sizingMode:a.sizingMode||"full",
             dailyNetCents:Number.isSafeInteger(a.dailyNetCents)?a.dailyNetCents:0,
             firstDay:a.firstDay===true,
+            equityAnchorCents:Number.isSafeInteger(a.equityAnchorCents)?a.equityAnchorCents:null,
+            dayKey:typeof a.dayKey==="string"?a.dayKey:null,
             hitAtMs:cls.hitAtMs??null,eligible:true});
         }catch(e){return reject(res,409,"SELL_ARM_INVALID");}
       }
@@ -766,10 +770,13 @@ module.exports=async function handler(req,res){
         if(!/^[A-Za-z0-9.-]+(:[0-9]+)?$/.test(host))return false;
         let markets=body.markets,fastArm=state.fastArm,sellArmBody=state.sellArm;
         if(state.reason==="MARKET_CLOSED"){
-          // Rollover only when flat is known: a held/unknown position
-          // settles on Kalshi and the phone reconciles on reconnect;
-          // arming the next market over it could double-expose.
-          if(!state.flatKnown)return false;
+          // Server-only rollover (Andrew 2026-12-31): a position in
+          // the CLOSED market settles on Kalshi; it cannot be sold
+          // and does not block arming the next market. Anchor and
+          // daily net move by the real equity delta server-side, so
+          // sizing compounds and the $2,000 cap stays honest with
+          // the phone dark. Unknown-outcome orders keep stable
+          // client ids, so overlap can never double-buy a market.
           const discovery=require("../lib/kalshi-pattern-discovery");
           // Current open market at/after the old close is the next one.
           const r=await kalshi("GET",discovery.marketPath("BTC",undefined,Date.now()));
@@ -778,7 +785,10 @@ module.exports=async function handler(req,res){
           if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return false;
           const claim=marketClaim(m);
           markets=[patternProof(req,"market",claim)];
-          fastArm=require("../lib/kalshi-autonomous").rolloverFastArm(state);
+          let equityCents=null;
+          try{equityCents=(await funds()).equityCents;}catch{}
+          fastArm=require("../lib/kalshi-autonomous").rolloverFastArm(
+            {...state,equityCents,nowMs:Date.now()});
           sellArmBody=null;
           if(!fastArm)return false;
         }
@@ -788,9 +798,19 @@ module.exports=async function handler(req,res){
         const ctrl=new AbortController();
         const timeout=setTimeout(()=>ctrl.abort(),15000);
         try{
+          // Server refreshes its own session in the chain (7-day
+          // chain cap from the password START still applies), so
+          // trading survives days with the phone dark. STOP disarm
+          // is keyed by session chain, not token, so it still dies.
+          let auth=String(req.headers?.authorization??req.headers?.Authorization??"");
+          try{
+            const sess=authenticate(req);
+            if(sess.expiresAt-Date.now()<2*60*60*1000)
+              auth="Bearer "+refreshSession(req).sessionToken;
+          }catch{return false;}
           const resp=await fetch(`https://${host}/api/kalshi`,{method:"POST",
             headers:{"Content-Type":"application/json",
-              Authorization:String(req.headers?.authorization??req.headers?.Authorization??"")},
+              Authorization:auth},
             body:JSON.stringify(payload),signal:ctrl.signal});
           const ok=resp.ok;
           // Headers received = new invocation armed. Abort our side;
