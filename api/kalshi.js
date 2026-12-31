@@ -401,8 +401,15 @@ module.exports=async function handler(req,res){
       const path=discovery.marketPath(body.coin,target,now);
       if(!path)return reject(res,400,"INVALID_PATTERN_DISCOVERY_WINDOW");
       const r=await kalshi("GET",path);
-      const m=discovery.selectMarket(r,body.coin,target,Date.now());
+      let m=discovery.selectMarket(r,body.coin,target,Date.now());
       if(!m||!Number.isSafeInteger(m.exchange_index)||m.exchange_index<0)return res.status(200).json({market:null});
+      // List rows for not-yet-open markets omit floor_strike; the
+      // single-market read may carry it. Best effort only.
+      if(!(Number(m.floor_strike)>0)){
+        try{const one=await kalshi("GET","/markets/"+m.ticker);
+          if(one.market?.ticker===m.ticker&&Number(one.market.floor_strike)>0)
+            m={...m,floor_strike:one.market.floor_strike};}catch{}
+      }
       const claim=marketClaim(m);
       return res.status(200).json({market:{...parseMarket(m),exchangeIndex:m.exchange_index,marketProof:patternProof(req,"market",claim)}});
     }
