@@ -111,10 +111,12 @@ test("armed autonomous stream survives client disconnect and chains at rotation"
     res.emit("close");
     assert.equal(wsInstance.terminated,undefined); // stream NOT killed
     assert.equal(arm.disarmed,false);
-    // Upstream then closes -> finish; no chain on upstream fault.
+    // Upstream then closes -> server-only: chain on upstream fault
+    // too, never wait for the phone (Andrew 2026-12-31).
     wsInstance.handlers.close();
     await done;
-    assert.equal(chained,null);
+    assert.ok(chained);assert.equal(chained.reason,"UPSTREAM_CLOSED");
+    assert.equal(chained.fastArm.side,"YES");
   }finally{
     Module._load=origLoad;
     delete require.cache[require.resolve("../lib/kalshi-pattern-live-stream")];
@@ -133,4 +135,47 @@ test("newer stream supersedes disconnected zombie; no duplicate chain",()=>{
   // Different session unaffected.
   const other={headers:{authorization:"Bearer "+"y".repeat(40)}};
   assert.equal(disarmLib.superseded(other,first),false);
+});
+
+test("rollover sizing moves by equity delta, day reset clears cap state",()=>{
+  const {etDayKey}=require("../lib/kalshi-autonomous");
+  const now=Date.parse("2026-12-31T23:00:00Z"); // 18:00 ET Dec 31
+  const day=etDayKey(now);assert.equal(day,"2026-12-31");
+  // Custom $10 at 5%, real equity +$5 since anchor: anchor $15,
+  // wager 75c, daily net +500c.
+  const body=rolloverFastArm({anchorCents:1000,wagerCents:50,percent:5,
+    sizingMode:"custom",equityAnchorCents:6583,equityCents:7083,
+    dayKey:day,dailyNetCents:0,firstDay:true,nowMs:now});
+  assert.equal(body.anchorCents,1500);assert.equal(body.wagerCents,75);
+  assert.equal(body.dailyNetCents,500);assert.equal(body.equityAnchorCents,7083);
+  // Full mode: anchor tracks equity, 50% below $3,000 capped $304.
+  const full=rolloverFastArm({anchorCents:6000,wagerCents:3000,percent:50,
+    sizingMode:"full",equityAnchorCents:6000,equityCents:100000,
+    dayKey:day,dailyNetCents:0,firstDay:false,nowMs:now});
+  assert.equal(full.anchorCents,100000);assert.equal(full.wagerCents,30400);
+  // New ET day: daily net resets, first-day exemption ends, and
+  // yesterday's equity delta does not pollute today's net.
+  const next=rolloverFastArm({anchorCents:1000,wagerCents:50,percent:5,
+    sizingMode:"custom",equityAnchorCents:6583,equityCents:7083,
+    dayKey:"2026-12-30",dailyNetCents:999999,firstDay:true,nowMs:now});
+  assert.equal(next.dailyNetCents,0);assert.equal(next.firstDay,false);
+  assert.equal(next.dayKey,day);
+});
+
+test("STOP disarm keys by session chain across token refresh",()=>{
+  disarmLib._clear();
+  const tok=authAt=>{const data=Buffer.from(JSON.stringify(
+    {scope:"kalshi-orders-v1",issuedAt:authAt,expiresAt:authAt+28800000,authAt}))
+    .toString("base64url");return "Bearer "+data+".sig";};
+  const phone={headers:{authorization:tok(1000000)}};
+  const refreshed={headers:{authorization:tok(1000000)}};
+  // Same chain, different issuedAt: still same disarm identity.
+  const data2=Buffer.from(JSON.stringify({scope:"kalshi-orders-v1",
+    issuedAt:2000000,expiresAt:2000000+28800000,authAt:1000000})).toString("base64url");
+  refreshed.headers.authorization="Bearer "+data2+".othersig";
+  assert.equal(disarmLib.disarm(phone),true);
+  assert.equal(disarmLib.isDisarmed(refreshed),true);
+  const other={headers:{authorization:tok(3000000)}};
+  assert.equal(disarmLib.isDisarmed(other),false);
+  disarmLib._clear();
 });

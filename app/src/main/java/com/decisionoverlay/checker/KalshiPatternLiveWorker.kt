@@ -343,13 +343,14 @@ internal class KalshiPatternLiveWorker(
                     if(stopped()){
                         ledger.log("STOP_STREAM_CLOSED","market=${m.ticker} stream closed by STOP; claim/position record kept for next START reconcile")
                     }else if(active()){
-                        // Silence is not proof of no order. Preserve the claim
-                        // and block all entries until a closed-market review.
-                        reviewMarket=m;nextReviewAt=0L
-                        ledger.pendingAccounting("FAST_ENTRY_VERIFYING")
-                        ledger.log("FAST_STREAM_VERIFY","market=${m.ticker} reason=${failure?:"NO_TERMINAL_FRAME"}; no new orders until exchange review")
-                        plainNotify("stream-lost:${m.ticker}","Connection lost",
-                            "Connection lost while watching for a trade — check Wi-Fi. Checking whether any order went through; trading resumes automatically once confirmed.")
+                        // Server-only (Andrew 2026-12-31): phone wifi
+                        // loss changes NOTHING. No review hold, no
+                        // entry block, no asking Kalshi through a
+                        // dead phone connection. The server stream
+                        // chains itself; stable order client ids
+                        // prevent any double buy. Phone reconciles
+                        // ledger/notifications when it reconnects.
+                        ledger.log("SERVER_CONTINUES","market=${m.ticker} reason=${failure?:"NO_TERMINAL_FRAME"}; phone stream lost, server trading alone, no review hold")
                     }else force("FAST_ENTRY_REVIEW: STREAM_ENDED_WITHOUT_RESULT")
                 }
             }
@@ -654,7 +655,6 @@ internal class KalshiPatternLiveWorker(
         e is IllegalStateException
     private fun active()=!stopped() && ledger.status().active && !ledger.status().locked
     private fun entryAllowed(ticker:String?=null)=active()&&
-        !reviewBlocksEntry(reviewMarket?.ticker,reviewMarket?.close?.toEpochMilli()?:0L,ticker,KalshiServerClock.nowMs())&&
         !ledger.dailyProfitReached()&&api.canOpenNewPosition()
     private fun reviewLostStream(now:Long){
         if(stopped())return
@@ -753,6 +753,8 @@ internal class KalshiPatternLiveWorker(
             .put("sizingMode",if(ledger.isCustomMode())"custom" else "full")
             .put("dailyNetCents",ledger.dailyNetCents())
             .put("firstDay",ledger.isFirstDay())
+            .put("equityAnchorCents",ledger.status().equity?:org.json.JSONObject.NULL)
+            .put("dayKey",java.time.LocalDate.now(java.time.ZoneId.of("America/New_York")).toString())
             .put("btcHistory",btc.exportJson())
             .put("mode","initial").put("autoSell",true).put("autoRepeat",false)
             .put("strategyVersion",KalshiSlowBulkStrategy.VERSION)
@@ -799,6 +801,8 @@ internal class KalshiPatternLiveWorker(
             .put("sizingMode",if(ledger.isCustomMode())"custom" else "full")
             .put("dailyNetCents",ledger.dailyNetCents())
             .put("firstDay",ledger.isFirstDay())
+            .put("equityAnchorCents",ledger.status().equity?:org.json.JSONObject.NULL)
+            .put("dayKey",java.time.LocalDate.now(java.time.ZoneId.of("America/New_York")).toString())
             .put("btcHistory",btc.exportJson())
         ledger.log("SLOWBULK_SELL_ARM","market=${m.ticker} side=$side qty=$qty sell7 EMA10 falling 15s attempt=$sellArmedAttempt btcSamples=${btc.size()}")
         return arm
@@ -1231,17 +1235,12 @@ internal class KalshiPatternLiveWorker(
             "market=${m.ticker} recoveredAfterFailures=$phonePollFailures")
         phonePollFailures=0;lastPhonePollError=null
         lastPhonePollOkMs=KalshiServerClock.nowMs()
-        if(serverTakeover){takeoverProbeOk++;return} // probe only: server owns state/trades
+        // Server-only (Andrew 2026-12-31): probe only, ALWAYS.
+        // Phone-watch quotes never feed the state machine and
+        // never classify a setup (the 2026-12-31 16:12 ET phone
+        // FILTERED_BTC_DATA_MISSING verdict). Server owns state.
+        if(serverTakeover)takeoverProbeOk++
         lastQuoteMs=lastPhonePollOkMs
-        val quote=KalshiPatternCatalog.Quote(m.ticker,java.time.Instant.ofEpochMilli(now),
-            q.first,q.second,"phone-watch",++phonePollSeq)
-        val sample=KalshiPhoneApi.PatternSample(quote,"PHONE_WATCH",m.close)
-        // Recorder must see phone-watch quotes too: it only received
-        // server-stream frames, so CSV showed 4041 NO_QUOTE rows while
-        // the phone was (supposed to be) watching (live 2026-12-18).
-        trace?.quote(KalshiPatternStream.Frame(m.ticker,sample,now,
-            "phone-watch",phonePollSeq,null,now,true),m.close.toEpochMilli())
-        handleSbSample(m,sample)
     }
     private fun captureSlowBulk(stream:KalshiPatternStream?=liveStream,
                                  waitMs:Long=KalshiSlowBulkStrategy.MONITOR_MS):Boolean{
