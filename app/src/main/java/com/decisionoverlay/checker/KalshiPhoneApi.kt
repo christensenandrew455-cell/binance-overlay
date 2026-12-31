@@ -579,6 +579,9 @@ internal class KalshiPhoneApi(private val context: Context) {
             out+=o.getString("ticker") to o.getString("quantity").toBigDecimal()}
         return out
     }
+    fun patternMarketAudits(sinceMs:Long):org.json.JSONArray =
+        call(JSONObject().put("action","pattern_market_audits").put("sinceMs",sinceMs))
+            .optJSONArray("audits")?:org.json.JSONArray()
     fun reviewFastClaim(ticker:String):JSONObject {
         require(Regex("^KXBTC15M-[A-Za-z0-9-]+$").matches(ticker))
         val j=call(JSONObject().put("action","pattern_review_fast_claim").put("ticker",ticker))

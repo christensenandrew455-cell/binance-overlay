@@ -369,6 +369,14 @@ module.exports=async function handler(req,res){
     if(action==="history_session") return res.status(200).json(startHistorySession());
     // STOP signal (build 1048): distinct from a dropped connection, so
     // an autonomous server arm knows to die instead of trading on.
+    if(action==="pattern_market_audits"){
+      // Last-150s audits for copy-logs (Andrew 2026-12-31).
+      authenticate(req);
+      const since=Number.isSafeInteger(body.sinceMs)?body.sinceMs:0;
+      return res.status(200).json({audits:require("../lib/kalshi-audit")
+        .list(require("../lib/kalshi-disarm").sessionHash(req),since),
+        serverTimeMs:Date.now()});
+    }
     if(action==="pattern_disarm"){
       authenticate(req);
       require("../lib/kalshi-disarm").disarm(req);
@@ -833,7 +841,9 @@ module.exports=async function handler(req,res){
         (record,arm,btc)=>require("../lib/kalshi-deadzone-sell-fast").autoSellArm(record,arm,btc),
         null, // makeAutoBuybackArm: no repeats
         autonomousEnabled?{enabled:true,chain:chainAutonomous,
-          positionToken:null}:null);
+          positionToken:null,
+          audit:a=>require("../lib/kalshi-audit")
+            .record(disarmLib.sessionHash(req),a)}:null);
     }
     if(action==="pattern_stream") {
       authenticate(req);

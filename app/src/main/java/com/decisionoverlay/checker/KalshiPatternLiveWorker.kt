@@ -906,6 +906,36 @@ internal class KalshiPatternLiveWorker(
     private fun drainFastEvents(){
         while(true){val e=fastEvents.poll()?:return;handleFastEvent(e)}
     }
+    private var lastAuditFetchMs=0L
+    private var lastAuditAtMs=0L
+    private val loggedAudits=HashSet<String>()
+    /** Last-150s audit into the copy-logs file (Andrew 2026-12-31):
+     * one MARKET_AUDIT header (decision + filter values) and one
+     * MARKET_AUDIT_ROW per second: secLeft, Kalshi YES/NO ask,
+     * BTC price, BTC EMA10. Fetched from the server so markets
+     * traded while the phone was dark are included on reconnect. */
+    private fun logMarketAudit(a:org.json.JSONObject){
+        val key=a.optString("ticker")+"|"+a.optString("closeTime")
+        if(!loggedAudits.add(key))return
+        ledger.log("MARKET_AUDIT","market=${a.optString("ticker")} close=${a.optString("closeTime")} targetUsd=${a.opt("targetUsd")} side=${a.opt("side")} hitAtMs=${a.opt("hitAtMs")} eligible=${a.opt("eligible")} idleReason=${a.opt("idleReason")} buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} filter=${a.optJSONObject("filter")} endReason=${a.optString("endReason")}")
+        val rows=a.optJSONArray("rows")?:return
+        for(i in 0 until rows.length()){
+            val r=rows.optJSONArray(i)?:continue
+            ledger.log("MARKET_AUDIT_ROW","market=${a.optString("ticker")} secLeft=${r.opt(0)} yesAskC=${r.opt(1)} noAskC=${r.opt(2)} btcUsd=${r.opt(3)} btcEma10=${r.opt(4)}")
+        }
+    }
+    private fun fetchMarketAudits(now:Long){
+        if(now-lastAuditFetchMs<60_000L)return
+        lastAuditFetchMs=now
+        runCatching{
+            val audits=api.patternMarketAudits(lastAuditAtMs)
+            for(i in 0 until audits.length()){
+                val a=audits.optJSONObject(i)?:continue
+                logMarketAudit(a)
+                lastAuditAtMs=maxOf(lastAuditAtMs,a.optLong("at",0L))
+            }
+        }
+    }
     private fun handleFastEvent(e:org.json.JSONObject){
         val ticker=e.optString("ticker")
         when(e.optString("type")){
@@ -1055,6 +1085,7 @@ internal class KalshiPatternLiveWorker(
                     plainNotify("fast-unknown:$ticker","Trade needs checking",
                         "A buy outcome could not be confirmed — no new buys in this market; trading continues next market and this one is checked at settlement.")
                 }else force("SLOWBULK_FAST_UNKNOWN")}
+            "market_audit"->e.optJSONObject("audit")?.let{logMarketAudit(it)}
             "fast_idle"->{
                 if(autoRepeatArmedTicker==ticker){autoRepeatArmedTicker=null;autoRepeatDeadlineMs=0L}
                 // Server emits fast_idle only when the arm never fired:
@@ -2182,6 +2213,7 @@ internal class KalshiPatternLiveWorker(
                 }
                 if(!exposure()&&ledger.dailyProfitReached()&&active())ledger.pendingAccounting(ledger.dailyCutoffReason()?:"DAILY_CUTOFF")
                 maintainLiveStream(now)
+                if(active())fetchMarketAudits(now)
                 when{
                     // Review only when actually due (settlement+60s):
                     // taking this branch unconditionally busy-looped and
