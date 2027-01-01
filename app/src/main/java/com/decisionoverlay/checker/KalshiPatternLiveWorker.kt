@@ -54,16 +54,17 @@ internal fun streamOverflowRearms(failure:String?):Boolean=failure=="STREAM_OVER
  * this is the belt-and-braces path if one still ends the stream. */
 internal fun streamBadMessageRearms(failure:String?):Boolean=failure=="STREAM_BAD_MESSAGE"
 
-/** Sell-arm stream end while holding (live 2026-12-19 04:44): market
- * rollover at close ended the stream (failure=null, markets set changed)
- * and force-stopped a position that then settled a winner. Planned
- * ends (rotate/close/roll/overflow) and any end at/after market close
- * are NOT unknown orders: re-arm sell on the replacement stream while
- * the market is open, else hold to settlement and resume next market.
- * Only an unplanned end while the market is still open can lock. */
-internal fun sellStreamEndHolds(failure:String?,marketCloseMs:Long,nowMs:Long):Boolean=
-    failure==null||fastIdleRearms(failure)||streamOverflowRearms(failure)||
-    streamBadMessageRearms(failure)||nowMs>=marketCloseMs
+/** Sell-arm stream end while holding: NEVER force-stop. Server-only
+ * (Andrew 2026-12-31): the autonomous server stream owns the sell
+ * watch (bid<=7 EMA gate, same attempt id, idempotent) and chains
+ * itself on any fault; phone stream loss (wifi drop, relay gap,
+ * upstream close) changes nothing. Phone reconnects and re-arms /
+ * reconciles; at/after close the position holds to settlement.
+ * Live 2026-12-31 19:28 build 1099: STREAM_DISCONNECTED while
+ * holding 4 YES force-stopped + session reset even though
+ * SERVER_CONTINUES logged the same second; position settled +$3.53
+ * unmanaged. That lock path is removed for every failure kind. */
+internal fun sellStreamEndHolds(failure:String?,marketCloseMs:Long,nowMs:Long):Boolean=true
 
 /** Claimed-but-never-bought market may release its claim at close (not
  * close+60s) only with server proof no order was sent (fast_idle).
@@ -371,7 +372,7 @@ internal class KalshiPatternLiveWorker(
                 // settlement, reconciles, and trading resumes next
                 // market automatically. Never force-stop for rollover.
                 val closed=KalshiServerClock.nowMs()>=position!!.market.close.toEpochMilli()
-                ledger.log("SLOWBULK_SELL_DISARM","market=$t reason=${failure?:"MARKET_ROLL_OR_EXPOSURE"} no order uncertainty; "+if(closed)"market closed, hold to settlement then resume" else "re-arm sell trigger on next stream")
+                ledger.log("SLOWBULK_SELL_DISARM","market=$t reason=${failure?:"MARKET_ROLL_OR_EXPOSURE"} no order uncertainty; "+if(closed)"market closed, hold to settlement then resume" else "server continues sell watch, phone re-arms on reconnect")
             }else if(!stopped()&&position!=null&&pendingExit==null){
                 uncertainExit=true;force("SLOWBULK_SELL_STREAM_LOST market=$t")
             }else{ledger.log("SLOWBULK_SELL_DISARM","market=$t stream closed; no sell order confirmed sent")

@@ -19,7 +19,7 @@ import java.time.ZoneId
  * Daily profit cutoff $2,000 net, first trading day exempt.
  */
 internal object KalshiSlowBulkStrategy {
-    const val VERSION = "btc-leave10-filtered-sell7ema-24h-v22"
+    const val VERSION = "btc-leave10-filtered-sell7ema-24h-v23"
     // Ledger rule id kept at 95 so unresolved rows/exposure from the
     // previous build still reconcile under the same rule; VERSION is
     // the strategy gate the server checks.
