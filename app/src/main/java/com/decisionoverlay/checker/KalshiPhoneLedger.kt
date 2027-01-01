@@ -304,7 +304,11 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun recordFundingPending(p:FundingPending){
         require(p.source in 0..100 && p.destination in 0..100 && p.source!=p.destination &&
             p.amountCents in 1L..60000L && Regex("^[0-9a-fA-F-]{36}$").matches(p.clientId))
-        check(fundingPending()==null && status().active && !status().locked && !hasUnresolvedPattern())
+        // A CLAIMED (armed, no buy yet) market row always exists while
+        // trading; only an OPEN/EXIT_PENDING position blocks funding.
+        // The old hasUnresolvedPattern() check threw "Check failed."
+        // every funding cycle live 2027-01-01, transfer never recorded.
+        check(fundingPending()==null && status().active && !status().locked && !hasOpenPattern()){"FUNDING_RECORD_BLOCKED"}
         writableDatabase.execSQL("INSERT INTO funding_pending(id,client_id,source,destination,amount_cents) VALUES(1,?,?,?,?)",
             arrayOf(p.clientId,p.source,p.destination,p.amountCents))
         log("FUNDING_PENDING","clientId=${p.clientId} source=${p.source} destination=${p.destination} amountCents=${p.amountCents}")
@@ -314,6 +318,10 @@ internal class KalshiPhoneLedger(context: Context) :
         val st=writableDatabase.compileStatement("DELETE FROM funding_pending WHERE id=1 AND client_id=?")
         st.use{it.bindString(1,p.clientId);check(it.executeUpdateDelete()==1){"FUNDING_CLEAR_RACE clientId=${p.clientId}"}}
         log("FUNDING_RESOLVED","clientId=${p.clientId} result=$result")
+    }
+    @Synchronized fun hasOpenPattern():Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM pattern_orders WHERE status IN ('OPEN','EXIT_PENDING') LIMIT 1",null)
+            .use{return it.moveToFirst()}
     }
     @Synchronized fun hasPatternMarket(ticker:String):Boolean {
         readableDatabase.rawQuery("SELECT 1 FROM pattern_orders WHERE ticker=?",arrayOf(ticker))
