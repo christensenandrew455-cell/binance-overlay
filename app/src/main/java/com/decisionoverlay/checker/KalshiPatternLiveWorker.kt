@@ -1605,6 +1605,7 @@ internal class KalshiPatternLiveWorker(
     private var workerErrorStreak=0
     private var workerErrorSince=0L
     private var lastWorkerErrorLogMs=0L
+    private var lastWorkerErrorDetail=""
     // Entry lock is not permission to abandon known exposure.
     private fun force(reason:String){
         // Close the armed stream NOW (no drain: force can fire inside
@@ -2292,7 +2293,14 @@ internal class KalshiPatternLiveWorker(
                     }
                     entryAllowed() && position==null && pendingEntry==null && pendingExit==null && now-lastFundingCheck>=5000L && (liveStream==null||now-streamStartedAtMs>=12000L) &&
                         (ledger.fundingPending()!=null || fundingPlan!=null ||
-                         markets.values.any{needsFunding(it)}) -> prepareFunding(now)
+                         markets.values.any{needsFunding(it)}) -> try{prepareFunding(now)}catch(e:Exception){
+                            // Funding failure must not flood log, stick status
+                            // at FUNDING_PENDING, or retry every 10s. Server
+                            // armed trigger is unaffected.
+                            lastFundingCheck=now+55_000L
+                            if(ledger.fundingPending()==null)ledger.pendingAccounting("TRADING_ACTIVE")
+                            ledger.logFileOnly("FUNDING_DEFERRED","reason="+errorDetail(e)+" retry in 60s")
+                        }
                     // Capture while a position is open even if entries are
                     // locked/paused, or the line exit is never seen.
                     !serverTakeover && active() && liveStream==null && markets.isNotEmpty() -> phoneWatchPoll(now)
@@ -2309,9 +2317,13 @@ internal class KalshiPatternLiveWorker(
                 if(workerErrorStreak==0)workerErrorSince=nowMs
                 workerErrorStreak++
                 val rateLimited=KalshiPositionSafety.isRateLimited(errorCode(ex))
-                if(!rateLimited||workerErrorStreak==1||nowMs-lastWorkerErrorLogMs>=30_000L){
-                    lastWorkerErrorLogMs=nowMs
-                    ledger.log("PATTERN_WORKER_ERROR","attempt=$workerErrorStreak exposure=${exposure()} "+errorDetail(ex))}
+                // Andrew: no repetitive error spam in written log.
+                // First occurrence written; repeats within 5 min file-only.
+                val detail=errorDetail(ex)
+                if(detail!=lastWorkerErrorDetail||nowMs-lastWorkerErrorLogMs>=300_000L){
+                    lastWorkerErrorLogMs=nowMs;lastWorkerErrorDetail=detail
+                    ledger.log("PATTERN_WORKER_ERROR","attempt=$workerErrorStreak exposure=${exposure()} "+detail)
+                }else ledger.logFileOnly("PATTERN_WORKER_ERROR","attempt=$workerErrorStreak exposure=${exposure()} "+detail)
                 if(exposure()){
                     wager=null
                     // Phantom review: claim row already accounted and
@@ -2351,7 +2363,7 @@ internal class KalshiPatternLiveWorker(
                 val code=errorCode(ex)
                 if(temporaryRead(ex)||code.contains("HTTP_502")||code.contains("HTTP_503")||
                     code.contains("HTTP_504")||code.contains("SETTLEMENT")){
-                    ledger.log("WORKER_TRANSIENT_RETRY","code=$code streak=$workerErrorStreak")
+                    ledger.logFileOnly("WORKER_TRANSIENT_RETRY","code=$code streak=$workerErrorStreak")
                     sleep(minOf(30_000L,2000L*workerErrorStreak));continue
                 }
                 if(ledger.hasUnresolvedPattern()||code.contains("TRADING_SESSION_")||
