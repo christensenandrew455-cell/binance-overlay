@@ -834,6 +834,12 @@ internal class KalshiPhoneLedger(context: Context) :
         runCatching{liveTrace?.event(at,name,message.take(3000))}
     }
 
+    /** Downloadable-file only (Andrew 2026-12-31): audit rows go
+     *  to the CSV trace, never the written/on-screen log. */
+    @Synchronized fun logFileOnly(name: String, message: String) {
+        runCatching{liveTrace?.event(System.currentTimeMillis(),name,message.take(3000))}
+    }
+
     @Synchronized fun updateFunds(funds: KalshiPhoneApi.Funds) {
         writableDatabase.execSQL("UPDATE state SET equity=?,cash=?,updated=? WHERE id=1",
             arrayOf(funds.equityCents,funds.cashCents,System.currentTimeMillis()))
@@ -1098,7 +1104,7 @@ internal class KalshiPhoneLedger(context: Context) :
     @Synchronized fun recentEvents(all:Boolean=false): String {
         val result=mutableListOf<String>()
         readableDatabase.rawQuery(
-            "SELECT at,name,message FROM audit ORDER BY id DESC"+if(all)" LIMIT 5000" else " LIMIT 120",null
+            "SELECT at,name,message FROM audit WHERE name!='MARKET_AUDIT_ROW' ORDER BY id DESC"+if(all)" LIMIT 5000" else " LIMIT 120",null
         ).use {
             while (it.moveToNext()) {
                 val local=Instant.ofEpochMilli(it.getLong(0)).atZone(zone).toLocalDateTime().withNano(0)
