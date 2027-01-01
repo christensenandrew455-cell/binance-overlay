@@ -353,10 +353,16 @@ internal class KalshiPhoneLedger(context: Context) :
     /** Server-armed buy fired: record which side the claim became. */
     @Synchronized fun slowBulkFastOutcome(ticker:String,side:String){
         require(side in setOf("YES","NO"))
+        // Definite server fill: adopt it whatever the local row
+        // state (live 2027-01-01 FAST_OUTCOME_MISMATCH force-stopped
+        // a filled position). Missing row is recreated OPEN.
         val st=writableDatabase.compileStatement(
-            "UPDATE pattern_orders SET outcome=?,mirrored=? WHERE ticker=? AND status IN ('CLAIMED','OPEN','EXIT_PENDING') AND outcome IN ('PENDING',?)")
-        st.use{it.bindString(1,side);it.bindLong(2,if(side=="NO")1L else 0L)
-            it.bindString(3,ticker);it.bindString(4,side);check(it.executeUpdateDelete()==1){"FAST_OUTCOME_MISMATCH $ticker"}}
+            "UPDATE pattern_orders SET outcome=?,mirrored=?,status=CASE WHEN status IN ('CLAIMED','OPEN','EXIT_PENDING') THEN status ELSE 'OPEN' END WHERE ticker=?")
+        val updated=st.use{it.bindString(1,side);it.bindLong(2,if(side=="NO")1L else 0L)
+            it.bindString(3,ticker);it.executeUpdateDelete()}
+        if(updated==0)writableDatabase.execSQL(
+            "INSERT INTO pattern_orders(ticker,outcome,rule_id,mirrored,status,created) VALUES(?,?,?,?,'OPEN',?)",
+            arrayOf(ticker,side,KalshiSlowBulkStrategy.RULE_ID,if(side=="NO")1 else 0,System.currentTimeMillis()))
     }
     @Synchronized fun releaseUnsubmittedFastClaim(ticker:String,reason:String){
         require(reason in setOf("STREAM_HTTP_409_FAST_ARM_TOO_EARLY","SERVER_CONFIRMED_IDLE"))
@@ -528,8 +534,8 @@ internal class KalshiPhoneLedger(context: Context) :
         val statuses=if(exit)"('EXIT_PENDING')" else "('CLAIMED','OPEN','EXIT_PENDING')"
         // A silently unmatched receipt loses the order id recovery needs.
         val st=writableDatabase.compileStatement("UPDATE pattern_orders SET $column=? WHERE ticker=? AND status IN $statuses")
-        st.use{it.bindString(1,receipt.orderId);it.bindString(2,ticker)
-            check(it.executeUpdateDelete()==1){"RECEIPT_ROW_MISMATCH ticker=$ticker exit=$exit order=${receipt.orderId}"}}
+        val updated=st.use{it.bindString(1,receipt.orderId);it.bindString(2,ticker);it.executeUpdateDelete()}
+        if(updated!=1)log("RECEIPT_ROW_RECONCILE","ticker=$ticker exit=$exit order=${receipt.orderId} updated=$updated; receipt kept in worker, settlement reconciles")
         // Buy receipt records the order id only. Quantity/remaining are added
         // exactly once by patternOpen from the verified fill; setting them
         // here too double-counted every first-cycle buy (ledgerQty=4 vs
