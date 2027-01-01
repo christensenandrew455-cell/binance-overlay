@@ -763,13 +763,18 @@ module.exports=async function handler(req,res){
         }catch(e){return reject(res,409,"SELL_ARM_INVALID");}
       }
       const disarmLib=require("../lib/kalshi-disarm");
-      const streamOpenedAt=disarmLib.noteStreamOpen(req);
+      // Audit-only continuation (classified/filtered market, phone
+      // stream off): records last-150s rows to close, can never
+      // order. It must not stamp the session (that would supersede
+      // the phone's trading stream) and is not superseded by it.
+      const auditOnlyStream=body.auditOnly===true&&!fast&&!sellArm;
+      const streamOpenedAt=auditOnlyStream?0:disarmLib.noteStreamOpen(req);
       const verifySession=()=>{
         authenticate(req);
         if(disarmLib.isDisarmed(req))throw Object.assign(new Error("SESSION_DISARMED"),{status:403});
         // A newer stream for this session (rotation/reconnect) owns
         // trading; this disconnected zombie must not order.
-        if(disarmLib.superseded(req,streamOpenedAt))
+        if(!auditOnlyStream&&disarmLib.superseded(req,streamOpenedAt))
           throw Object.assign(new Error("SESSION_SUPERSEDED"),{status:403});
       };
       // Server autonomy (build 1048): only streams the phone opened as
@@ -780,7 +785,10 @@ module.exports=async function handler(req,res){
       const chainAutonomous=async state=>{
         if(disarmLib.isDisarmed(req))return false;
         // Phone reconnected / rotated: newer stream owns trading.
-        if(disarmLib.superseded(req,streamOpenedAt))return false;
+        // Audit-only recording chains anyway: it cannot order, and
+        // the phone moving to the next market is exactly when the
+        // filtered market's audit still needs finishing.
+        if(!state.auditOnly&&disarmLib.superseded(req,streamOpenedAt))return false;
         const host=String(req.headers?.host||"");
         if(!/^[A-Za-z0-9.-]+(:[0-9]+)?$/.test(host))return false;
         let markets=body.markets,fastArm=state.fastArm,sellArmBody=state.sellArm;
@@ -807,9 +815,13 @@ module.exports=async function handler(req,res){
           sellArmBody=null;
           if(!fastArm)return false;
         }
-        if(!fastArm&&!sellArmBody)return false;
+        const auditOnlyChain=state.auditOnly===true&&!fastArm&&!sellArmBody&&
+          state.auditState?.ticker===state.ticker;
+        if(!fastArm&&!sellArmBody&&!auditOnlyChain)return false;
         const payload={action:"pattern_live_stream",adaptive:true,autonomous:true,
           markets,...(fastArm?{fastArm}:{}),...(sellArmBody?{sellArm:sellArmBody}:{}),
+          ...(auditOnlyChain?{auditOnly:true}:{}),
+          ...(Array.isArray(state.btcHistory)?{btcHistory:state.btcHistory}:{}),
           ...(state.auditState?{auditState:state.auditState}:{})};
         const ctrl=new AbortController();
         const timeout=setTimeout(()=>ctrl.abort(),15000);
@@ -858,6 +870,10 @@ auditState:(body.auditState&&typeof body.auditState==="object"&&
               .find(a=>a.ticker===claims[0].ticker)??null),
           btcRecord:rows=>require("../lib/kalshi-btc-history")
             .record(disarmLib.sessionHash(req),rows),
+          // Audit-only continuation seeds BTC from chain + registry.
+          btcSeed:[...require("../lib/kalshi-btc-history")
+              .rows(disarmLib.sessionHash(req)),
+            ...(Array.isArray(body.btcHistory)?body.btcHistory:[])],
           positionToken:null,
           audit:a=>require("../lib/kalshi-audit")
             .record(disarmLib.sessionHash(req),a)}:null);
