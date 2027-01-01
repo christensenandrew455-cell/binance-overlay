@@ -226,10 +226,10 @@ class KalshiSlowBulkStrategyTest {
     }
     @Test fun sizingFullAutomaticVsCustom() {
         // Full: 50% under $3,000, ~$200/buy at/above, cap $304.
-        assertEquals(3000L, KalshiSlowBulkStrategy.stakeFor(6000, false))
-        assertEquals(30400L, KalshiSlowBulkStrategy.stakeFor(299_999, false))
-        assertEquals(20000L, KalshiSlowBulkStrategy.stakeFor(300_000, false))
-        assertEquals(20000L, KalshiSlowBulkStrategy.stakeFor(1_000_000, false))
+        assertEquals(3000L, KalshiSlowBulkStrategy.stakeFor(6000, false, 50))
+        assertEquals(300L, KalshiSlowBulkStrategy.stakeFor(6000, false, 5))
+        assertEquals(30400L, KalshiSlowBulkStrategy.stakeFor(300_000, false, 20))
+        assertEquals(10000L, KalshiSlowBulkStrategy.stakeFor(1_000_000, false, 1))
         // Custom (test): chosen percent, max 50%.
         assertEquals(300L, KalshiSlowBulkStrategy.stakeFor(6000, true, 5))
         assertEquals(3000L, KalshiSlowBulkStrategy.stakeFor(6000, true, 50))
