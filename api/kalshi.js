@@ -711,7 +711,12 @@ module.exports=async function handler(req,res){
           // No auto-sell/auto-repeat in leave-10, whatever the
           // phone sends; mode must be initial (arm enforces).
           const {BtcSeries}=require("../lib/kalshi-btc");
-          const armBtc=new BtcSeries();armBtc.seed(a.btcHistory);
+          const armBtc=new BtcSeries();
+          // Server BTC history carries through rotations/reconnects
+          // (registry) merged with the phone seed: a short phone
+          // seed must never reset 5-min filter history.
+          armBtc.merge(require("../lib/kalshi-btc-history").rows(require("../lib/kalshi-disarm").sessionHash(req)));
+          armBtc.merge(a.btcHistory);
           fast=new DeadZoneFastArm({claim:claims[0],anchorCents:a.anchorCents,
             wagerCents:a.wagerCents,percent:a.percent,cycle:a.cycle,seed,
             btc:armBtc,sizingMode:a.sizingMode||"full",
@@ -741,7 +746,9 @@ module.exports=async function handler(req,res){
         try{
           const {DeadZoneSellArm}=require("../lib/kalshi-deadzone-sell-fast");
           const {BtcSeries}=require("../lib/kalshi-btc");
-          const armBtc=new BtcSeries();armBtc.seed(a.btcHistory);
+          const armBtc=new BtcSeries();
+          armBtc.merge(require("../lib/kalshi-btc-history").rows(require("../lib/kalshi-disarm").sessionHash(req)));
+          armBtc.merge(a.btcHistory);
           const cls=dz.parseClassification(a.classification);
           sellArm=new DeadZoneSellArm({claim:claims[0],side:a.side,
             qty:a.qty,cycle:a.cycle,attempt:a.attempt,
@@ -842,8 +849,15 @@ module.exports=async function handler(req,res){
         (record,arm,btc)=>require("../lib/kalshi-deadzone-sell-fast").autoSellArm(record,arm,btc),
         null, // makeAutoBuybackArm: no repeats
         autonomousEnabled?{enabled:true,chain:chainAutonomous,
-          auditState:(body.auditState&&typeof body.auditState==="object"&&
-            body.auditState.ticker===claims[0].ticker)?body.auditState:null,
+auditState:(body.auditState&&typeof body.auditState==="object"&&
+            body.auditState.ticker===claims[0].ticker)?body.auditState:
+            // Phone re-arm carries no audit seed: recover this
+            // market's recorded audit (filter decision included)
+            // so the final header is not filter=null.
+            (require("../lib/kalshi-audit").list(disarmLib.sessionHash(req))
+              .find(a=>a.ticker===claims[0].ticker)??null),
+          btcRecord:rows=>require("../lib/kalshi-btc-history")
+            .record(disarmLib.sessionHash(req),rows),
           positionToken:null,
           audit:a=>require("../lib/kalshi-audit")
             .record(disarmLib.sessionHash(req),a)}:null);
