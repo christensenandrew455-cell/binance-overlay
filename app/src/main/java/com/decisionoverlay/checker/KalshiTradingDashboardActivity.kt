@@ -34,6 +34,28 @@ import java.time.ZonedDateTime
 internal fun isBalanceTooLow(active:Boolean, stakeCents:Long):Boolean =
     active && stakeCents<KalshiSlowBulkStrategy.MIN_BUDGET_CENTS
 
+/** ONE Kalshi balance (Andrew 2026-12-31): there is no separate
+ * regular/trading balance. Full trades the whole real equity with
+ * a chosen percent. Custom is a virtual test amount he types
+ * in dollars, carved from that same one balance, deleted on STOP.
+ * Parse exactly as typed: "10" -> 1000c, "10.5" -> 1050c,
+ * "10.50" -> 1050c. Anything else (extra decimals, letters,
+ * concatenated junk) is rejected, never reinterpreted. */
+internal fun parseCustomAmountCents(text:String):Long?{
+    val cleaned=text.trim().removePrefix("$").replace(",","").trim()
+    if(!Regex("""\d+(\.\d{1,2})?""").matches(cleaned))return null
+    val cents=runCatching{cleaned.toBigDecimal().movePointRight(2).longValueExact()}.getOrNull()
+    return cents?.takeIf{it>0L}
+}
+/** Custom test amount must fit inside the one real equity balance. */
+internal fun customAmountError(cents:Long,equityCents:Long):String?=
+    when{
+        cents<=0L->"Enter an amount above $0"
+        equityCents>0L&&cents>equityCents->
+            "Above your Kalshi balance — enter that balance or less"
+        else->null
+    }
+
 /** START/recovery entry gate. A review lock with nothing unresolved must
  * still reach the START unlock flow (ledger.unlockVerifiedFastReview
  * clears it after exchange verification + funding reconciliation);
@@ -266,13 +288,24 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                         }
                         if(attempt.isSuccess){
                             val funds=attempt.getOrThrow()
-                            val maximum=minOf(funds.cashCents,funds.equityCents)
-                            val cents=customCents?:maximum
-                            val saved=runCatching{require(maximum>0L&&cents in 1L..maximum);ledger.saveLiveSettings(cents,percent,custom)}
+                            // ONE balance: real equity. Full = whole
+                            // equity; custom = typed virtual amount
+                            // inside that same equity.
+                            val equity=funds.equityCents
+                            val cents=customCents?:equity
+                            val amountError=if(custom)customAmountError(cents,equity)
+                                else if(equity<=0L)"Kalshi balance is $0" else null
+                            val saved=if(amountError!=null)Result.failure<Unit>(IllegalArgumentException(amountError))
+                                else runCatching{ledger.saveLiveSettings(cents,percent,custom)}
                             if(saved.isFailure){
-                                ledger.log("START_REJECTED","INVALID_BUDGET_OR_UNRESOLVED_POSITION maximumCents=$maximum chosenCents=$cents")
+                                ledger.log("START_REJECTED",
+                                    if(amountError!=null)"CUSTOM_ABOVE_BALANCE chosenCents=$cents equityCents=$equity cashCents=${funds.cashCents}"
+                                    else "UNRESOLVED_POSITION chosenCents=$cents equityCents=$equity")
                                 cancelStart()
-                                Toast.makeText(this,"Cannot start: amount above verified funds "+money(maximum)+". Check the logs.",Toast.LENGTH_LONG).show()
+                                Toast.makeText(this,
+                                    if(amountError!=null)"Cannot start: custom amount "+money(cents)+" is above your one Kalshi balance "+money(equity)+"."
+                                    else "Cannot start: unresolved position. Check the logs.",
+                                    Toast.LENGTH_LONG).show()
                             }else{
                                 authorizingStart=false
                                 command(KalshiPhoneTradingService.ACTION_START)
@@ -290,42 +323,39 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
     private fun chooseBudget(password:String,request:Int){
         // Provisional only, for the dialog text; the real verified
         // maximum is checked in authorizeAndStart before any trade.
-        val provisional=maxOf(ledger.liveBalance(),ledger.status().equity?:0L)
-        // Full = automatic percentage, no choice (Andrew 2026-12-30):
-        // below $3,000 -> 50%, at/above -> ~$200/buy.
-        // Custom = test mode: he chooses the percentage (max 50%).
+        val provisional=ledger.status().equity?:0L // one balance: last known real equity only, never a stale custom selection
+        // Full = real balance, chosen % (Andrew 2027-01-01).
+        // Custom = virtual test amount, chosen % (max 50%).
         fun launchBudget(cents:Long?){
-            if(cents==null){
-                authorizeAndStart(password,request,null,
-                    KalshiSlowBulkStrategy.DEFAULT_PERCENT,custom=false)
-                return
-            }
             val labels=KalshiSlowBulkStrategy.PERCENTS.map{"$it% of balance per trade"}.toTypedArray()
             var chosen=KalshiSlowBulkStrategy.PERCENTS.indexOf(KalshiSlowBulkStrategy.DEFAULT_PERCENT)
-            AlertDialog.Builder(this).setTitle("Custom (test) percent per trade")
+            AlertDialog.Builder(this).setTitle(if(cents==null)"Full percent per trade" else "Custom (test) percent per trade")
                 .setSingleChoiceItems(labels,chosen){_,which->chosen=which}
                 .setNegativeButton("Cancel"){_,_->cancelStart()}
                 .setOnCancelListener{cancelStart()}
-                .setPositiveButton("Start"){_,_->authorizeAndStart(password,request,cents,KalshiSlowBulkStrategy.PERCENTS[chosen],custom=true)}
+                .setPositiveButton("Start"){_,_->authorizeAndStart(password,request,cents,KalshiSlowBulkStrategy.PERCENTS[chosen],custom=cents!=null)}
                 .show()
         }
-        AlertDialog.Builder(this).setTitle("Trading balance")
-            .setMessage(if(provisional>0L)"Full: all verified spendable funds (last known "+money(provisional)+"), automatic percent (50% under $3,000, about $200/buy above). Custom (test): choose amount and percent."
-                        else "Full: all verified spendable funds, automatic percent (50% under $3,000, about $200/buy above). Custom (test): choose amount and percent.")
+        AlertDialog.Builder(this).setTitle("One Kalshi balance")
+            .setMessage(if(provisional>0L)"Your one Kalshi balance (last known "+money(provisional)+"). Full: trade your real balance and choose percent. Custom (test): type a virtual test amount from that same balance and choose percent; it is deleted on STOP."
+                        else "Full: trade your real Kalshi balance and choose percent. Custom (test): type a virtual test amount from that same balance and choose percent; it is deleted on STOP.")
             .setNegativeButton("Cancel"){_,_->cancelStart()}
             .setNeutralButton("Custom"){_,_->
                 val amount=EditText(this).apply{
                     inputType=InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-                    hint="Amount in dollars";isSingleLine=true
+                    hint="Test amount in dollars, e.g. 10";isSingleLine=true
                 }
-                val dialog=AlertDialog.Builder(this).setTitle("Custom trading balance")
+                val dialog=AlertDialog.Builder(this).setTitle("Custom test amount (dollars)")
                     .setView(amount).setNegativeButton("Cancel"){_,_->cancelStart()}
                     .setPositiveButton("Next",null).create()
                 dialog.setOnCancelListener{cancelStart()}
                 dialog.setOnShowListener{
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
-                        val cents=runCatching{amount.text.toString().toBigDecimal().movePointRight(2).longValueExact()}.getOrNull()
-                        if(cents==null||cents<=0){amount.error="Enter an amount above $0";return@setOnClickListener}
+                        val cents=parseCustomAmountCents(amount.text.toString())
+                        if(cents==null){amount.error="Type dollars only, e.g. 10 or 10.50";return@setOnClickListener}
+                        customAmountError(cents,provisional)?.let{
+                            amount.error=if(provisional>0L)it+" ("+money(provisional)+")" else it
+                            return@setOnClickListener}
                         dialog.dismiss();launchBudget(cents)
                     }
                 }
@@ -510,10 +540,11 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
         state.setTextColor(if(on)green else if(s.locked||balanceTooLow)red else muted)
         val selected=ledger.liveBalance()
         balanceTitle.text=when{
-            selected>0L->"TRADING BALANCE"
-            KalshiPhoneApi(this).hasSession()->"ACCOUNT BALANCE"
-            s.equity!=null->"ACCOUNT BALANCE (LAST KNOWN · START TO REFRESH)"
-            else->"ACCOUNT BALANCE (START TO LOAD)"
+            selected>0L&&ledger.isCustomMode()->"CUSTOM TEST BALANCE (virtual, deleted on STOP)"
+            selected>0L->"KALSHI BALANCE"
+            KalshiPhoneApi(this).hasSession()->"KALSHI BALANCE"
+            s.equity!=null->"KALSHI BALANCE (LAST KNOWN · START TO REFRESH)"
+            else->"KALSHI BALANCE (START TO LOAD)"
         }
         balance.text=if(selected>0L)money(selected) else s.equity?.let{money(it)}?:"—"
         startButton.isEnabled=!worker&&!authorizingStart&&!checkingBalance&&canStartOrRecover()
