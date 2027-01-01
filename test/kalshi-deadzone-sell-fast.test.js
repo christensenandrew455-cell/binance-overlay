@@ -66,3 +66,18 @@ test("old version / bad params rejected definite; qty cap 10000",()=>{
   assert.throws(()=>sellArm({side:"MAYBE"}),/SELL_ARM_PARAMS/);
   assert.equal(sellArm({qty:"2125.00"}).qtyUnits,212500);
 });
+
+test("sell gate delay is recorded: first bid<=7c vs trigger (live 2027-01-01 00:27)",()=>{
+  // EMA rising at first bid<=7c: hold, but record the moment.
+  const b=sellArm({btc:risingBtc()});
+  assert.equal(b.observe(q(700,600)),null); // bid 6c, gate closed
+  assert.equal(b.firstLe7.bidUnits,600);
+  assert.equal(b.firstLe7.falling,false);
+  assert.ok(b.firstLe7.emaNow>b.firstLe7.emaAgo);
+  // Gate open: attempt carries firstLe7 + trigger EMA values.
+  const a=sellArm({btc:fallingBtc()});
+  const attempt=a.observe(q(250,610)); // bid 1.5c, gate open
+  assert.ok(attempt);assert.equal(attempt.bidUnits,150);
+  assert.equal(attempt.sellGate.firstLe7.bidUnits,150);
+  assert.ok(attempt.sellGate.emaNow<=attempt.sellGate.emaAgo);
+});
