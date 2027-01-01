@@ -856,7 +856,7 @@ module.exports=async function handler(req,res){
         sellArm,
         record=>({receipt:record.receipt,rule:record.rule,reason:record.reason,
           attempt:record.attempt,cycle:record.cycle,peakUnits:record.peakUnits,lineUnits:record.lineUnits,sellLineUnits:record.sellLineUnits,hitAtMs:record.hitAtMs,lastLe30AtMs:record.lastLe30AtMs,cross40AtMs:record.cross40AtMs,dt30Ms:record.dt30Ms,eligible:record.eligible,classification:record.classification,strategyVersion:record.strategyVersion,
-          bidUnits:record.bidUnits,askUnits:record.askUnits,floorUnits:record.floorUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,
+          bidUnits:record.bidUnits,askUnits:record.askUnits,floorUnits:record.floorUnits,limitUnits:record.limitUnits,fillUnits:record.fillUnits,fillLog:record.fillLog,timing:record.timing,sellGate:record.sellGate??null,
           token:patternProof(req,"receipt",record)}),
         (record,arm,btc)=>require("../lib/kalshi-deadzone-sell-fast").autoSellArm(record,arm,btc),
         null, // makeAutoBuybackArm: no repeats
