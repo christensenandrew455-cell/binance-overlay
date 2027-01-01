@@ -909,7 +909,7 @@ internal class KalshiPatternLiveWorker(
     }
     private var lastAuditFetchMs=0L
     private var lastAuditAtMs=0L
-    private val loggedAuditHeaders=HashSet<String>()
+    private val loggedAuditHeaderQuality=HashMap<String,Int>()
     private val loggedAuditRows=HashMap<String,HashSet<Int>>()
     /** Last-150s audit into the copy-logs file (Andrew 2026-12-31):
      * one MARKET_AUDIT header (decision + filter values) and one
@@ -927,10 +927,21 @@ internal class KalshiPatternLiveWorker(
         if(rows!=null)for(i in 0 until rows.length()){
             val r=rows.optJSONArray(i)?:continue
             if(!seen.add(r.optInt(0,-1)))continue
-            ledger.log("MARKET_AUDIT_ROW","market=${a.optString("ticker")} secLeft=${r.opt(0)} observedAtMs=${r.opt(1)} yesAskC=${r.opt(2)} noAskC=${r.opt(3)} btcUsd=${r.opt(4)} btcEma10=${r.opt(5)} yesEma10C=${r.opt(6)} noEma10C=${r.opt(7)}")
+            ledger.logFileOnly("MARKET_AUDIT_ROW","market=${a.optString("ticker")} secLeft=${r.opt(0)} observedAtMs=${r.opt(1)} yesAskC=${r.opt(2)} noAskC=${r.opt(3)} btcUsd=${r.opt(4)} btcEma10=${r.opt(5)} yesEma10C=${r.opt(6)} noEma10C=${r.opt(7)}")
         }
-        if(a.optBoolean("final")&&loggedAuditHeaders.add(key))
-            ledger.log("MARKET_AUDIT","market=${a.optString("ticker")} close=${a.optString("closeTime")} targetUsd=${a.opt("targetUsd")} side=${a.opt("side")} hitAtMs=${a.opt("hitAtMs")} eligible=${a.opt("eligible")} idleReason=${a.opt("idleReason")} buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} filter=${a.optJSONObject("filter")} endReason=${a.optString("endReason")} rows=${seen.size}")
+        if(a.optBoolean("final")){
+            // Full header (filter values) to the downloadable file;
+            // written log gets one short summary per market. Re-log
+            // if a later copy carries the filter decision an earlier
+            // final lacked (filter=null headers, live 2026-12-31).
+            val quality=(if(a.isNull("eligible"))0 else 1)+(if(a.isNull("filter"))0 else 2)+(if(a.isNull("idleReason"))0 else 1)
+            if(quality>(loggedAuditHeaderQuality[key]?:-1)){
+                loggedAuditHeaderQuality[key]=quality
+                ledger.logFileOnly("MARKET_AUDIT","market=${a.optString("ticker")} close=${a.optString("closeTime")} targetUsd=${a.opt("targetUsd")} side=${a.opt("side")} hitAtMs=${a.opt("hitAtMs")} eligible=${a.opt("eligible")} idleReason=${a.opt("idleReason")} buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} filter=${a.optJSONObject("filter")} endReason=${a.optString("endReason")} rows=${seen.size}")
+                val reason=when{!a.isNull("idleReason")->a.optString("idleReason");a.optBoolean("buyFired")->"BOUGHT";a.isNull("side")->"NO_HIT10";else->"NO_LEAVE"}
+                ledger.log("MARKET_AUDIT","market=${a.optString("ticker")} side=${a.opt("side")} eligible=${a.opt("eligible")} reason=$reason buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} rows=${seen.size} (full rows in downloadable CSV)")
+            }
+        }
     }
     private fun fetchMarketAudits(now:Long){
         if(now-lastAuditFetchMs<60_000L)return
