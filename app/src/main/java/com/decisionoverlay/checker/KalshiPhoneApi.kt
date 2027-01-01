@@ -582,6 +582,8 @@ internal class KalshiPhoneApi(private val context: Context) {
     fun patternMarketAudits(sinceMs:Long):org.json.JSONArray =
         call(JSONObject().put("action","pattern_market_audits").put("sinceMs",sinceMs))
             .optJSONArray("audits")?:org.json.JSONArray()
+    fun patternBtcHistory():org.json.JSONArray =
+        call(JSONObject().put("action","pattern_btc_history")).optJSONArray("btcHistory")?:org.json.JSONArray()
     fun reviewFastClaim(ticker:String):JSONObject {
         require(Regex("^KXBTC15M-[A-Za-z0-9-]+$").matches(ticker))
         val j=call(JSONObject().put("action","pattern_review_fast_claim").put("ticker",ticker))
