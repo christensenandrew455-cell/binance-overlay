@@ -908,21 +908,28 @@ internal class KalshiPatternLiveWorker(
     }
     private var lastAuditFetchMs=0L
     private var lastAuditAtMs=0L
-    private val loggedAudits=HashSet<String>()
+    private val loggedAuditHeaders=HashSet<String>()
+    private val loggedAuditRows=HashMap<String,HashSet<Int>>()
     /** Last-150s audit into the copy-logs file (Andrew 2026-12-31):
      * one MARKET_AUDIT header (decision + filter values) and one
      * MARKET_AUDIT_ROW per second: secLeft, Kalshi YES/NO ask,
      * BTC price, BTC EMA10. Fetched from the server so markets
      * traded while the phone was dark are included on reconnect. */
     private fun logMarketAudit(a:org.json.JSONObject){
+        // Live 1099 bug: first audit seen was an early empty partial
+        // (rotation/supersede) and first-wins dedupe discarded the
+        // final one. Now: rows log incrementally as they arrive,
+        // header logs once when the audit is final (at/after close).
         val key=a.optString("ticker")+"|"+a.optString("closeTime")
-        if(!loggedAudits.add(key))return
-        ledger.log("MARKET_AUDIT","market=${a.optString("ticker")} close=${a.optString("closeTime")} targetUsd=${a.opt("targetUsd")} side=${a.opt("side")} hitAtMs=${a.opt("hitAtMs")} eligible=${a.opt("eligible")} idleReason=${a.opt("idleReason")} buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} filter=${a.optJSONObject("filter")} endReason=${a.optString("endReason")}")
-        val rows=a.optJSONArray("rows")?:return
-        for(i in 0 until rows.length()){
+        val seen=loggedAuditRows.getOrPut(key){HashSet()}
+        val rows=a.optJSONArray("rows")
+        if(rows!=null)for(i in 0 until rows.length()){
             val r=rows.optJSONArray(i)?:continue
+            if(!seen.add(r.optInt(0,-1)))continue
             ledger.log("MARKET_AUDIT_ROW","market=${a.optString("ticker")} secLeft=${r.opt(0)} observedAtMs=${r.opt(1)} yesAskC=${r.opt(2)} noAskC=${r.opt(3)} btcUsd=${r.opt(4)} btcEma10=${r.opt(5)} yesEma10C=${r.opt(6)} noEma10C=${r.opt(7)}")
         }
+        if(a.optBoolean("final")&&loggedAuditHeaders.add(key))
+            ledger.log("MARKET_AUDIT","market=${a.optString("ticker")} close=${a.optString("closeTime")} targetUsd=${a.opt("targetUsd")} side=${a.opt("side")} hitAtMs=${a.opt("hitAtMs")} eligible=${a.opt("eligible")} idleReason=${a.opt("idleReason")} buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} filter=${a.optJSONObject("filter")} endReason=${a.optString("endReason")} rows=${seen.size}")
     }
     private fun fetchMarketAudits(now:Long){
         if(now-lastAuditFetchMs<60_000L)return

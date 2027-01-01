@@ -9,7 +9,7 @@ class KalshiPhoneApiTest {
         // client version and build (CI run number) on every payload.
         val payload = stampClientVersion(
             org.json.JSONObject().put("action", "capabilities"), 1053L)
-        assertEquals("btc-leave10-filtered-sell7ema-24h-v21",
+        assertEquals("btc-leave10-filtered-sell7ema-24h-v22",
             payload.getString("strategyVersion"))
         assertEquals(CLIENT_VERSION, payload.getString("clientVersion"))
         assertEquals("1.4.0", CLIENT_VERSION)

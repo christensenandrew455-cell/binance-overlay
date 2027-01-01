@@ -220,7 +220,7 @@ class KalshiSlowBulkStrategyTest {
         assertEquals(15L, KalshiSlowBulkStrategy.minStakeForLine(BigDecimal("14.3")))
     }
     @Test fun versionAndRuleId() {
-        assertEquals("btc-leave10-filtered-sell7ema-24h-v21", KalshiSlowBulkStrategy.VERSION)
+        assertEquals("btc-leave10-filtered-sell7ema-24h-v22", KalshiSlowBulkStrategy.VERSION)
         assertEquals(95, KalshiSlowBulkStrategy.RULE_ID)
         assertEquals(10000, KalshiSlowBulkStrategy.MAX_CONTRACTS)
     }

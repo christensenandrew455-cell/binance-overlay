@@ -17,3 +17,28 @@ test("audit records once per market, lists by chain and since",()=>{
   assert.equal(audit.record(null,a,2000),false);
   audit._clear();
 });
+
+test("early empty partial does not poison final audit (live 1099)",()=>{
+  audit._clear();
+  const base={ticker:"KXBTC15M-26DEC311915-15",closeTime:"2027-01-01T00:15:00Z"};
+  // 19:00 supersede partial: nulls, no rows, not final
+  audit.record("c",{...base,at:1000,targetUsd:null,side:null,hitAtMs:null,
+    eligible:null,idleReason:null,buyFired:false,sellFired:false,filter:null,
+    final:false,endReason:"SESSION_EXPIRED",rows:[]},2000);
+  // final at close: bought+sold, rows, filter values
+  audit.record("c",{...base,at:5000,targetUsd:49327.74,side:"NO",hitAtMs:4000,
+    eligible:true,idleReason:null,buyFired:true,sellFired:true,
+    filter:{ok:true,distanceUsd:-12.5},final:true,endReason:"MARKET_CLOSED",
+    rows:[[150,1,89,11,49300,49310,89,11],[149,2,88,12,49305,49312,88.5,11.5]]},6000);
+  const [a]=audit.list("c",0,7000);
+  assert.equal(a.final,true);assert.equal(a.side,"NO");
+  assert.equal(a.buyFired,true);assert.equal(a.sellFired,true);
+  assert.equal(a.targetUsd,49327.74);assert.equal(a.rows.length,2);
+  assert.equal(a.endReason,"MARKET_CLOSED");
+  // rows merge across partials, deduped by secLeft
+  audit.record("c",{...base,at:5500,final:false,rows:[[148,3,87,13,49308,49314,88,12],[149,9,1,99,1,1,1,1]]},6500);
+  const [b]=audit.list("c",0,7000);
+  assert.equal(b.rows.length,3);assert.equal(b.final,true);
+  assert.equal(b.rows.find(r=>r[0]===149)[1],9);
+  audit._clear();
+});
