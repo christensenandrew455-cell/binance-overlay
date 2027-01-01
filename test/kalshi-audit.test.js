@@ -79,3 +79,29 @@ test("classified filtered verdict survives blank final (live 1120 22:15)",()=>{
   assert.equal(a.filter.distanceUsd,96);assert.equal(a.final,true);
   audit._clear();
 });
+
+test("classified filtered market audit complete at close (live 1121 23:15)",()=>{
+  audit._clear();
+  const base={ticker:"KXBTC15M-26DEC312315-15",closeTime:"2027-01-01T04:15:00Z"};
+  const row=s=>[s,1000-s,10,90,49100,49105,10,90];
+  // Classification partial: verdict + rows down to secLeft 12,
+  // exactly where the live CSV stopped with no header.
+  audit.record("c",{...base,at:1000,side:"NO",hitAtMs:900,eligible:false,
+    idleReason:"FILTERED_BTC_FALLING_60S",
+    filter:{ok:false,reason:"BTC_FALLING_60S",distanceUsd:-20},
+    final:false,endReason:"RECORDING",
+    rows:Array.from({length:139},(_,i)=>row(150-i))},2000);
+  // Audit-only continuation to close: remaining rows + final.
+  audit.record("c",{...base,at:5000,side:"NO",hitAtMs:900,eligible:false,
+    idleReason:"FILTERED_BTC_FALLING_60S",
+    filter:{ok:false,reason:"BTC_FALLING_60S",distanceUsd:-20},
+    final:true,endReason:"MARKET_CLOSED",
+    rows:Array.from({length:151},(_,i)=>row(150-i))},6000);
+  const [a]=audit.list("c",0,7000);
+  assert.equal(a.final,true);assert.equal(a.endReason,"MARKET_CLOSED");
+  assert.equal(a.side,"NO");assert.equal(a.eligible,false);
+  assert.equal(a.idleReason,"FILTERED_BTC_FALLING_60S");
+  assert.equal(a.rows.length,151);
+  assert.equal(a.rows[0][0],150);assert.equal(a.rows[150][0],0);
+  audit._clear();
+});
