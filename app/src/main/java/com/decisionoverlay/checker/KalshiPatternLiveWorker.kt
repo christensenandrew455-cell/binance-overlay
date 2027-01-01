@@ -937,7 +937,7 @@ internal class KalshiPatternLiveWorker(
             val quality=(if(a.isNull("eligible"))0 else 1)+(if(a.isNull("filter"))0 else 2)+(if(a.isNull("idleReason"))0 else 1)
             if(quality>(loggedAuditHeaderQuality[key]?:-1)){
                 loggedAuditHeaderQuality[key]=quality
-                ledger.logFileOnly("MARKET_AUDIT","market=${a.optString("ticker")} close=${a.optString("closeTime")} targetUsd=${a.opt("targetUsd")} side=${a.opt("side")} hitAtMs=${a.opt("hitAtMs")} eligible=${a.opt("eligible")} idleReason=${a.opt("idleReason")} buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} filter=${a.optJSONObject("filter")} endReason=${a.optString("endReason")} rows=${seen.size}")
+                ledger.logFileOnly("MARKET_AUDIT","market=${a.optString("ticker")} close=${a.optString("closeTime")} targetUsd=${a.opt("targetUsd")} side=${a.opt("side")} hitAtMs=${a.opt("hitAtMs")} eligible=${a.opt("eligible")} idleReason=${a.opt("idleReason")} buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} filter=${a.optJSONObject("filter")} sellGate=${a.optJSONObject("sellGate")} endReason=${a.optString("endReason")} rows=${seen.size}")
                 val reason=when{!a.isNull("idleReason")->a.optString("idleReason");a.optBoolean("buyFired")->"BOUGHT";a.isNull("side")->"NO_HIT10";else->"NO_LEAVE"}
                 ledger.log("MARKET_AUDIT","market=${a.optString("ticker")} side=${a.opt("side")} eligible=${a.opt("eligible")} reason=$reason buyFired=${a.optBoolean("buyFired")} sellFired=${a.optBoolean("sellFired")} rows=${seen.size} (full rows in downloadable CSV)")
             }
