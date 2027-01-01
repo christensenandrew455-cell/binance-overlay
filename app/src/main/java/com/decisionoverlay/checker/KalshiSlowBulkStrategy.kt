@@ -167,6 +167,27 @@ internal object KalshiSlowBulkStrategy {
             return a
         }
         @Synchronized fun size() = samples.size
+        @Synchronized fun spanMs(): Long =
+            if (samples.size < 2) 0L else samples.last().first - samples.first().first
+        /** Merge server-registry history (out-of-order safe): phone
+         * relay gaps (Wi-Fi) must not leave 60s/5-min lookback holes
+         * that filter a setup HISTORY_SHORT while server ran fine. */
+        @Synchronized fun mergeJson(a: org.json.JSONArray?) {
+            if (a == null) return
+            val bySec = sortedMapOf<Long, Pair<Long, Double>>()
+            for ((t, pr) in samples) bySec[t / 1000L] = t to pr
+            for (i in 0 until a.length()) {
+                val r = a.optJSONArray(i) ?: continue
+                val t = r.optLong(0); val pr = r.optDouble(1)
+                if (t <= 0L || !pr.isFinite() || pr <= 0.0) continue
+                val prev = bySec[t / 1000L]
+                if (prev == null || t >= prev.first) bySec[t / 1000L] = t to pr
+            }
+            samples.clear(); samples.addAll(bySec.values)
+            val last = samples.lastOrNull()?.first ?: return
+            while (samples.isNotEmpty() && samples.first().first < last - 420_000L)
+                samples.removeFirst()
+        }
         private fun latestAtOrBefore(atMs: Long): Pair<Long, Double>? =
             samples.lastOrNull { it.first <= atMs }
         /** null = pass; otherwise the filter reason. */
