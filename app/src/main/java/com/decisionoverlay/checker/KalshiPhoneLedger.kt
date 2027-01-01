@@ -74,7 +74,7 @@ internal class KalshiPhoneLedger(context: Context) :
     private val livePrefs=context.applicationContext.getSharedPreferences("kalshi_live_60_settings",Context.MODE_PRIVATE)
     @Synchronized fun liveBalance():Long=readableDatabase.rawQuery("SELECT balance_cents FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getLong(0)}
     @Synchronized fun selectedPercent():Int=readableDatabase.rawQuery("SELECT percent FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)}
-    /** Custom balance = test mode (Andrew picks %); full = automatic. */
+    /** Custom = virtual test; full = real. Chosen % both. */
     @Synchronized fun isCustomMode():Boolean=readableDatabase.rawQuery("SELECT custom_mode FROM live_settings WHERE id=1",null).use{check(it.moveToFirst());it.getInt(0)!=0}
     @Synchronized fun effectivePercent():Double=
         KalshiSlowBulkStrategy.effectivePercent(liveBalance(),isCustomMode(),selectedPercent())
@@ -160,7 +160,7 @@ internal class KalshiPhoneLedger(context: Context) :
             db.execSQL("UPDATE state SET wager=? WHERE id=1",arrayOf(KalshiSlowBulkStrategy.stakeFor(balance,custom,percent)))
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
-        log("SESSION_BUDGET","selectedCents=$balance mode=${if(custom)"CUSTOM_TEST percent=$percent" else "FULL_AUTOMATIC"} firstDay=${isFirstDay()} nextStakeCents=${KalshiSlowBulkStrategy.stakeFor(balance,custom,percent)}")
+        log("SESSION_BUDGET","selectedCents=$balance mode=${if(custom)"CUSTOM_TEST" else "FULL"} percent=$percent firstDay=${isFirstDay()} nextStakeCents=${KalshiSlowBulkStrategy.stakeFor(balance,custom,percent)}")
     }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE state (
