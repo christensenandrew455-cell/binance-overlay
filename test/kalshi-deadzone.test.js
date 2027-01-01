@@ -99,16 +99,16 @@ test("classification shape kept, round-trip",()=>{
  assert.deepEqual(s.parseClassification(null),{});
 });
 
-test("sizing: full automatic 50% under $3000, ~$200 at/above; custom chosen %",()=>{
- assert.equal(s.stakeFor(6000,"full"),3000); // $60 -> $30
- assert.equal(s.stakeFor(299999,"full"),30400); // 50% capped $304
- assert.equal(s.stakeFor(300000,"full"),20000); // ~$200/buy
- assert.equal(s.stakeFor(1000000,"full"),20000);
+test("sizing: chosen % in full and custom, $304 cap",()=>{
+ assert.equal(s.stakeFor(6000,"full",50),3000);
+ assert.equal(s.stakeFor(6000,"full",5),300);
+ assert.equal(s.stakeFor(300000,"full",20),30400); // capped $304
+ assert.equal(s.stakeFor(1000000,"full",1),10000);
  assert.equal(s.stakeFor(6000,"custom",5),300);
  assert.equal(s.stakeFor(6000,"custom",50),3000);
  assert.throws(()=>s.stakeFor(6000,"custom",51),/INVALID_RISK_STATE/);
- assert.ok(Math.abs(s.effectivePercent(300000,"full")-6.6667)<0.001);
- assert.equal(s.effectivePercent(6000,"full"),50);
+ assert.equal(s.effectivePercent(6000,"full",5),5);
+ assert.equal(s.effectivePercent(6000,"full",50),50);
 });
 test("daily cutoff: $2000 net, first day exempt",()=>{
  assert.equal(s.dailyCutoffHit(199999,false),false);
