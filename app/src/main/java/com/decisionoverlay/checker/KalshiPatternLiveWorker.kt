@@ -947,7 +947,11 @@ internal class KalshiPatternLiveWorker(
         if(now-lastAuditFetchMs<60_000L)return
         lastAuditFetchMs=now
         runCatching{
-            val audits=api.patternMarketAudits(lastAuditAtMs)
+            // Overlap the fetch window: a filtered market's final
+            // audit can land on another server instance after a
+            // later market's audit was already fetched, and a strict
+            // since-filter would skip it forever. Rows/headers dedupe.
+            val audits=api.patternMarketAudits(maxOf(0L,lastAuditAtMs-20*60_000L))
             for(i in 0 until audits.length()){
                 val a=audits.optJSONObject(i)?:continue
                 logMarketAudit(a)
