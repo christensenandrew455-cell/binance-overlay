@@ -568,6 +568,13 @@ module.exports=async function handler(req,res){
         quantity:adopted.quantity,receipt:adopted.record.receipt,limitUnits:adopted.record.limitUnits,
         token:patternProof(req,"receipt",adopted.record)});
     }
+    if(action==="pattern_btc_history"){
+      authenticate(req);
+      // Server-registry BTC history for phone seeding: relay gaps
+      // must never filter a setup HISTORY_SHORT (live 2027-01-01).
+      return res.status(200).json({btcHistory:require("../lib/kalshi-btc-history")
+        .rows(require("../lib/kalshi-disarm").sessionHash(req))});
+    }
     if(action==="pattern_review_fast_claim"){
       authenticate(req);
       // Read-only recovery of a prior lost arm. Never place a trade or infer a fill.
