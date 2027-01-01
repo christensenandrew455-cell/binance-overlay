@@ -985,7 +985,7 @@ internal class KalshiPatternLiveWorker(
                         ledger.log("SLOWBULK_FAST_BUY_DUPLICATE","market=$ticker order=${receipt.orderId} already recorded; ignoring duplicate result frame")
                         return}
                     val side=e.getString("side")
-                    val rule=KalshiPatternCatalog.Rule(KalshiSlowBulkStrategy.RULE_ID,side=="NO",20,40,0,15,side,0,24,0,0,0,KalshiSlowBulkStrategy.coins)
+                    val rule=KalshiPatternCatalog.Rule(KalshiSlowBulkStrategy.RULE_ID,side=="NO",20,40,0,15,side!!,0,24,0,0,0,KalshiSlowBulkStrategy.coins)
                     sb.cycle=armedCycle;sb.armNoOrder=false
                     if(autoRepeatArmedTicker==ticker){autoRepeatArmedTicker=null;autoRepeatDeadlineMs=0L}
                     val timing=result.optJSONObject("timing")
@@ -1052,7 +1052,7 @@ internal class KalshiPatternLiveWorker(
                             runCatching{ledger.slowBulkFastOutcome(ticker,side!!)}
                             runCatching{ledger.patternReceiptRecorded(ticker,r)}
                             sb.receipt=r;sb.totalBought+=r.filled;sb.attempt=0;sb.rejectedAttempts=0;noteFill()
-                            val rule=KalshiPatternCatalog.Rule(KalshiSlowBulkStrategy.RULE_ID,side=="NO",20,40,0,15,side,0,24,0,0,0,KalshiSlowBulkStrategy.coins)
+                            val rule=KalshiPatternCatalog.Rule(KalshiSlowBulkStrategy.RULE_ID,side=="NO",20,40,0,15,side!!,0,24,0,0,0,KalshiSlowBulkStrategy.coins)
                             queueEntry(PendingEntry(m,rule,r))
                             sb.state.seedSide(side!!);sb.state.onBuyFilled(null,KalshiServerClock.nowMs())
                         }
