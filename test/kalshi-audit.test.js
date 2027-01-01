@@ -42,3 +42,20 @@ test("early empty partial does not poison final audit (live 1099)",()=>{
   assert.equal(b.rows.find(r=>r[0]===149)[1],9);
   audit._clear();
 });
+
+test("final audit with null filter keeps recorded filter decision",()=>{
+  audit._clear();
+  const base={ticker:"KXBTC15M-26DEC312045-45",closeTime:"2027-01-01T01:45:00Z"};
+  audit.record("c",{...base,at:1000,side:"YES",eligible:false,
+    idleReason:"FILTERED_BTC_TOO_FAR_FROM_TARGET",
+    filter:{ok:false,reason:"BTC_TOO_FAR_FROM_TARGET",distanceUsd:80},
+    final:false,rows:[]},2000);
+  audit.record("c",{...base,at:5000,side:"YES",eligible:null,idleReason:null,
+    filter:null,final:true,endReason:"MARKET_CLOSED",
+    rows:[[150,1,89,11,49300,49310,89,11]]},6000);
+  const [a]=audit.list("c",0,7000);
+  assert.equal(a.eligible,false);
+  assert.equal(a.idleReason,"FILTERED_BTC_TOO_FAR_FROM_TARGET");
+  assert.equal(a.filter.distanceUsd,80);assert.equal(a.rows.length,1);
+  audit._clear();
+});
