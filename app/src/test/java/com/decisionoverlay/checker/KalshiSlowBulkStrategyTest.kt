@@ -233,8 +233,8 @@ class KalshiSlowBulkStrategyTest {
         // Custom (test): chosen percent, max 50%.
         assertEquals(300L, KalshiSlowBulkStrategy.stakeFor(6000, true, 5))
         assertEquals(3000L, KalshiSlowBulkStrategy.stakeFor(6000, true, 50))
-        assertEquals(50.0, KalshiSlowBulkStrategy.effectivePercent(6000, false), 0.001)
-        assertEquals(6.6667, KalshiSlowBulkStrategy.effectivePercent(300_000, false), 0.001)
+        assertEquals(5.0, KalshiSlowBulkStrategy.effectivePercent(6000, false, 5), 0.001)
+        assertEquals(50.0, KalshiSlowBulkStrategy.effectivePercent(6000, false, 50), 0.001)
     }
     @Test fun dailyCutoff2000FirstDayExempt() {
         assertNull(KalshiSlowBulkStrategy.cutoff(6000, 199_999, false))
