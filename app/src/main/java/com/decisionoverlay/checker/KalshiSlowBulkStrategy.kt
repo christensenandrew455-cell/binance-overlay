@@ -14,7 +14,7 @@ import java.time.ZoneId
  * Sell whole position at bid <=7c only if BTC EMA10 (oriented)
  * falling over 15s; otherwise hold to settlement. No other
  * sells/stops/repeats. Sizing: custom = test, chosen % (max 50%);
- * full = automatic, no choice (<$3,000: 50%; >=$3,000: ~$200/buy).
+ * full = real balance, chosen % like custom (Andrew 2027-01-01).
  * Stake cap $304; contracts=floor(stake/ask), never rounded up.
  * Daily profit cutoff $2,000 net, first trading day exempt.
  */
@@ -30,7 +30,7 @@ internal object KalshiSlowBulkStrategy {
     const val MIN_BUDGET_CENTS = 11L
     const val MAX_CONTRACTS = 10_000
     const val MAX_STAKE_CENTS = 30_400L // $304 per buy cap (Andrew)
-    // Custom (test) choices only; full is automatic. Max 50% ever.
+    // Chosen % in both full and custom. Max 50% ever.
     val PERCENTS = listOf(1, 2, 5, 10, 15, 20, 30, 40, 50)
     const val DEFAULT_PERCENT = 5
     const val MAX_PERCENT = 50
@@ -59,14 +59,9 @@ internal object KalshiSlowBulkStrategy {
      * START logs STAKE_TOO_SMALL so this is never silent. */
     fun stake(balance: Long, percent: Int = DEFAULT_PERCENT): Long =
         percentStake(balance, percent)
-    /** Andrew sizing: full automatic vs custom test chosen %. */
-    fun stakeFor(balance: Long, custom: Boolean, percent: Int = DEFAULT_PERCENT): Long {
-        if (balance <= 0L) return 0L
-        if (custom) return percentStake(balance, percent)
-        return if (balance < AUTO_SWITCH_CENTS)
-            (balance / 2L).coerceAtMost(MAX_STAKE_CENTS)
-        else AUTO_STAKE_CENTS.coerceAtMost(MAX_STAKE_CENTS)
-    }
+    /** Andrew sizing: chosen % in full (real) and custom (test). */
+    fun stakeFor(balance: Long, custom: Boolean, percent: Int = DEFAULT_PERCENT): Long =
+        percentStake(balance, percent)
     /** Effective % of balance the stake represents (wire value). */
     fun effectivePercent(balance: Long, custom: Boolean, percent: Int = DEFAULT_PERCENT): Double =
         if (balance <= 0L) 0.0
