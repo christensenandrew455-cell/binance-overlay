@@ -75,6 +75,10 @@ class KalshiStreamRecorderTest {
         assertTrue(KalshiLivePriceTrace.eventWhitelisted("SLOWBULK_ANYTHING_NEW"))
         assertTrue(KalshiLivePriceTrace.eventWhitelisted("PATTERN_MINUTE_RANGE"))
         assertFalse(KalshiLivePriceTrace.eventWhitelisted("SOME_NETWORK_NOISE"))
+        // Audit rows belong in the downloadable CSV (Andrew 2026-12-31:
+        // they flooded the written log and were absent from the file).
+        assertTrue(KalshiLivePriceTrace.eventWhitelisted("MARKET_AUDIT"))
+        assertTrue(KalshiLivePriceTrace.eventWhitelisted("MARKET_AUDIT_ROW"))
     }
 
     @Test fun traceRowsHave22ColumnsDeadzoneEventsAndFreshBtcOnEventRows() {
@@ -85,6 +89,8 @@ class KalshiStreamRecorderTest {
             trace.brti(BigDecimal("100000.50"), now, now)
             trace.event(now, "SLOWBULK_FLAT", "market=KXBTC15M-TEST nextBuyMark=40")
             trace.event(now, "SOME_NETWORK_NOISE", "market=KXBTC15M-TEST")
+            trace.event(now, "MARKET_AUDIT_ROW", "market=KXBTC15M-TEST secLeft=150 yesAskC=89.1 noAskC=11.2 btcUsd=100000.5")
+            trace.event(now, "MARKET_AUDIT", "market=KXBTC15M-TEST side=YES eligible=false filter={ok=false}")
             trace.snapshot("KXBTC15M-TEST", now + 900_000, BigDecimal("0.40"), BigDecimal("0.65"), "OBSERVE")
             trace.close()
             val file = KalshiLivePriceTrace.latest(dir)!!
@@ -92,7 +98,9 @@ class KalshiStreamRecorderTest {
             assertEquals(KalshiLivePriceTrace.HEADER, lines[0])
             assertEquals(22, lines[0].split(',').size)
             for (line in lines.drop(1)) assertEquals(line, 22, line.split(',').size)
-            val event = lines.single { it.startsWith("EVENT,") }
+            assertTrue(lines.any { it.contains("MARKET_AUDIT_ROW") && it.contains("yesAskC=89.1") })
+            assertTrue(lines.any { it.contains("MARKET_AUDIT,") || it.contains("eligible=false") })
+            val event = lines.single { it.startsWith("EVENT,") && it.contains("SLOWBULK_FLAT") }
             assertTrue(event, event.contains("SLOWBULK_FLAT"))
             assertTrue(event, event.contains("KXBTC15M-TEST"))
             // BTC captured as of the event, not MISSING.
