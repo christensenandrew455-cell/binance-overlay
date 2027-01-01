@@ -717,6 +717,35 @@ internal class KalshiPatternLiveWorker(
      * (once per market), or 3+ definite rejections. autoSell and
      * autoRepeat are false: no sell, no repeat, hold to settlement.
      * Size is the phone's pinned percent stake (capped $250). */
+    private var lastBtcPullMs=0L
+    /** Seed phone BTC tracker from server registry when span is
+     * short (restart/Wi-Fi relay gaps): classification must never
+     * fail HISTORY_SHORT while the server has the history. */
+    private fun pullServerBtcHistory(){
+        val now=KalshiServerClock.nowMs()
+        if(btc.spanMs()>=300_000L||now-lastBtcPullMs<20_000L)return
+        lastBtcPullMs=now
+        runCatching{btc.mergeJson(api.patternBtcHistory())}
+            .onSuccess{ledger.log("BTC_HISTORY_PULL","samples=${btc.size()} spanMs=${btc.spanMs()}")}
+    }
+    /** A claimed market that closed with no buy (never locked, or
+     * arm proved no order) must never block arming the next market
+     * (live 2027-01-01: 1500 claim wedged 1515+1530). Unknown-order
+     * claims still go through exchange review, never blind-release. */
+    private fun releaseStaleNoBuyClaims(){
+        if(position!=null||pendingEntry!=null||pendingExit!=null)return
+        val now=KalshiServerClock.nowMs()
+        for(sb in sbMarkets.values.toList()){
+            if(sb.claimed&&!sb.unknownOrder&&sb.receipt==null&&
+               sb.totalBought.signum()==0&&now>=sb.market.close.toEpochMilli()&&
+               (sb.armNoOrder||sb.state.side==null)){
+                ledger.log("SETTLEMENT_NO_TRADE","market=${sb.market.ticker} stale claimed no-buy auto-released; next market unblocked")
+                runCatching{ledger.slowBulkNoFill(sb.market.ticker)}
+                sbMarkets.remove(sb.market.ticker)
+                settled(sb.market.ticker,0L,sb.market.close.toEpochMilli())
+            }
+        }
+    }
     private fun buildFastArm(eligible:List<KalshiPhoneApi.PatternMarket>):org.json.JSONObject?{
         val m=eligible.singleOrNull()?:return null
         fun blocked(reason:String):org.json.JSONObject?{
@@ -740,10 +769,12 @@ internal class KalshiPatternLiveWorker(
         if(leave10ArmBlocked(sb.state.classified,sb.state.eligible,sb.state.holding,sb.state.ordered,sb.rejectedAttempts))
             return blocked("INELIGIBLE_OR_ORDERED reason=${sb.state.ineligibleReason} holding=${sb.state.holding} ordered=${sb.state.ordered} resting=${sb.state.resting} rejected=${sb.rejectedAttempts}; once per market, never re-armed")
         if(!sb.claimed){
+            releaseStaleNoBuyClaims()
             if(!ledger.claimFastMarket(m.ticker))
                 return blocked("CLAIM_BLOCKED unresolved=${ledger.hasUnresolvedPattern()}")
             sb.claimed=true
         }
+        pullServerBtcHistory()
         armedTicker=m.ticker;armedCycle=sb.cycle+1;fastMarket=m
         if(rearmPendingTicker==m.ticker)rearmPendingTicker=null
         val side=sb.state.side
@@ -1352,6 +1383,9 @@ internal class KalshiPatternLiveWorker(
         val prior=sb.prev
         val wasSide=sb.state.side
         val wasClassified=sb.state.classified
+        if(sb.state.side!=null&&!sb.state.classified&&
+           m.close.toEpochMilli()-sample.quote.observedAt.toEpochMilli()<=180_000L)
+            pullServerBtcHistory()
         val signal=sb.state.observe(sample.quote)
         if(sb.state.side!=null){val ask=sample.quote.ask(sb.state.side!!)
             val ageMs=KalshiServerClock.nowMs()-sample.quote.observedAt.toEpochMilli()
@@ -1879,7 +1913,16 @@ internal class KalshiPatternLiveWorker(
         val flat=sbMarkets.values.firstOrNull{it.claimed&&settlementOwnsClaim(reviewMarket?.ticker,it.market.ticker)&&position==null&&pendingEntry==null&&pendingExit==null&&queuedEntry==null&&queuedExit==null&&(now>=it.market.close.toEpochMilli()+60_000L||noBuyClaimReleasable(it.claimed,it.totalBought.signum()==0,it.receipt==null,it.armNoOrder,false,now,it.market.close.toEpochMilli()))}
         if(position==null&&flat!=null){
             if(now<nextSettlementAt)return;lastSettlement=now
-            val sb=flat;val side=sb.state.side?:return
+            val sb=flat;val side=sb.state.side
+            if(side==null){
+                if(sb.receipt==null&&!sb.unknownOrder&&sb.totalBought.signum()==0){
+                    ledger.log("SETTLEMENT_NO_TRADE","market=${sb.market.ticker} claimed never locked, no buy; claim released")
+                    runCatching{ledger.slowBulkNoFill(sb.market.ticker)}
+                    sbMarkets.remove(sb.market.ticker)
+                    settled(sb.market.ticker,0L,sb.market.close.toEpochMilli())
+                }
+                return
+            }
             val receipt=sb.receipt
             if(receipt==null){
                 if(sb.unknownOrder){
