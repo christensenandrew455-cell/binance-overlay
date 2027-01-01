@@ -303,7 +303,7 @@ internal class KalshiPatternLiveWorker(
     private fun logThrottled(key:String,name:String,message:String){
         val now=KalshiServerClock.nowMs()
         if(now-(throttledLogAt[key]?:0L)<60_000L)return
-        throttledLogAt[key]=now;ledger.log(name,message)
+        throttledLogAt[key]=now;ledger.logFileOnly(name,message)
     }
     private fun closeLiveStream(){
         val failure=if(plannedStreamClose)"STREAM_ROTATE" else liveStream?.failure
@@ -351,8 +351,8 @@ internal class KalshiPatternLiveWorker(
                         // chains itself; stable order client ids
                         // prevent any double buy. Phone reconciles
                         // ledger/notifications when it reconnects.
-                        ledger.log("SERVER_CONTINUES","market=${m.ticker} reason=${failure?:"NO_TERMINAL_FRAME"}; phone stream lost, server trading alone, no review hold")
-                    }else force("FAST_ENTRY_REVIEW: STREAM_ENDED_WITHOUT_RESULT")
+                        ledger.logFileOnly("SERVER_CONTINUES","market=${m.ticker} reason=${failure?:"NO_TERMINAL_FRAME"}; phone stream lost, server trading alone, no review hold")
+                    }else ledger.logFileOnly("SERVER_CONTINUES","market=${m.ticker} reason=${failure?:"NO_TERMINAL_FRAME"}; stream ended, server manages position/settlement, reconcile on reconnect, never force-stop")
                 }
             }
             fastMarket=null
@@ -374,7 +374,7 @@ internal class KalshiPatternLiveWorker(
                 val closed=KalshiServerClock.nowMs()>=position!!.market.close.toEpochMilli()
                 ledger.log("SLOWBULK_SELL_DISARM","market=$t reason=${failure?:"MARKET_ROLL_OR_EXPOSURE"} no order uncertainty; "+if(closed)"market closed, hold to settlement then resume" else "server continues sell watch, phone re-arms on reconnect")
             }else if(!stopped()&&position!=null&&pendingExit==null){
-                uncertainExit=true;force("SLOWBULK_SELL_STREAM_LOST market=$t")
+                ledger.logFileOnly("SLOWBULK_SELL_DISARM","market=$t reason=${failure} server continues sell watch/settlement; never force-stop on stream loss")
             }else{ledger.log("SLOWBULK_SELL_DISARM","market=$t stream closed; no sell order confirmed sent")
                 if(position==null&&pendingExit==null&&exitOwnerTicker==t)exitOwnerTicker=null}
         }
@@ -423,7 +423,6 @@ internal class KalshiPatternLiveWorker(
         if(current!=null&&(current.closed||current.markets.map{it.ticker}.toSet()!=eligible.map{it.ticker}.toSet())){
             val failed=current.closed&&eligible.isNotEmpty()&&current.failure !in setOf("STREAM_ROTATE","MARKET_CLOSED")&&!streamOverflowRearms(current.failure)&&!streamBadMessageRearms(current.failure)
             logThrottled("stream-end:"+(current.failure?:"ROLL"),"PATTERN_STREAM_END","reason="+(current.failure?:"MARKET_ROLL_OR_EXPOSURE"))
-            if(failed&&liveStreamArmed&&exposure()&&now<((position?.market?.close?:pendingEntry?.market?.close)?.toEpochMilli()?:0L))alert("Managed order stream interrupted; stop/reentry no longer guaranteed. Existing exposure will be reconciled at settlement.")
             // Rotation/market-close must not lose quotes already received:
             // drain the old queue through the slow-bulk state machine
             // (bounded) before close() discards whatever remains. STOP
@@ -452,12 +451,11 @@ internal class KalshiPatternLiveWorker(
         if(!serverTakeover&&active()&&liveStream==null&&markets.isNotEmpty()&&
             lastPhonePollOkMs>0L&&now-lastPhonePollOkMs>8_000L&&phonePollFailures>=2){
             serverTakeover=true;takeoverProbeOk=0;streamRetryAt=0L
-            ledger.log("SERVER_TAKEOVER","phone quotes stale ageMs=${now-lastPhonePollOkMs} failures=$phonePollFailures; server watching/trading")
-            alert("Phone lost quotes (Wi-Fi?). Server took over watching and trading. No action needed.")
+            ledger.logFileOnly("SERVER_TAKEOVER","phone quotes stale ageMs=${now-lastPhonePollOkMs} failures=$phonePollFailures; server watching/trading")
         }
         if(serverTakeover&&phonePollFailures==0&&lastPhonePollOkMs>0L&&now-lastPhonePollOkMs<3_000L&&takeoverProbeOk>=3){
             serverTakeover=false;takeoverProbeOk=0
-            ledger.log("SERVER_HANDBACK","phone quotes recovered; back to phone watch")
+            ledger.logFileOnly("SERVER_HANDBACK","phone quotes recovered; back to phone watch")
         }
         val gateSb=eligible.singleOrNull()?.let{sbMarkets[it.ticker]}
         val gateAsk=gateSb?.watchAsk
@@ -978,9 +976,11 @@ internal class KalshiPatternLiveWorker(
                     }else force("SLOWBULK_FAST_RESULT_NO_MARKET")
                     return}
                 val sb=sbMarkets.getOrPut(ticker){Sb(m)}
+                var definiteReceipt:KalshiPhoneApi.PatternReceipt?=null
+                var definiteSide:String?=null
                 try{
                     val result=e.getJSONObject("result")
-                    val receipt=api.patternReceipt(result)
+                    val receipt=api.patternReceipt(result);definiteReceipt=receipt;definiteSide=e.optString("side")
                     if(sb.receipt?.orderId==receipt.orderId){
                         ledger.log("SLOWBULK_FAST_BUY_DUPLICATE","market=$ticker order=${receipt.orderId} already recorded; ignoring duplicate result frame")
                         return}
@@ -1041,7 +1041,30 @@ internal class KalshiPatternLiveWorker(
                     // frame confirms. Until then/deadline, no phone sell.
                     exitOwnerTicker=ticker;autoSellDeadlineMs=KalshiServerClock.nowMs()+15_000L
                     recoverAccounting(KalshiServerClock.nowMs())
-                }catch(ex:Exception){force("SLOWBULK_FAST_RESULT_REVIEW: "+errorCode(ex))}
+                }catch(ex:Exception){
+                    // Live 2027-01-01 03:41: buy filled 9 YES, ledger
+                    // FAST_OUTCOME_MISMATCH threw, force-stop left the
+                    // position unmanaged and session reset. A definite
+                    // fill is adopted/reconciled, never force-stopped.
+                    val r=definiteReceipt;val side=definiteSide
+                    if(r!=null&&side in setOf("YES","NO")&&r.filled.signum()>0){
+                        if(sb.receipt?.orderId!=r.orderId){
+                            runCatching{ledger.slowBulkFastOutcome(ticker,side!!)}
+                            runCatching{ledger.patternReceiptRecorded(ticker,r)}
+                            sb.receipt=r;sb.totalBought+=r.filled;sb.attempt=0;sb.rejectedAttempts=0;noteFill()
+                            val rule=KalshiPatternCatalog.Rule(KalshiSlowBulkStrategy.RULE_ID,side=="NO",20,40,0,15,side,0,24,0,0,0,KalshiSlowBulkStrategy.coins)
+                            queueEntry(PendingEntry(m,rule,r))
+                            sb.state.seedSide(side!!);sb.state.onBuyFilled(null,KalshiServerClock.nowMs())
+                        }
+                        exitOwnerTicker=ticker;autoSellDeadlineMs=KalshiServerClock.nowMs()+15_000L
+                        ledger.log("SLOWBULK_FAST_RESULT_RECONCILED","market=$ticker order=${r.orderId} filled=${r.filled} reason=${errorCode(ex)}; position adopted, server sell/settlement continues, trading not locked")
+                        runCatching{ledger.pendingAccounting("PATTERN_ACCOUNTING_PENDING")};lastFillRead=0L
+                        runCatching{recoverAccounting(KalshiServerClock.nowMs())}
+                    }else{
+                        sb.unknownOrder=true;armSuppressedTicker=ticker
+                        ledger.log("SLOWBULK_FAST_RESULT_RECONCILE","market=$ticker reason=${errorCode(ex)}; standing down this market only, settlement verifies, trading continues")
+                    }
+                }
             }
             "fast_rejected"->{
                 if(autoRepeatArmedTicker==ticker){autoRepeatArmedTicker=null;autoRepeatDeadlineMs=0L}
@@ -2110,10 +2133,6 @@ internal class KalshiPatternLiveWorker(
         if(now/60000L==lastAuditMinute)return
         lastAuditMinute=now/60000L
         val m=markets.values.firstOrNull()
-        if(active()&&liveStream==null&&!serverTakeover&&now-lastQuoteMs>120_000L)
-            plainNotify("no-quotes:${now/3_600_000L}","No price quotes",
-                "No price quotes for over 2 minutes — check Wi-Fi / internet connection"+
-                (lastPhonePollError?.let{" — phone quote check failing: $it"}?:""))
         if(KalshiPhoneApi.inRateLimitCooldown()){
             if(cooldownSinceMs==0L)cooldownSinceMs=now
             else if(now-cooldownSinceMs>300_000L)
