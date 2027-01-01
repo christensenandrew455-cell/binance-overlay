@@ -802,7 +802,8 @@ module.exports=async function handler(req,res){
         }
         if(!fastArm&&!sellArmBody)return false;
         const payload={action:"pattern_live_stream",adaptive:true,autonomous:true,
-          markets,...(fastArm?{fastArm}:{}),...(sellArmBody?{sellArm:sellArmBody}:{})};
+          markets,...(fastArm?{fastArm}:{}),...(sellArmBody?{sellArm:sellArmBody}:{}),
+          ...(state.auditState?{auditState:state.auditState}:{})};
         const ctrl=new AbortController();
         const timeout=setTimeout(()=>ctrl.abort(),15000);
         try{
@@ -841,6 +842,8 @@ module.exports=async function handler(req,res){
         (record,arm,btc)=>require("../lib/kalshi-deadzone-sell-fast").autoSellArm(record,arm,btc),
         null, // makeAutoBuybackArm: no repeats
         autonomousEnabled?{enabled:true,chain:chainAutonomous,
+          auditState:(body.auditState&&typeof body.auditState==="object"&&
+            body.auditState.ticker===claims[0].ticker)?body.auditState:null,
           positionToken:null,
           audit:a=>require("../lib/kalshi-audit")
             .record(disarmLib.sessionHash(req),a)}:null);
