@@ -93,3 +93,29 @@ test("slow-bulk fast arm integer cycle is not a managed cycle (build 990 regress
  const managed={observe(){},expireCheckpoint(){},acceptInitial(){}};
  assert.equal(managedCycleOf({cycle:managed}),managed);
 });
+
+test("classified/filtered market audit continues to close (live 1121)",()=>{
+ const {auditContinuation}=require("../lib/kalshi-pattern-live-stream");
+ const close=1000000;
+ // Phone stream off at classification, no arm left, before close:
+ // stream must survive disconnect and chain audit-only on faults.
+ const base={autonomousEnabled:true,now:close-180000,close,clientGone:true,hasArm:false};
+ assert.equal(auditContinuation({...base,reason:"CLIENT_CLOSED"}).clientCloseContinues,true);
+ for(const reason of ["STREAM_ROTATE","UPSTREAM_CLOSED","UPSTREAM_TIMEOUT","SEQUENCE_GAP"]){
+   const d=auditContinuation({...base,reason});
+   assert.equal(d.chain,true,reason);assert.equal(d.auditOnly,true,reason);
+ }
+ // At close it chains for rollover, not audit-only.
+ const atClose=auditContinuation({...base,now:close,reason:"MARKET_CLOSED"});
+ assert.equal(atClose.chain,true);assert.equal(atClose.auditOnly,false);
+ assert.equal(atClose.clientCloseContinues,false);
+ // STOP/session expiry never continues; non-autonomous unchanged.
+ assert.equal(auditContinuation({...base,reason:"SESSION_EXPIRED"}).chain,false);
+ assert.equal(auditContinuation({...base,autonomousEnabled:false,reason:"UPSTREAM_CLOSED"}).chain,false);
+ assert.equal(auditContinuation({...base,autonomousEnabled:false,reason:"CLIENT_CLOSED"}).clientCloseContinues,false);
+ // Armed stream still chains as trading, not audit-only.
+ const armed=auditContinuation({...base,hasArm:true,reason:"UPSTREAM_CLOSED"});
+ assert.equal(armed.chain,true);assert.equal(armed.auditOnly,false);
+ // Phone-connected rotation with no arm: phone re-arms, no chain.
+ assert.equal(auditContinuation({...base,clientGone:false,reason:"STREAM_ROTATE"}).chain,false);
+});
