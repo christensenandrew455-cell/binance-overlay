@@ -303,6 +303,7 @@ internal class KalshiPatternLiveWorker(
     private var takeoverProbeOk=0
     private var lastTakeoverProbeMs=0L
     private var rearmNotBeforeMs=0L
+    private var proofStaleTicker:String?=null // 409 PATTERN_NOT_MATCHED: re-fetch market proof, retry re-arm, never stop
     private var streamOffDeadlineMs=0L
     private var streamRetryAt=0L
     private var streamBackoff=1000L
@@ -338,13 +339,24 @@ internal class KalshiPatternLiveWorker(
                     }else ledger.patternNoFill(m.ticker,failure)
                     fastArms.remove(m.exchangeIndex);fundedShards.remove(m.exchangeIndex)
                 }
-                "STREAM_HTTP_409_FAST_ARM_INVALID","STREAM_HTTP_409_FAST_ENTRY_DISABLED",
                 "STREAM_HTTP_409_PATTERN_NOT_MATCHED"->{
+                    // Proof mismatch on re-arm (live 2027-01-02 07:41
+                    // ET: session refreshed, stream dropped, re-arm
+                    // carried the pre-refresh market proof). No order
+                    // was sent by this stream. NEVER stop/disable/
+                    // reset for this: keep the claim, re-fetch a fresh
+                    // market proof under the current token, and retry
+                    // the re-arm; the server keeps watching meanwhile.
+                    proofStaleTicker=m.ticker
+                    fastArms.remove(m.exchangeIndex);fundedShards.remove(m.exchangeIndex)
+                    ledger.logFileOnly("PROOF_STALE_REARM","market=${m.ticker} reason=$failure exposure=${exposure()}; re-fetching market proof and retrying re-arm, run continues")
+                }
+                "STREAM_HTTP_409_FAST_ARM_INVALID","STREAM_HTTP_409_FAST_ENTRY_DISABLED"->{
                     if(failure=="STREAM_HTTP_409_FAST_ARM_INVALID")
                         sbMarkets[m.ticker]?.let{it.rejectedAttempts++}
                     ledger.patternNoFill(m.ticker,failure)
                     fastArms.remove(m.exchangeIndex);fundedShards.remove(m.exchangeIndex)
-                    if(failure=="STREAM_HTTP_409_FAST_ENTRY_DISABLED"||failure=="STREAM_HTTP_409_PATTERN_NOT_MATCHED"){
+                    if(failure=="STREAM_HTTP_409_FAST_ENTRY_DISABLED"){
                         ledger.stop("FAST_ENTRY_DISABLED_BY_SERVER")
                     }
                 }
@@ -1732,6 +1744,25 @@ internal class KalshiPatternLiveWorker(
     }
     private fun refreshOneMarket(now:Long){
         rollMarkets(now)
+        // Stale market proof (409 PATTERN_NOT_MATCHED on re-arm):
+        // re-discover the same market so its proof is re-issued under
+        // the current session token, then the stream retry re-arms
+        // with it. Claim/lock state in sbMarkets is untouched.
+        val stale=proofStaleTicker
+        if(stale!=null){
+            val entry=markets.entries.firstOrNull{it.value.ticker==stale}
+            if(entry==null){proofStaleTicker=null}
+            else{
+                val fresh=runCatching{api.patternCurrentMarket(entry.key)}.getOrNull()
+                if(fresh!=null&&fresh.ticker==stale){
+                    markets[entry.key]=fresh
+                    if(fresh.targetUsd>0.0)sbMarkets[stale]?.state?.targetUsd=fresh.targetUsd
+                    proofStaleTicker=null
+                    ledger.logFileOnly("PROOF_REFRESH","market=$stale fresh market proof fetched after PATTERN_NOT_MATCHED; re-arm retrying")
+                }
+                return
+            }
+        }
         // Prefetched future markets have no floor_strike yet (price to
         // beat is set at open), so their claim proof carries targetUsd
         // null and every buy filters BTC_TARGET_MISSING. Re-discover

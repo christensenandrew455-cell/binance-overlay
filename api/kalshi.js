@@ -15,8 +15,18 @@ const MAX_ENTRY_CENTS = 69;
 const FEE_RESERVE_CENTS = 10;
 const PREPARED_TTL_MS = 30000;
 function permitMac(data,req) {
-  // Bind the short-lived permit to the authenticated Start session.
-  return crypto.createHmac("sha256",process.env.PASSWORD).update("kalshi-prepared-v1\0").update(String(req.headers?.authorization??req.headers?.Authorization)).update("\0").update(data).digest();
+  // Bind the short-lived permit to the authenticated Start session
+  // CHAIN (scope+authAt via sessionHash), not the exact token: the
+  // session refreshes in-chain (authAt preserved), and a proof issued
+  // before a refresh must still verify after it. Live 2027-01-02
+  // 07:41 ET: refresh + stream disconnect + re-arm with the
+  // pre-refresh market proof MAC-mismatched, server 409
+  // PATTERN_NOT_MATCHED, phone stopped the whole run. A proof from a
+  // different chain (different authAt) still fails. Unparseable
+  // tokens fall back to exact-token binding.
+  const chain=require("../lib/kalshi-disarm").sessionHash(req);
+  const binding=chain?"chain:"+chain:String(req.headers?.authorization??req.headers?.Authorization);
+  return crypto.createHmac("sha256",process.env.PASSWORD).update("kalshi-prepared-v1\0").update(binding).update("\0").update(data).digest();
 }
 function issuePermit(req,claims) {
   const data=Buffer.from(JSON.stringify(claims)).toString("base64url");
@@ -1008,3 +1018,5 @@ auditState:(body.auditState&&typeof body.auditState==="object"&&
     return reject(res,status,status===500?"SERVER_ERROR":e.message);
   }
 };
+
+module.exports._test={permitMac,patternProof,readPatternProof};
