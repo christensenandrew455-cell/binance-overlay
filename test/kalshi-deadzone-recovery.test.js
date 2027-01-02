@@ -159,3 +159,16 @@ test("buyback 95c no-limit and trail sell settle; buy above 99c refuses",async()
  await a.rejects(recoverDeadZone(fake({orders:bad,fills:[fill("f9","buy-00000001",{qty:"1.00",price:"0.9950"})],result:"yes"}),
   {ticker,orderId:"buy-00000001",side:"YES"},now),/DEADZONE_ORDER_LIMIT_MISMATCH/);
 });
+
+
+test("193-contract full-mode buy and sell settle (live 2027-01-01)",async()=>{
+ const orders=[order("entry",1,{id:"buy-00000001",qty:"193.00",limit:"0.9900"}),
+  order("exit",1,{id:"sell-0000001",qty:"193.00",limit:"0.0100",
+   client:stableId(`deadzone-fast-exit:${ticker}:1:1`)})];
+ const fills=[fill("f1","buy-00000001",{qty:"193.00",price:"0.1100",fee:"1.322700"}),
+  fill("f2","sell-0000001",{qty:"193.00",price:"0.0720",fee:"0.902800",buy:false})];
+ const r=await recoverDeadZone(fake({orders,fills,result:"no"}),
+  {ticker,orderId:"buy-00000001",side:"YES"},now);
+ a.equal(r.quantity,"193.00");a.equal(r.exitQuantity,"193.00");
+ a.equal(r.notionalMicros,21230000);a.equal(r.saleMicros,13896000);
+});
