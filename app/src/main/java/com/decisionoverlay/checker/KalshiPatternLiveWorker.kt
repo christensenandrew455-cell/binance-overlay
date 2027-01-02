@@ -790,7 +790,7 @@ internal class KalshiPatternLiveWorker(
                 // hit time would be rejected by the server arm seed;
                 // leave it unseeded and the server re-detects the lock
                 // from current prices instead of missing the market.
-                if(seed.side!=null&&seed.hitAtMs>0L){sb.state.seedSide(seed.side);sb.hitAtMs=seed.hitAtMs}
+                val seedSide=seed.side;if(seedSide!=null&&seed.hitAtMs>0L){sb.state.seedSide(seedSide);sb.hitAtMs=seed.hitAtMs}
                 if(seed.classified)sb.state.seedClassification(seed.eligible,seed.reason)
                 ledger.log("RESTART_RESUME_ARM","market=${m.ticker} side=${seed.side} hitAtMs=${seed.hitAtMs} classified=${seed.classified} eligible=${seed.eligible} attachedOrder=${seed.attachedOrder!=null} stakeCents=$budget")
                 if(!restartResumeArms(seed.attachedOrder,sb.state.classified,sb.state.eligible)){
