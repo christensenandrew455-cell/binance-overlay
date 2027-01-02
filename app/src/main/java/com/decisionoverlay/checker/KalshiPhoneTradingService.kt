@@ -174,7 +174,11 @@ class KalshiPhoneTradingService : Service() {
                                 ledger.connectionFailed("LIVE_PATTERN_EXECUTION_NOT_READY")
                                 return@Thread
                             }
-                            if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()||ledger.hasUncertainOrders()){
+                            // A resumable same-market claim (STOP ->
+                            // START, exchange-reviewed in the dashboard)
+                            // restarts in the current market; anything
+                            // else unresolved still reviews first.
+                            if((ledger.hasUnresolvedPattern()&&!ledger.restartResumableOnly())||ledger.pending().isNotEmpty()||ledger.hasUncertainOrders()){
                                 ledger.forceStop("UNRESOLVED_POSITION_REVIEW")
                                 return@Thread
                             }

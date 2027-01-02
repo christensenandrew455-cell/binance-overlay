@@ -140,7 +140,7 @@ internal class KalshiPhoneLedger(context: Context) :
     }
     @Synchronized fun saveLiveSettings(balance:Long,percent:Int=KalshiSlowBulkStrategy.DEFAULT_PERCENT,custom:Boolean=false){
         require(percent in KalshiSlowBulkStrategy.PERCENTS)
-        check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&!hasUnresolvedPattern())
+        check(!status().active&&!KalshiPhoneTradingService.isWorkerRunning()&&(!hasUnresolvedPattern()||restartResumableOnly()))
         require(balance in 1L..9_007_199_254_740_991L)
         val db=writableDatabase
         db.beginTransaction()
@@ -331,6 +331,69 @@ internal class KalshiPhoneLedger(context: Context) :
         readableDatabase.rawQuery("SELECT 1 FROM pattern_orders WHERE status IN ('CLAIMED','OPEN','EXIT_PENDING') LIMIT 1",null)
             .use{return it.moveToFirst()}
     }
+    /** STOP -> START in the SAME market (Andrew 2027-01-02): the claim
+     * row armed for the current market survives STOP. It is resumable
+     * when it is the ONLY unresolved row, was claimed inside this
+     * 15-minute market, and the START exchange review has just proved
+     * its state (no order yet / position open / already traded). The
+     * row itself stays the once-per-market guard: resuming reuses it,
+     * never inserts a second claim that could double-buy. Older or
+     * multiple unresolved rows still block START for settlement
+     * review, exactly as before. */
+    @Synchronized fun restartResumableOnly(nowMs:Long=System.currentTimeMillis()):Boolean {
+        readableDatabase.rawQuery(
+            "SELECT status,created FROM pattern_orders WHERE status IN ('CLAIMED','OPEN','EXIT_PENDING')",null
+        ).use{c->
+            if(!c.moveToFirst())return false
+            if(c.getString(0) !in setOf("CLAIMED","OPEN"))return false
+            if(nowMs-c.getLong(1) !in 0L..900_000L)return false
+            return !c.moveToNext()
+        }
+    }
+    /** Reuse the surviving claim row for this market on restart.
+     * True only for that exact row; the caller seeds lock/verdict
+     * from restartSeed and arms with the newly chosen stake. */
+    @Synchronized fun resumeFastClaim(ticker:String):Boolean {
+        if(!status().active||status().locked||fundingPending()!=null)return false
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM pattern_orders WHERE ticker=? AND status IN ('CLAIMED','OPEN')",arrayOf(ticker)
+        ).use{return it.moveToFirst()&&restartResumableOnly()}
+    }
+    data class RestartSeed(val side:String?,val hitAtMs:Long,val classified:Boolean,
+        val eligible:Boolean,val reason:String?,val attachedOrder:String?)
+    /** Lock/verdict persisted before STOP: locked side lives in the
+     * claim row outcome (bindFastSide at lock), hit time and the
+     * first-leave verdict in the audit log. Restart seeds from these
+     * so a side that already hit 10c stays locked and a first leave
+     * that already decided (filtered) is never re-decided. */
+    @Synchronized fun restartSeed(ticker:String):RestartSeed {
+        var side:String?=null;var attached:String?=null
+        readableDatabase.rawQuery(
+            "SELECT outcome,buy_order FROM pattern_orders WHERE ticker=?",arrayOf(ticker)
+        ).use{c->if(c.moveToFirst()){side=c.getString(0)?.takeIf{it=="YES"||it=="NO"}
+            attached=if(c.isNull(1))null else c.getString(1)}}
+        var hitAtMs=0L;var classified=false;var eligible=false;var reason:String?=null
+        readableDatabase.rawQuery(
+            "SELECT name,message FROM audit WHERE name IN ('SLOWBULK_HIT20','SLOWBULK_CLASSIFIED') AND message LIKE ? ORDER BY id",
+            arrayOf("market=$ticker %")
+        ).use{c->while(c.moveToNext()){
+            val msg=c.getString(1)
+            if(c.getString(0)=="SLOWBULK_HIT20"){
+                if(side==null)side=msg.substringAfter(" side=","").substringBefore(' ')
+                    .takeIf{it=="YES"||it=="NO"}
+                hitAtMs=msg.substringAfter(" hitAtMs=","0").substringBefore(' ')
+                    .toLongOrNull()?:hitAtMs
+            }else{
+                classified=true
+                eligible=msg.substringAfter(" eligible=","").substringBefore(' ')=="true"
+                reason=msg.substringAfter(" reason=","").substringBefore(' ')
+                    .takeIf{it.isNotBlank()&&it!="null"}
+                hitAtMs=msg.substringAfter(" hit10AtMs=","0").substringBefore(' ')
+                    .toLongOrNull()?.takeIf{it>0L}?:hitAtMs
+            }
+        }}
+        return RestartSeed(side,hitAtMs,classified,eligible,reason,attached)
+    }
     @Synchronized fun claimPattern(ticker:String,rule:KalshiPatternCatalog.Rule):Boolean {
         if(!status().active||status().locked||fundingPending()!=null||hasMarket(ticker)||hasPatternMarket(ticker)||hasUnresolvedPattern()||pending().isNotEmpty())return false
         // Check-then-insert across ledger instances can race; the ticker
@@ -416,7 +479,7 @@ internal class KalshiPhoneLedger(context: Context) :
         // Any review lock clears once recovery proves nothing unresolved
         // remains; FAST_ENTRY_REVIEW-only left slow-bulk review locks
         // (entry/exit/accounting) locked forever after a clean recovery.
-        if(s.locked&&KalshiLedgerRules.unlockableReviewReason(s.reason)&&!s.active&&!hasUncertainOrders()&&fundingPending()==null){
+        if(s.locked&&KalshiLedgerRules.unlockableReviewReason(s.reason)&&!s.active&&!hasUncertainOrders()&&fundingPending()==null&&(!hasUnresolvedPattern()||restartResumableOnly())){
             writableDatabase.execSQL("UPDATE state SET locked=0,active=0,reason='FAST_REVIEW_CLEARED' WHERE id=1")
             log("FAST_REVIEW_CLEARED","Exchange verified no unresolved bot orders. Daily and session limits retained; normal Start authorization required.")
         }
@@ -879,7 +942,7 @@ internal class KalshiPhoneLedger(context: Context) :
     }
 
     @Synchronized fun hasUncertainOrders(): Boolean {
-        if(hasUnresolvedPattern())return true
+        if(hasUnresolvedPattern()&&!restartResumableOnly())return true
         readableDatabase.rawQuery(
             "SELECT 1 FROM orders WHERE status='UNCERTAIN' LIMIT 1",null
         ).use { return it.moveToFirst() }

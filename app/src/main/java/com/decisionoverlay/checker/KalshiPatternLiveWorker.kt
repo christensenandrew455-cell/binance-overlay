@@ -169,6 +169,14 @@ internal fun leave10ArmBlocked(classified:Boolean,eligible:Boolean,holding:Boole
     ordered:Boolean,rejectedAttempts:Int):Boolean=
     (classified&&!eligible)||holding||ordered||rejectedAttempts>=3
 
+/** STOP -> START same-market resume (Andrew 2027-01-02): reuse the
+ * surviving claim and arm the CURRENT market with the newly chosen
+ * stake only when the exchange review proved no order yet. An attached
+ * order means this market already traded (adopt/stand down, never
+ * re-buy); a first leave that already filtered stays decided. */
+internal fun restartResumeArms(attachedOrder:String?,classified:Boolean,eligible:Boolean):Boolean=
+    attachedOrder==null&&!classified
+
 /** Server takeover means server only: phone fallback buys never fire
  * (live 2026-12-18 build 1009: after each flat, queued stale crosses
  * made phone BUY_ATTEMPTs that momentum/429-rejected and sealed
@@ -770,9 +778,30 @@ internal class KalshiPatternLiveWorker(
             return blocked("INELIGIBLE_OR_ORDERED reason=${sb.state.ineligibleReason} holding=${sb.state.holding} ordered=${sb.state.ordered} resting=${sb.state.resting} rejected=${sb.rejectedAttempts}; once per market, never re-armed")
         if(!sb.claimed){
             releaseStaleNoBuyClaims()
-            if(!ledger.claimFastMarket(m.ticker))
+            if(ledger.resumeFastClaim(m.ticker)){
+                // STOP -> START in this same market: reuse the claim,
+                // seed the persisted lock/verdict, and arm with the
+                // newly chosen stake (desiredBudget above). An attached
+                // order = already traded: adopt an open position or
+                // stand down for settlement, never buy twice.
+                sb.claimed=true
+                val seed=ledger.restartSeed(m.ticker)
+                // Seed the lock only with its hit time: a side with no
+                // hit time would be rejected by the server arm seed;
+                // leave it unseeded and the server re-detects the lock
+                // from current prices instead of missing the market.
+                if(seed.side!=null&&seed.hitAtMs>0L){sb.state.seedSide(seed.side);sb.hitAtMs=seed.hitAtMs}
+                if(seed.classified)sb.state.seedClassification(seed.eligible,seed.reason)
+                ledger.log("RESTART_RESUME_ARM","market=${m.ticker} side=${seed.side} hitAtMs=${seed.hitAtMs} classified=${seed.classified} eligible=${seed.eligible} attachedOrder=${seed.attachedOrder!=null} stakeCents=$budget")
+                if(!restartResumeArms(seed.attachedOrder,sb.state.classified,sb.state.eligible)){
+                    if(seed.attachedOrder!=null&&adoptExtraPosition(m.ticker))
+                        return blocked("RESTART_POSITION_ADOPTED")
+                    sb.unknownOrder=true;armSuppressedTicker=m.ticker
+                    return blocked("RESTART_ALREADY_TRADED_OR_DECIDED")
+                }
+            }else if(!ledger.claimFastMarket(m.ticker))
                 return blocked("CLAIM_BLOCKED unresolved=${ledger.hasUnresolvedPattern()}")
-            sb.claimed=true
+            else sb.claimed=true
         }
         pullServerBtcHistory()
         armedTicker=m.ticker;armedCycle=sb.cycle+1;fastMarket=m
@@ -1220,7 +1249,10 @@ internal class KalshiPatternLiveWorker(
                 // ineligible markets are never bought or re-armed.
                 val sb=sbMarkets[ticker]
                 if(sb!=null){seedClassificationFrame(sb.state,e)
-                    ledger.log("SLOWBULK_CLASSIFIED","market=$ticker side=${sb.state.side} eligible=${sb.state.eligible} reason=${sb.state.ineligibleReason} hit10AtMs=${sb.state.hit20AtMs} source=server")
+                    val frameHitMs=e.optJSONObject("classification")?.optLong("hit20AtMs",0L)?:0L
+                    if(frameHitMs>0L)sb.hitAtMs=frameHitMs
+                    if(sb.claimed&&sb.state.side!=null)runCatching{ledger.bindFastSide(ticker,sb.state.side!!)}
+                    ledger.log("SLOWBULK_CLASSIFIED","market=$ticker side=${sb.state.side} eligible=${sb.state.eligible} reason=${sb.state.ineligibleReason} hit10AtMs=${if(frameHitMs>0L)frameHitMs else sb.state.hit20AtMs} source=server")
                     if(sb.state.classified&&!sb.state.eligible)armSuppressedTicker=ticker}
             }
             "fill_corrected"->{
@@ -1392,7 +1424,11 @@ internal class KalshiPatternLiveWorker(
             if(ageMs in -2_000L..2_500L)sb.watchAsk=ask}
         if(wasSide==null&&sb.state.side!=null&&prior!=null){
             sb.hitPrior=prior;sb.hit=sample;sb.hitAtMs=sample.quote.observedAt.toEpochMilli()
-            ledger.log("SLOWBULK_HIT20","market=${m.ticker} side=${sb.state.side} ask=${sample.quote.ask(sb.state.side!!)} hit10 lock (log name kept)")
+            // Persist the lock in the claim row + hit time in the log
+            // so STOP -> START in this market recovers the locked side
+            // instead of re-detecting (or missing) it.
+            if(sb.claimed)runCatching{ledger.bindFastSide(m.ticker,sb.state.side!!)}
+            ledger.log("SLOWBULK_HIT20","market=${m.ticker} side=${sb.state.side} ask=${sample.quote.ask(sb.state.side!!)} hitAtMs=${sb.hitAtMs} hit10 lock (log name kept)")
         }
         if(!wasClassified&&sb.state.classified){
             // Classification: ineligible (legacy verdict
@@ -2217,7 +2253,7 @@ internal class KalshiPatternLiveWorker(
     private var lastDailyTarget=Long.MIN_VALUE
     private var nextSessionRefreshAt=0L
     fun run(){
-        if(ledger.hasUnresolvedPattern()||ledger.pending().isNotEmpty()){
+        if((ledger.hasUnresolvedPattern()&&!ledger.restartResumableOnly())||ledger.pending().isNotEmpty()){
             force("UNRESOLVED_POSITION_REVIEW");return
         }
         ledger.log("PATTERN_LIVE","FILTERED LEAVE-10 BTC only; first side ask hits 10c locks; buy once at first leave back up through 10c <=150s left all 24 hours, only if BTC within $34 of target + BTC not falling 60s + 5min range <$190; sell at bid<=7c only if BTC EMA10 falling 15s else hold settlement; mode=${if(ledger.isCustomMode())"CUSTOM_TEST percent=${ledger.selectedPercent()}" else "FULL percent=${ledger.selectedPercent()}"} stakeCents=${ledger.dailyStake()} capped $304 contracts=floor(stake/ask); daily profit cutoff $2000 firstDay=${ledger.isFirstDay()} (first day exempt); version=${KalshiSlowBulkStrategy.VERSION}")

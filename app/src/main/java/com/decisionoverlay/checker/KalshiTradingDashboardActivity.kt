@@ -222,16 +222,31 @@ class KalshiTradingDashboardActivity:AppCompatActivity() {
                         check(request==startRequestId){"TRADING_SESSION_CLEARED"}
                         // Only reconcile if an earlier attempt actually needs it, before any new session.
                         // Normal starts do not call the recovery endpoints.
+                        // STOP -> START same market (Andrew 2027-01-02):
+                        // a still-live claim is reviewed against the
+                        // exchange and resumed in THIS market with the
+                        // newly chosen stake; it is not made to wait
+                        // for settlement/next market. NO_ORDER_YET keeps
+                        // the claim row as the once-per-market guard;
+                        // POSITION_OPEN/ALREADY_TRADED attach the real
+                        // order so the worker adopts/stands down and
+                        // never double-buys.
+                        val liveHandled=mutableSetOf<String>()
                         for(ticker in ledger.pendingFastReviews()){
                             check(request==startRequestId){"TRADING_SESSION_CLEARED"}
                             val review=api.reviewFastClaim(ticker)
                             when(review.getString("state")){
                                 "NO_FILL"->ledger.confirmFastNoOrder(ticker)
                                 "ORDER_EXISTS"->ledger.attachReviewedFastOrder(ticker,review.getString("orderId"),review.getString("side"))
+                                "NO_ORDER_YET"->{liveHandled.add(ticker)
+                                    ledger.log("RESTART_RESUME_CLAIM","market=$ticker exchange proved no order yet; restarting in current market with newly chosen stake")}
+                                "POSITION_OPEN","ALREADY_TRADED"->{liveHandled.add(ticker)
+                                    ledger.attachReviewedFastOrder(ticker,review.getString("orderId"),review.getString("side"))
+                                    ledger.log("RESTART_RESUME_CLAIM","market=$ticker state=${review.getString("state")} side=${review.getString("side")}; worker adopts/stands down, no double-buy")}
                                 else->error("HTTP_409_FAST_REVIEW_INCOMPLETE")
                             }
                         }
-                        for(t in ledger.recoveryTargets()){
+                        for(t in ledger.recoveryTargets().filter{it.ticker !in liveHandled&&!ledger.restartResumableOnly()}){
                             check(request==startRequestId){"TRADING_SESSION_CLEARED"}
                             val recovered=api.recoverSettledEntry(t.ticker,t.orderId,t.side)
                             check(request==startRequestId){"TRADING_SESSION_CLEARED"}

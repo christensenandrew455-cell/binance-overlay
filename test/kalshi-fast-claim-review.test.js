@@ -70,3 +70,28 @@ test("adopt refuses qty mismatch or extra positions",async()=>{
  await assert.rejects(adoptLivePosition(fakeLive([o],[{ticker,position_fp:"-2.00",exchange_index:0}]),ticker,close-120000),/ADOPT_POSITION_MISMATCH/);
  await assert.rejects(adoptLivePosition(fakeLive([o],[{ticker,position_fp:"-5.00",exchange_index:0},{ticker:"KXBTC15M-OTHER",position_fp:"1.00",exchange_index:0}]),ticker,close-120000),/ADOPT_NO_POSITION/);
 });
+
+test("restart review: live market with no order yet resumes same market",async()=>{
+ const live=(orders=[],positions=[])=>async(method,path)=>{
+  assert.equal(method,"GET");
+  if(path.startsWith("/markets/"))return {market:{ticker,close_time:new Date(close).toISOString(),status:"active",exchange_index:0}};
+  if(path.startsWith("/portfolio/orders?"))return {orders,cursor:""};
+  if(path.startsWith("/portfolio/positions?"))return {market_positions:positions,cursor:""};
+  throw Error("unexpected "+path);
+ };
+ const mid=close-300000; // STOP -> START mid-market
+ assert.deepEqual(await reviewFastClaim(live(),ticker,mid),{ticker,state:"NO_ORDER_YET"});
+ // A definite zero-fill order does not block the restart.
+ assert.equal((await reviewFastClaim(live([dzOrder(1,"0.00")]),ticker,mid)).state,"NO_ORDER_YET");
+ // Filled and still holding: adopt, never duplicate.
+ assert.deepEqual(await reviewFastClaim(live([dzOrder(1,"5.00","ask")],[{ticker,position_fp:"-5.00"}]),ticker,mid),
+  {ticker,state:"POSITION_OPEN",orderId:"dz-order-1",side:"NO"});
+ // Filled and sold (flat): already traded, never re-buy this market.
+ assert.deepEqual(await reviewFastClaim(live([dzOrder(1,"5.00","bid")]),ticker,mid),
+  {ticker,state:"ALREADY_TRADED",orderId:"dz-order-1",side:"YES"});
+ // Resting/unknown order and other-market positions still block.
+ await assert.rejects(reviewFastClaim(live([{...dzOrder(1,"1.00"),status:"resting",remaining_count_fp:"1.00"}]),ticker,mid),/ORDER_UNRESOLVED/);
+ await assert.rejects(reviewFastClaim(live([],[{ticker:"KXBTC15M-OTHER",position_fp:"1.00"}]),ticker,mid),/OPEN_POSITION/);
+ // Position with no bot order: never trade over it.
+ await assert.rejects(reviewFastClaim(live([],[{ticker,position_fp:"1.00"}]),ticker,mid),/OPEN_POSITION/);
+});

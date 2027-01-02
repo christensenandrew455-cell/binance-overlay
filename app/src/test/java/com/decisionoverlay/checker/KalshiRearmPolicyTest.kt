@@ -99,6 +99,17 @@ class KalshiRearmPolicyTest {
         assertTrue(leave10ArmBlocked(true,true,true,false,0)) // holding
         assertTrue(leave10ArmBlocked(true,true,false,true,0)) // ordered once
         assertTrue(leave10ArmBlocked(false,false,false,false,3)) // rejected cap
+        // STOP -> START same market (Andrew 2027-01-02): resume arms
+        // the current market with the newly chosen stake only when the
+        // exchange proved no order yet and the first leave has not
+        // already decided. Attached order = already traded (adopt or
+        // stand down, never double-buy); classified = first leave
+        // already decided, never chase a later crossing.
+        assertTrue(restartResumeArms(null,false,false))
+        assertFalse(restartResumeArms("order-1",false,false))
+        assertFalse(restartResumeArms(null,true,false)) // filtered first leave
+        assertFalse(restartResumeArms(null,true,true)) // eligible first leave already passed
+        assertFalse(restartResumeArms("order-1",true,true))
         assertEquals("SERVER_TAKEOVER",feedLabel(false,Long.MAX_VALUE,true))
         assertEquals("CONNECTED",feedLabel(true,Long.MAX_VALUE,true))
     }
