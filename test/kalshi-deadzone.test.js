@@ -5,7 +5,7 @@ const close=Date.parse("2026-12-05T00:15:00Z");
 const q=(yesBid,yesAsk,at)=>({ticker:"KXBTC15M-TEST",closeTime:new Date(close).toISOString(),exchangeIndex:0,observedAt:at,yesBid,yesAsk});
 
 test("leave-10 identity and constants",()=>{
- assert.equal(s.VERSION,"btc-leave10-filtered-sell7ema-24h-v28");
+ assert.equal(s.VERSION,"btc-leave10-filtered-sell7ema-24h-v29");
  assert.equal(s.RULE_ID,95);
  assert.equal(s.HIT_UNITS,1000);assert.equal(s.BUY_UNITS,9900);
  assert.equal(s.WINDOW_MS,150000);
